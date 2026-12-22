@@ -25,43 +25,102 @@ pub enum ToolMode {
     Ping,
 }
 
-/// Independent per-layer opacity controls (`0.0..=1.0`) for readability.
+/// Per-color opacity controls (`0.0..=1.0`) exclusively for patch cables & AC power cords.
+/// Hardware and racks always stay at 100% readability.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LayerOpacity {
-    pub data: f32,
+pub struct WireOpacity {
+    pub cyan: f32,
+    pub yellow: f32,
+    pub green: f32,
+    pub violet: f32,
+    pub orange: f32,
+    pub red: f32,
     pub power: f32,
-    pub gear: f32,
+    pub expanded: bool,
 }
 
-impl LayerOpacity {
+impl WireOpacity {
     pub const fn all_full() -> Self {
         Self {
-            data: 1.0,
+            cyan: 1.0,
+            yellow: 1.0,
+            green: 1.0,
+            violet: 1.0,
+            orange: 1.0,
+            red: 1.0,
             power: 1.0,
-            gear: 1.0,
+            expanded: true,
+        }
+    }
+
+    pub fn for_cable(&self, color: CableColor) -> f32 {
+        match color {
+            CableColor::Cyan => self.cyan,
+            CableColor::Yellow => self.yellow,
+            CableColor::Green => self.green,
+            CableColor::Violet => self.violet,
+            CableColor::Orange => self.orange,
+            CableColor::Red => self.red,
+        }
+        .clamp(0.0, 1.0)
+    }
+
+    pub fn for_cable_mut(&mut self, color: CableColor) -> &mut f32 {
+        match color {
+            CableColor::Cyan => &mut self.cyan,
+            CableColor::Yellow => &mut self.yellow,
+            CableColor::Green => &mut self.green,
+            CableColor::Violet => &mut self.violet,
+            CableColor::Orange => &mut self.orange,
+            CableColor::Red => &mut self.red,
         }
     }
 
     pub fn is_all_full(&self) -> bool {
-        self.data >= 0.99 && self.power >= 0.99 && self.gear >= 0.99
+        self.cyan >= 0.99
+            && self.yellow >= 0.99
+            && self.green >= 0.99
+            && self.violet >= 0.99
+            && self.orange >= 0.99
+            && self.red >= 0.99
+            && self.power >= 0.99
     }
 
-    pub fn solo_data(&mut self) {
-        self.data = 1.0;
-        self.power = 0.15;
-        self.gear = 0.70;
+    pub fn set_all(&mut self, v: f32) {
+        let v = v.clamp(0.0, 1.0);
+        self.cyan = v;
+        self.yellow = v;
+        self.green = v;
+        self.violet = v;
+        self.orange = v;
+        self.red = v;
+        self.power = v;
+    }
+
+    pub fn solo_cable(&mut self, color: CableColor) {
+        // Toggle back to all 100% if this color is already soloed
+        let already_solo = self.for_cable(color) >= 0.99
+            && self.power <= 0.20
+            && CableColor::ALL
+                .iter()
+                .all(|&c| c == color || self.for_cable(c) <= 0.20);
+        if already_solo {
+            self.set_all(1.0);
+        } else {
+            self.set_all(0.14);
+            *self.for_cable_mut(color) = 1.0;
+        }
     }
 
     pub fn solo_power(&mut self) {
-        self.data = 0.15;
-        self.power = 1.0;
-        self.gear = 0.70;
-    }
-
-    pub fn solo_gear(&mut self) {
-        self.data = 0.15;
-        self.power = 0.15;
-        self.gear = 1.0;
+        let already_solo =
+            self.power >= 0.99 && CableColor::ALL.iter().all(|&c| self.for_cable(c) <= 0.20);
+        if already_solo {
+            self.set_all(1.0);
+        } else {
+            self.set_all(0.14);
+            self.power = 1.0;
+        }
     }
 }
 
@@ -160,21 +219,77 @@ struct CablePath {
 }
 
 impl CablePath {
-    fn from_bezier(a: Pos2, c1: Pos2, c2: Pos2, b: Pos2) -> Self {
-        const SEGMENTS: usize = 28;
-        let mut pts = Vec::with_capacity(SEGMENTS + 1);
-        for i in 0..=SEGMENTS {
-            let t = i as f32 / SEGMENTS as f32;
-            let u = 1.0 - t;
-            let tt = t * t;
-            let uu = u * u;
-            let uuu = uu * u;
-            let ttt = tt * t;
-            pts.push(Pos2::new(
-                uuu * a.x + 3.0 * uu * t * c1.x + 3.0 * u * tt * c2.x + ttt * b.x,
-                uuu * a.y + 3.0 * uu * t * c1.y + 3.0 * u * tt * c2.y + ttt * b.y,
-            ));
+    /// Build a crisp structured orthogonal cable path with smooth rounded 90° elbows.
+    fn from_orthogonal_rounded(raw_corners: &[Pos2], corner_radius: f32) -> Self {
+        // Deduplicate nearly-identical consecutive points & remove collinear midpoints
+        let mut corners: Vec<Pos2> = Vec::with_capacity(raw_corners.len());
+        for &p in raw_corners {
+            if corners.last().is_none_or(|prev| prev.distance(p) > 0.5) {
+                corners.push(p);
+            }
         }
+        // Collapse collinear triples so zero-length jogs never create kinks
+        let mut clean: Vec<Pos2> = Vec::with_capacity(corners.len());
+        for p in corners {
+            while clean.len() >= 2 {
+                let a = clean[clean.len() - 2];
+                let b = clean[clean.len() - 1];
+                let ab = b - a;
+                let bc = p - b;
+                let cross = (ab.x * bc.y - ab.y * bc.x).abs();
+                if cross < 0.5 && ab.dot(bc) >= 0.0 {
+                    clean.pop();
+                } else {
+                    break;
+                }
+            }
+            clean.push(p);
+        }
+
+        if clean.len() < 2 {
+            let p = clean.first().copied().unwrap_or(Pos2::ZERO);
+            return Self::build(vec![p, p], vec![0]);
+        }
+        if clean.len() == 2 {
+            return Self::build(vec![clean[0], clean[1]], vec![0]);
+        }
+
+        const ARC_STEPS: usize = 6;
+        let mut pts: Vec<Pos2> = Vec::with_capacity(clean.len() * (ARC_STEPS + 1));
+        pts.push(clean[0]);
+
+        for i in 1..(clean.len() - 1) {
+            let prev = clean[i - 1];
+            let curr = clean[i];
+            let next = clean[i + 1];
+
+            let v_in = prev - curr;
+            let v_out = next - curr;
+            let len_in = v_in.length();
+            let len_out = v_out.length();
+            if len_in < 0.5 || len_out < 0.5 {
+                pts.push(curr);
+                continue;
+            }
+
+            let r = corner_radius.min(len_in * 0.45).min(len_out * 0.45);
+            let p_start = curr + v_in * (r / len_in);
+            let p_end = curr + v_out * (r / len_out);
+
+            pts.push(p_start);
+            for s in 1..=ARC_STEPS {
+                let t = s as f32 / ARC_STEPS as f32;
+                let u = 1.0 - t;
+                // Quadratic Bezier fillet around the corner `curr`
+                let q = Pos2::new(
+                    u * u * p_start.x + 2.0 * u * t * curr.x + t * t * p_end.x,
+                    u * u * p_start.y + 2.0 * u * t * curr.y + t * t * p_end.y,
+                );
+                pts.push(q);
+            }
+        }
+
+        pts.push(*clean.last().unwrap());
         Self::build(pts, vec![0])
     }
 
@@ -329,7 +444,7 @@ pub fn show_canvas(
     state: &mut CanvasState,
     tool_mode: ToolMode,
     active_cable_color: CableColor,
-    layers: &mut LayerOpacity,
+    wire_opacity: &mut WireOpacity,
     sub_tick_alpha: f32,
     dragging_palette: &mut Option<PaletteItemKind>,
 ) -> CanvasOutcome {
@@ -338,11 +453,19 @@ pub fn show_canvas(
         topology_changed: false,
     };
 
-    let gear_alpha = layers.gear.clamp(0.0, 1.0);
-    let data_alpha = layers.data.clamp(0.0, 1.0);
-    let power_alpha = layers.power.clamp(0.0, 1.0);
-    let data_interactive = data_alpha >= 0.30 || tool_mode == ToolMode::PatchCable;
+    let power_alpha = if tool_mode == ToolMode::PowerCord {
+        1.0
+    } else {
+        wire_opacity.power.clamp(0.0, 1.0)
+    };
     let power_interactive = power_alpha >= 0.30 || tool_mode == ToolMode::PowerCord;
+    let cable_alpha_for = |color: CableColor| -> f32 {
+        if tool_mode == ToolMode::PatchCable && color == active_cable_color {
+            1.0
+        } else {
+            wire_opacity.for_cable(color)
+        }
+    };
 
     let now_secs = ui.input(|i| i.time);
     let available = ui.available_rect_before_wrap();
@@ -411,6 +534,11 @@ pub fn show_canvas(
         }
     }
 
+    // Build fast lookup of device screen rects & deterministic non-overlapping cable lanes
+    let node_rect_map: HashMap<NodeId, Rect> = node_rects.iter().copied().collect();
+    let (data_lanes, device_gutter_slot) = assign_patch_cable_lanes(sim, &rack_rects, &node_rect_map);
+    let power_lanes = assign_power_cord_lanes(sim);
+
     // Precompute routed curves for all patch cables (honoring custom waypoints)
     let mut link_curves: HashMap<LinkId, CablePath> = HashMap::with_capacity(sim.links.len());
     for link in sim.links.values() {
@@ -418,7 +546,28 @@ pub fn show_canvas(
             port_anchors.get(&(link.node_a, link.port_a)),
             port_anchors.get(&(link.node_b, link.port_b)),
         ) {
-            let curve = compute_patch_cable_path(sim, link, pa, pb, &rack_rects, rect, state);
+            let lane = data_lanes.get(&link.id).copied().unwrap_or(0);
+            let sub_a = device_gutter_slot
+                .get(&(link.id, link.node_a))
+                .copied()
+                .unwrap_or(0);
+            let sub_b = device_gutter_slot
+                .get(&(link.id, link.node_b))
+                .copied()
+                .unwrap_or(0);
+            let curve = compute_patch_cable_path(
+                sim,
+                link,
+                pa,
+                pb,
+                &rack_rects,
+                &node_rect_map,
+                lane,
+                sub_a,
+                sub_b,
+                rect,
+                state,
+            );
             link_curves.insert(link.id, curve);
         }
     }
@@ -432,7 +581,18 @@ pub fn show_canvas(
                 power_anchors.get(&pl.source_node),
                 power_anchors.get(&pl.target_node),
             ) {
-                let curve = compute_power_cord_path(sim, pl, pa, pb, &rack_rects, rect, state);
+                let lane = power_lanes.get(&pl.id).copied().unwrap_or(0);
+                let curve = compute_power_cord_path(
+                    sim,
+                    pl,
+                    pa,
+                    pb,
+                    &rack_rects,
+                    &node_rect_map,
+                    lane,
+                    rect,
+                    state,
+                );
                 power_curves.insert(pl.id, curve);
             }
         }
@@ -581,10 +741,16 @@ pub fn show_canvas(
     });
 
     let hovered_link: Option<(LinkId, usize)> =
-        if data_interactive && hovered_port.is_none() && hovered_power_socket.is_none() {
+        if hovered_port.is_none() && hovered_power_socket.is_none() {
             pointer_pos.and_then(|mp| {
                 let mut best: Option<(LinkId, usize, f32)> = None;
                 for (&lid, curve) in &link_curves {
+                    let Some(link) = sim.links.get(&lid) else {
+                        continue;
+                    };
+                    if cable_alpha_for(link.color) < 0.30 && state.selected_link != Some(lid) {
+                        continue;
+                    }
                     let (d, seg) = curve.closest_segment(mp);
                     if d < 9.0 && best.is_none_or(|(_, _, bd)| d < bd) {
                         best = Some((lid, seg, d));
@@ -626,14 +792,27 @@ pub fn show_canvas(
     };
 
     // Hit-test existing waypoint handles & '+' midpoint handles on the currently selected cable or power cord
-    let hovered_waypoint: Option<(LinkId, usize)> = if data_interactive {
+    let hovered_waypoint: Option<(LinkId, usize)> = state.selected_link.and_then(|lid| {
+        let mp = pointer_pos?;
+        let link = sim.links.get(&lid)?;
+        for (idx, wp) in link.waypoints.iter().enumerate() {
+            let sp = state.world_to_screen(rect, Pos2::new(wp.x, wp.y));
+            if sp.distance(mp) <= 10.5 {
+                return Some((lid, idx));
+            }
+        }
+        None
+    });
+
+    let hovered_midpoint: Option<(LinkId, usize)> = if hovered_waypoint.is_none() {
         state.selected_link.and_then(|lid| {
             let mp = pointer_pos?;
-            let link = sim.links.get(&lid)?;
-            for (idx, wp) in link.waypoints.iter().enumerate() {
-                let sp = state.world_to_screen(rect, Pos2::new(wp.x, wp.y));
-                if sp.distance(mp) <= 10.5 {
-                    return Some((lid, idx));
+            let curve = link_curves.get(&lid)?;
+            let seg_count = curve.seg_starts.len();
+            for seg_idx in 0..seg_count {
+                let mid = curve.segment_midpoint(seg_idx);
+                if mid.distance(mp) <= 10.5 {
+                    return Some((lid, seg_idx));
                 }
             }
             None
@@ -641,24 +820,6 @@ pub fn show_canvas(
     } else {
         None
     };
-
-    let hovered_midpoint: Option<(LinkId, usize)> =
-        if data_interactive && hovered_waypoint.is_none() {
-            state.selected_link.and_then(|lid| {
-                let mp = pointer_pos?;
-                let curve = link_curves.get(&lid)?;
-                let seg_count = curve.seg_starts.len();
-                for seg_idx in 0..seg_count {
-                    let mid = curve.segment_midpoint(seg_idx);
-                    if mid.distance(mp) <= 10.5 {
-                        return Some((lid, seg_idx));
-                    }
-                }
-                None
-            })
-        } else {
-            None
-        };
 
     let hovered_power_waypoint: Option<(PowerLinkId, usize)> = if power_interactive {
         state.selected_power_link.and_then(|plid| {
@@ -1073,29 +1234,27 @@ pub fn show_canvas(
         }
     }
 
-    // 6. Draw 19-inch Rack Cabinets (background chassis + rails + empty U-slots)
+    // 6. Draw 19-inch Rack Cabinets (always 100% readable)
     let is_dragging_rack_hw = active_rack_drag_info.is_some();
-    if gear_alpha > 0.01 {
-        for &rid in &rack_ids {
-            let rack = &sim.racks[&rid];
-            let r_rect = rack_rects[&rid];
-            let is_selected = state.selected_rack == Some(rid);
-            let is_hovered = hovered_rack == Some(rid) && hovered_node.is_none();
-            let snap_for_rack = snap_candidate
-                .filter(|(sr, _, _, _)| *sr == rid)
-                .map(|(_, u, h, valid)| (u, h, valid));
+    for &rid in &rack_ids {
+        let rack = &sim.racks[&rid];
+        let r_rect = rack_rects[&rid];
+        let is_selected = state.selected_rack == Some(rid);
+        let is_hovered = hovered_rack == Some(rid) && hovered_node.is_none();
+        let snap_for_rack = snap_candidate
+            .filter(|(sr, _, _, _)| *sr == rid)
+            .map(|(_, u, h, valid)| (u, h, valid));
 
-            draw_rack_cabinet(
-                &painter,
-                r_rect,
-                rack,
-                state.zoom,
-                is_selected,
-                is_hovered,
-                is_dragging_rack_hw,
-                snap_for_rack,
-            );
-        }
+        draw_rack_cabinet(
+            &painter,
+            r_rect,
+            rack,
+            state.zoom,
+            is_selected,
+            is_hovered,
+            is_dragging_rack_hw,
+            snap_for_rack,
+        );
     }
 
     // 7. Draw Expanding Visual Ripples (Delivery / ARP Resolved)
@@ -1118,80 +1277,57 @@ pub fn show_canvas(
         );
     }
 
-    // 8. Draw Devices (Rack-Mounted Faceplates + Floor Workstations/Cloud)
-    if gear_alpha > 0.01 {
-        for (nid, r) in &node_rects {
-            let dev = &sim.devices[nid];
-            let is_selected = state.selected_node == Some(*nid);
-            let is_hovered = hovered_node == Some(*nid);
-            let is_ping_src = state.ping_source == Some(*nid);
-            let is_being_reracked = state.dragging_rack_node == Some(*nid);
-            let h_port = hovered_port
-                .filter(|(hn, _, _)| *hn == *nid)
-                .map(|(_, p, _)| p);
-            let c_port = state
-                .cable_from
-                .filter(|(cn, _)| *cn == *nid)
-                .map(|(_, p)| p);
+    // 8. Draw Devices (always 100% readable — wire opacity sliders only control wires!)
+    for (nid, r) in &node_rects {
+        let dev = &sim.devices[nid];
+        let is_selected = state.selected_node == Some(*nid);
+        let is_hovered = hovered_node == Some(*nid);
+        let is_ping_src = state.ping_source == Some(*nid);
+        let is_being_reracked = state.dragging_rack_node == Some(*nid);
+        let h_port = hovered_port
+            .filter(|(hn, _, _)| *hn == *nid)
+            .map(|(_, p, _)| p);
+        let c_port = state
+            .cable_from
+            .filter(|(cn, _)| *cn == *nid)
+            .map(|(_, p)| p);
 
-            let outlets_used = if dev.kind.can_supply_power() {
-                sim.power_outlets_used(*nid)
-            } else {
-                0
-            };
-            if dev.rack_mount.is_some() {
-                draw_rack_mounted_device(
-                    &painter,
-                    *r,
-                    dev,
-                    outlets_used,
-                    state.zoom,
-                    sim.current_tick,
-                    now_secs,
-                    is_selected,
-                    is_hovered,
-                    is_ping_src,
-                    is_being_reracked,
-                    h_port,
-                    c_port,
-                );
-            } else {
-                draw_floor_device_card(
-                    &painter,
-                    *r,
-                    dev,
-                    outlets_used,
-                    state.zoom,
-                    sim.current_tick,
-                    now_secs,
-                    is_selected,
-                    is_hovered,
-                    is_ping_src,
-                    h_port,
-                    c_port,
-                );
-            }
-        }
-
-        // Apply independent Gear layer dimming ONLY to racks & hardware (never touching cables!)
-        if gear_alpha < 0.99 {
-            let dim_cover = ((1.0 - gear_alpha) * 235.0).round() as u8;
-            let veil = Color32::from_rgba_unmultiplied(
-                theme::BG_CANVAS.r(),
-                theme::BG_CANVAS.g(),
-                theme::BG_CANVAS.b(),
-                dim_cover,
+        let outlets_used = if dev.kind.can_supply_power() {
+            sim.power_outlets_used(*nid)
+        } else {
+            0
+        };
+        if dev.rack_mount.is_some() {
+            draw_rack_mounted_device(
+                &painter,
+                *r,
+                dev,
+                outlets_used,
+                state.zoom,
+                sim.current_tick,
+                now_secs,
+                is_selected,
+                is_hovered,
+                is_ping_src,
+                is_being_reracked,
+                h_port,
+                c_port,
             );
-            for &rid in &rack_ids {
-                if let Some(&r_rect) = rack_rects.get(&rid) {
-                    painter.rect_filled(r_rect.expand(16.0 * state.zoom), CornerRadius::same(8), veil);
-                }
-            }
-            for (nid, r) in &node_rects {
-                if sim.devices[nid].rack_mount.is_none() {
-                    painter.rect_filled(r.expand(4.0), CornerRadius::same(9), veil);
-                }
-            }
+        } else {
+            draw_floor_device_card(
+                &painter,
+                *r,
+                dev,
+                outlets_used,
+                state.zoom,
+                sim.current_tick,
+                now_secs,
+                is_selected,
+                is_hovered,
+                is_ping_src,
+                h_port,
+                c_port,
+            );
         }
     }
 
@@ -1360,20 +1496,18 @@ pub fn show_canvas(
         }
     }
 
-    // 9. Draw Colored Patch Cables ON TOP of faceplates (with layer-filtered opacity!)
-    let d_alpha = if tool_mode == ToolMode::PatchCable {
-        1.0
-    } else {
-        data_alpha
-    };
-    if d_alpha > 0.01 {
+    // 9. Draw Colored Patch Cables ON TOP of faceplates (per-color wire opacity!)
     for link in sim.links.values() {
         let Some(curve) = link_curves.get(&link.id) else {
             continue;
         };
         let is_selected = state.selected_link == Some(link.id);
         let is_hovered = hovered_link.is_some_and(|(lid, _)| lid == link.id);
-        let eff_alpha = if is_selected { 1.0 } else { d_alpha };
+        let color_alpha = cable_alpha_for(link.color);
+        let eff_alpha = if is_selected { 1.0 } else { color_alpha };
+        if eff_alpha <= 0.01 {
+            continue;
+        }
         let has_traffic = sim.in_flight.iter().any(|f| f.link_id == link.id);
 
         let jacket = theme::cable_color(link.color);
@@ -1399,7 +1533,6 @@ pub fn show_canvas(
             2.3
         };
 
-        // Subtle drop-shadow under cable so front patch cords look 3D over rack faceplates
         curve.draw(
             &painter,
             fade_stroke(
@@ -1422,9 +1555,12 @@ pub fn show_canvas(
                 Vec2::ZERO,
             );
         }
-        curve.draw(&painter, fade_stroke(Stroke::new(width, base_color), eff_alpha), Vec2::ZERO);
+        curve.draw(
+            &painter,
+            fade_stroke(Stroke::new(width, base_color), eff_alpha),
+            Vec2::ZERO,
+        );
 
-        // RJ45 connector boot plugs at both ends
         let boot_r = (3.6 * state.zoom).clamp(2.5, 5.2);
         let boot_col = if link.up { jacket } else { theme::ACCENT_RED };
         let start_pt = curve.start();
@@ -1434,8 +1570,7 @@ pub fn show_canvas(
         painter.circle_filled(end_pt, boot_r + 1.0, fade_color(theme::BG_CANVAS, eff_alpha));
         painter.circle_filled(end_pt, boot_r, fade_color(boot_col, eff_alpha));
 
-        // Draw draggable bend handles + '+' segment handles when this patch cable is selected!
-        if is_selected && data_interactive {
+        if is_selected {
             for seg_idx in 0..curve.seg_starts.len() {
                 let mid = curve.segment_midpoint(seg_idx);
                 let is_mid_hot = hovered_midpoint == Some((link.id, seg_idx));
@@ -1480,7 +1615,11 @@ pub fn show_canvas(
         if !link.up {
             let mid = curve.eval(0.5);
             painter.circle_filled(mid, 8.0, fade_color(theme::BG_CANVAS, eff_alpha));
-            painter.circle_stroke(mid, 8.0, fade_stroke(Stroke::new(1.5_f32, theme::ACCENT_RED), eff_alpha));
+            painter.circle_stroke(
+                mid,
+                8.0,
+                fade_stroke(Stroke::new(1.5_f32, theme::ACCENT_RED), eff_alpha),
+            );
             painter.text(
                 mid,
                 Align2::CENTER_CENTER,
@@ -1502,7 +1641,6 @@ pub fn show_canvas(
             draw_pill_label(&painter, curve.eval(0.16), &p_a_name, jacket);
             draw_pill_label(&painter, curve.eval(0.84), &p_b_name, jacket);
         }
-    }
     }
 
     // 10. Live Patch-Cable / Power-Cord preview or Ping targeting line
@@ -1548,8 +1686,7 @@ pub fn show_canvas(
         }
     }
 
-    // 11. Animated In-Flight Packet Orbs gliding along Patch Cables (with data layer opacity!)
-    if d_alpha > 0.01 {
+    // 11. Animated In-Flight Packet Orbs gliding along Patch Cables (respecting each wire color's opacity!)
     for flight in &sim.in_flight {
         let Some(base_curve) = link_curves.get(&flight.link_id) else {
             continue;
@@ -1557,6 +1694,10 @@ pub fn show_canvas(
         let Some(link) = sim.links.get(&flight.link_id) else {
             continue;
         };
+        let p_alpha = cable_alpha_for(link.color);
+        if p_alpha <= 0.01 {
+            continue;
+        }
 
         let forward = flight.from_node == link.node_a && flight.from_port == link.port_a;
         let eval_dir = |u: f32| {
@@ -1565,13 +1706,13 @@ pub fn show_canvas(
         };
 
         let t = flight.progress(sim.current_tick, sub_tick_alpha);
-        let col = fade_color(theme::packet_color(flight.visual), d_alpha);
-        let core = fade_color(theme::packet_core_color(flight.visual), d_alpha);
+        let col = fade_color(theme::packet_color(flight.visual), p_alpha);
+        let core = fade_color(theme::packet_core_color(flight.visual), p_alpha);
 
         for step in [3, 2, 1] {
             let trail_t = (t - step as f32 * 0.042).max(0.0);
             let trail_pos = eval_dir(trail_t);
-            let trail_alpha = (((115 - step * 28).max(15) as f32) * d_alpha).round() as u8;
+            let trail_alpha = (((115 - step * 28).max(15) as f32) * p_alpha).round() as u8;
             let trail_r = (5.4 - step as f32 * 1.1) * state.zoom.clamp(0.7, 1.3);
             painter.circle_filled(
                 trail_pos,
@@ -1589,13 +1730,13 @@ pub fn show_canvas(
                 col.r(),
                 col.g(),
                 col.b(),
-                (50.0 * d_alpha).round() as u8,
+                (50.0 * p_alpha).round() as u8,
             ),
         );
         painter.circle_filled(pos, orb_r, col);
         painter.circle_filled(pos, orb_r * 0.48, core);
 
-        if state.zoom >= 0.58 && d_alpha >= 0.4 {
+        if state.zoom >= 0.58 && p_alpha >= 0.4 {
             let short_tag = match flight.visual {
                 PacketVisualKind::IcmpRequest => "ICMP",
                 PacketVisualKind::IcmpReply => "REPLY",
@@ -1609,7 +1750,6 @@ pub fn show_canvas(
                 col,
             );
         }
-    }
     }
 
     // 12. Visual Drop Shockwaves & Floating Drop Reason Pills
@@ -1753,125 +1893,167 @@ pub fn show_canvas(
         handle_port_click(sim, state, nid, pid, active_cable_color, now_secs);
     }
 
-    // 16. Canvas Overlay HUD + Interactive Bottom-Left Per-Layer Opacity Mixer
+    // 16. Canvas Overlay HUD + Interactive Bottom-Left Color-Coded Wire Opacity Mixer
     draw_canvas_hud(&painter, rect, state, tool_mode, active_cable_color, now_secs);
-    show_layer_filter_hud(ui.ctx(), rect, layers);
+    show_wire_opacity_hud(ui.ctx(), rect, wire_opacity);
 
     outcome
 }
 
-/// Floating bottom-left canvas HUD with independent opacity sliders for Data, Power, and Gear,
-/// plus click-to-solo labels and an All 100% reset button.
-fn show_layer_filter_hud(ctx: &egui::Context, canvas_rect: Rect, layers: &mut LayerOpacity) {
-    let pos = Pos2::new(canvas_rect.left() + 12.0, canvas_rect.bottom() - 42.0);
-    egui::Area::new(egui::Id::new("layer_filter_hud"))
+/// Floating bottom-left canvas HUD with per-color opacity sliders strictly for wires
+/// (each Cat6/Fiber patch cable jacket color + AC power cords). Hardware always stays 100% opaque.
+fn show_wire_opacity_hud(ctx: &egui::Context, canvas_rect: Rect, wires: &mut WireOpacity) {
+    let hud_h = if wires.expanded { 90.0 } else { 36.0 };
+    let pos = Pos2::new(canvas_rect.left() + 12.0, canvas_rect.bottom() - hud_h - 10.0);
+
+    egui::Area::new(egui::Id::new("wire_opacity_hud"))
         .fixed_pos(pos)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             egui::Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(17, 24, 39, 235))
+                .fill(Color32::from_rgba_unmultiplied(17, 24, 39, 238))
                 .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
                 .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::symmetric(10, 5))
+                .inner_margin(egui::Margin::symmetric(10, 6))
                 .show(ui, |ui| {
-                    ui.spacing_mut().slider_width = 56.0;
+                    ui.spacing_mut().slider_width = 48.0;
+
+                    // Header row
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("LAYERS")
-                                .monospace()
-                                .strong()
-                                .size(10.5)
-                                .color(theme::TEXT_MUTED),
-                        );
-
+                        let arrow = if wires.expanded { "▼" } else { "▲" };
                         if ui
-                            .selectable_label(layers.is_all_full(), "All")
-                            .on_hover_text("Reset all layers to 100% opacity (Key 1)")
+                            .small_button(
+                                RichText::new(format!("{arrow} WIRE OPACITY"))
+                                    .monospace()
+                                    .strong()
+                                    .size(10.5)
+                                    .color(theme::TEXT_SECONDARY),
+                            )
                             .clicked()
                         {
-                            *layers = LayerOpacity::all_full();
+                            wires.expanded = !wires.expanded;
                         }
 
+                        if ui
+                            .selectable_label(wires.is_all_full(), "All 100%")
+                            .on_hover_text("Reset all wire colors to 100% opacity")
+                            .clicked()
+                        {
+                            wires.set_all(1.0);
+                        }
+                        if ui
+                            .small_button("Dim All")
+                            .on_hover_text("Dim all wires to 15% opacity")
+                            .clicked()
+                        {
+                            wires.set_all(0.15);
+                        }
+                        if ui
+                            .small_button("Hide All")
+                            .on_hover_text("Hide all wires (0% opacity)")
+                            .clicked()
+                        {
+                            wires.set_all(0.0);
+                        }
+                    });
+
+                    if !wires.expanded {
+                        return;
+                    }
+
+                    ui.add_space(4.0);
+
+                    // Row 1: LAN, Uplink, Mgmt, Power (each sorted by cable type & color-coded)
+                    ui.horizontal(|ui| {
+                        wire_color_slider(ui, wires, CableColor::Cyan);
+                        ui.separator();
+                        wire_color_slider(ui, wires, CableColor::Yellow);
+                        ui.separator();
+                        wire_color_slider(ui, wires, CableColor::Green);
                         ui.separator();
 
-                        // Independent Data Cables & Packets Opacity
+                        // AC Power cord cable type
+                        let pwr_solo = wires.power >= 0.99
+                            && CableColor::ALL.iter().all(|&c| wires.for_cable(c) <= 0.20);
                         if ui
                             .selectable_label(
-                                layers.data >= 0.99 && layers.power < 0.5,
-                                RichText::new("🔌 Data").color(theme::ACCENT_CYAN),
+                                pwr_solo,
+                                RichText::new("⚡ Power")
+                                    .size(10.5)
+                                    .strong()
+                                    .color(if pwr_solo {
+                                        Color32::WHITE
+                                    } else {
+                                        theme::ACCENT_POWER_LIVE
+                                    }),
                             )
-                            .on_hover_text("Click to solo Data layer (Key 2)")
+                            .on_hover_text("Click to solo AC Power cords (click again for All)")
                             .clicked()
                         {
-                            layers.solo_data();
+                            wires.solo_power();
                         }
-                        let mut data_pct = (layers.data * 100.0).round() as u32;
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut data_pct, 0..=100)
-                                    .suffix("%")
-                                    .max_decimals(0),
-                            )
-                            .on_hover_text("Opacity of Cat6 patch cables & packets")
-                            .changed()
-                        {
-                            layers.data = data_pct as f32 / 100.0;
-                        }
-
-                        ui.separator();
-
-                        // Independent Power Cords Opacity
-                        if ui
-                            .selectable_label(
-                                layers.power >= 0.99 && layers.data < 0.5,
-                                RichText::new("⚡ Power").color(theme::ACCENT_POWER_LIVE),
-                            )
-                            .on_hover_text("Click to solo Power layer (Key 3)")
-                            .clicked()
-                        {
-                            layers.solo_power();
-                        }
-                        let mut pwr_pct = (layers.power * 100.0).round() as u32;
+                        let mut pwr_pct = (wires.power * 100.0).round() as u32;
                         if ui
                             .add(
                                 egui::Slider::new(&mut pwr_pct, 0..=100)
                                     .suffix("%")
                                     .max_decimals(0),
                             )
-                            .on_hover_text("Opacity of AC power cords & sockets")
+                            .on_hover_text("Opacity of AC Power cords")
                             .changed()
                         {
-                            layers.power = pwr_pct as f32 / 100.0;
+                            wires.power = pwr_pct as f32 / 100.0;
                         }
+                    });
 
+                    // Row 2: Server, Fiber, WAN
+                    ui.horizontal(|ui| {
+                        wire_color_slider(ui, wires, CableColor::Violet);
                         ui.separator();
-
-                        // Independent Gear / Racks Opacity
-                        if ui
-                            .selectable_label(
-                                layers.gear >= 0.99 && layers.data < 0.5 && layers.power < 0.5,
-                                RichText::new("🖥 Gear").color(theme::ACCENT_EMERALD),
-                            )
-                            .on_hover_text("Click to solo Racks & Hardware (Key 4)")
-                            .clicked()
-                        {
-                            layers.solo_gear();
-                        }
-                        let mut gear_pct = (layers.gear * 100.0).round() as u32;
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut gear_pct, 0..=100)
-                                    .suffix("%")
-                                    .max_decimals(0),
-                            )
-                            .on_hover_text("Opacity of racks & hardware only (leaves cables untouched)")
-                            .changed()
-                        {
-                            layers.gear = gear_pct as f32 / 100.0;
-                        }
+                        wire_color_slider(ui, wires, CableColor::Orange);
+                        ui.separator();
+                        wire_color_slider(ui, wires, CableColor::Red);
                     });
                 });
         });
+}
+
+fn wire_color_slider(ui: &mut egui::Ui, wires: &mut WireOpacity, color: CableColor) {
+    let c32 = theme::cable_color(color);
+    let is_solo = wires.for_cable(color) >= 0.99
+        && wires.power <= 0.20
+        && CableColor::ALL
+            .iter()
+            .all(|&c| c == color || wires.for_cable(c) <= 0.20);
+    if ui
+        .selectable_label(
+            is_solo,
+            RichText::new(format!("● {}", color.short_type()))
+                .size(10.5)
+                .strong()
+                .color(if is_solo { Color32::WHITE } else { c32 }),
+        )
+        .on_hover_text(format!(
+            "Click to solo {} cables (click again for All)",
+            color.label()
+        ))
+        .clicked()
+    {
+        wires.solo_cable(color);
+    }
+    let val = wires.for_cable_mut(color);
+    let mut pct = (*val * 100.0).round() as u32;
+    if ui
+        .add(
+            egui::Slider::new(&mut pct, 0..=100)
+                .suffix("%")
+                .max_decimals(0),
+        )
+        .on_hover_text(format!("Opacity of {} cables", color.label()))
+        .changed()
+    {
+        *val = pct as f32 / 100.0;
+    }
 }
 
 fn handle_power_click(
@@ -2099,12 +2281,136 @@ fn power_socket_screen_pos(
     }
 }
 
+/// Deterministically assign non-overlapping parallel routing lanes per rack/corridor
+/// and per-device horizontal gutter offsets so default patch cables never stack on top of each other.
+fn assign_patch_cable_lanes(
+    sim: &Simulation,
+    rack_rects: &HashMap<RackId, Rect>,
+    node_rects: &HashMap<NodeId, Rect>,
+) -> (HashMap<LinkId, usize>, HashMap<(LinkId, NodeId), usize>) {
+    let mut link_lanes: HashMap<LinkId, usize> = HashMap::new();
+    let mut rack_right_counts: HashMap<RackId, usize> = HashMap::new();
+    let mut rack_left_counts: HashMap<RackId, usize> = HashMap::new();
+    let mut floor_count: usize = 0;
+
+    let mut device_gutter_counts: HashMap<NodeId, usize> = HashMap::new();
+    let mut device_gutter_slot: HashMap<(LinkId, NodeId), usize> = HashMap::new();
+
+    for link in sim.links.values() {
+        let mount_a = sim.device(link.node_a).and_then(|d| d.rack_mount);
+        let mount_b = sim.device(link.node_b).and_then(|d| d.rack_mount);
+
+        if mount_a.is_some() {
+            let c = device_gutter_counts.entry(link.node_a).or_insert(0);
+            device_gutter_slot.insert((link.id, link.node_a), *c);
+            *c += 1;
+        }
+        if mount_b.is_some() {
+            let c = device_gutter_counts.entry(link.node_b).or_insert(0);
+            device_gutter_slot.insert((link.id, link.node_b), *c);
+            *c += 1;
+        }
+
+        let lane = match (mount_a, mount_b) {
+            (Some(ma), Some(mb)) if ma.rack_id == mb.rack_id => {
+                let c = rack_right_counts.entry(ma.rack_id).or_insert(0);
+                let idx = *c;
+                *c += 1;
+                idx
+            }
+            (Some(ma), None) => {
+                let r_center_x = rack_rects
+                    .get(&ma.rack_id)
+                    .map(|r| r.center().x)
+                    .unwrap_or(0.0);
+                let f_x = node_rects
+                    .get(&link.node_b)
+                    .map(|r| r.center().x)
+                    .unwrap_or(0.0);
+                let map = if f_x < r_center_x {
+                    &mut rack_left_counts
+                } else {
+                    &mut rack_right_counts
+                };
+                let c = map.entry(ma.rack_id).or_insert(0);
+                let idx = *c;
+                *c += 1;
+                idx
+            }
+            (None, Some(mb)) => {
+                let r_center_x = rack_rects
+                    .get(&mb.rack_id)
+                    .map(|r| r.center().x)
+                    .unwrap_or(0.0);
+                let f_x = node_rects
+                    .get(&link.node_a)
+                    .map(|r| r.center().x)
+                    .unwrap_or(0.0);
+                let map = if f_x < r_center_x {
+                    &mut rack_left_counts
+                } else {
+                    &mut rack_right_counts
+                };
+                let c = map.entry(mb.rack_id).or_insert(0);
+                let idx = *c;
+                *c += 1;
+                idx
+            }
+            (Some(ma), Some(_mb)) => {
+                let c = rack_right_counts.entry(ma.rack_id).or_insert(0);
+                let idx = *c;
+                *c += 1;
+                idx
+            }
+            (None, None) => {
+                let idx = floor_count;
+                floor_count += 1;
+                idx
+            }
+        };
+        link_lanes.insert(link.id, lane);
+    }
+
+    (link_lanes, device_gutter_slot)
+}
+
+fn assign_power_cord_lanes(sim: &Simulation) -> HashMap<PowerLinkId, usize> {
+    let mut lanes: HashMap<PowerLinkId, usize> = HashMap::new();
+    let mut rack_counts: HashMap<RackId, usize> = HashMap::new();
+    let mut floor_count: usize = 0;
+
+    for pl in sim.power_links.values() {
+        let rack_id = sim
+            .device(pl.target_node)
+            .and_then(|d| d.rack_mount.map(|m| m.rack_id))
+            .or_else(|| {
+                sim.device(pl.source_node)
+                    .and_then(|d| d.rack_mount.map(|m| m.rack_id))
+            });
+        let lane = if let Some(rid) = rack_id {
+            let c = rack_counts.entry(rid).or_insert(0);
+            let idx = *c;
+            *c += 1;
+            idx
+        } else {
+            let idx = floor_count;
+            floor_count += 1;
+            idx
+        };
+        lanes.insert(pl.id, lane);
+    }
+    lanes
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compute_power_cord_path(
     sim: &Simulation,
     pl: &PowerLink,
     pa: Pos2,
     pb: Pos2,
     rack_rects: &HashMap<RackId, Rect>,
+    node_rects: &HashMap<NodeId, Rect>,
+    lane: usize,
     canvas_rect: Rect,
     state: &CanvasState,
 ) -> CablePath {
@@ -2119,45 +2425,72 @@ fn compute_power_cord_path(
     }
 
     let zoom = state.zoom;
+    let radius = 8.0 * zoom;
     let mount_a = sim.device(pl.source_node).and_then(|d| d.rack_mount);
     let mount_b = sim.device(pl.target_node).and_then(|d| d.rack_mount);
 
+    // Same-rack power cord: neat orthogonal bus down the rack's LEFT AC power raceway
     if let (Some(ma), Some(mb)) = (mount_a, mount_b) {
         if ma.rack_id == mb.rack_id {
             if let Some(&r_rect) = rack_rects.get(&ma.rack_id) {
-                let lane = (pl.id.0 % 6) as f32;
-                let bus_x = r_rect.left() - (16.0 + lane * 9.0) * zoom;
-                return CablePath::from_bezier(
-                    pa,
-                    Pos2::new(bus_x, pa.y),
-                    Pos2::new(bus_x, pb.y),
-                    pb,
+                let bus_x = r_rect.left() - (16.0 + lane as f32 * 8.0) * zoom;
+                return CablePath::from_orthogonal_rounded(
+                    &[pa, Pos2::new(bus_x, pa.y), Pos2::new(bus_x, pb.y), pb],
+                    radius,
                 );
             }
         }
     }
 
-    let dist = pa.distance(pb);
-    let sag = (dist * 0.18).clamp(20.0 * zoom, 85.0 * zoom);
-    let dx = (pb.x - pa.x) * 0.28;
-    CablePath::from_bezier(
-        pa,
-        Pos2::new(pa.x + dx, pa.y + sag * 0.5),
-        Pos2::new(pb.x - dx, pb.y + sag),
-        pb,
+    // Floor Wall Outlet -> Rack UPS/PDU: run cleanly into the rack's left AC power bus
+    if let (None, Some(mb)) = (mount_a, mount_b) {
+        if let Some(&r_rect) = rack_rects.get(&mb.rack_id) {
+            let bus_x = r_rect.left() - (16.0 + lane as f32 * 8.0) * zoom;
+            let mid_x = if pa.x < bus_x {
+                bus_x
+            } else {
+                r_rect.left() - 22.0 * zoom
+            };
+            return CablePath::from_orthogonal_rounded(
+                &[pa, Pos2::new(mid_x, pa.y), Pos2::new(mid_x, pb.y), pb],
+                radius,
+            );
+        }
+    }
+
+    // Floor Wall Outlet -> Floor PC/Laptop: clean orthogonal elbow below the target card
+    let drop_y = node_rects
+        .get(&pl.target_node)
+        .map(|r| r.bottom() + (16.0 + lane as f32 * 7.0) * zoom)
+        .unwrap_or(pb.y + 18.0 * zoom);
+    let stub_x = pa.x + (18.0 + lane as f32 * 8.0) * zoom;
+    CablePath::from_orthogonal_rounded(
+        &[
+            pa,
+            Pos2::new(stub_x, pa.y),
+            Pos2::new(stub_x, drop_y),
+            Pos2::new(pb.x, drop_y),
+            pb,
+        ],
+        radius,
     )
 }
 
-/// Build a smooth routed path for a patch cable:
-/// - If the user has added custom bend `waypoints`, spline smoothly through every waypoint.
-/// - Otherwise, automatically route intra-rack cables along the side cable-management channel
-///   and cross-rack/workstation cables as natural catenary drapes.
+/// Build a structured, readable routed path for a patch cable:
+/// - Custom user `waypoints`: smooth Catmull-Rom spline through every handle.
+/// - Default automatic routing: crisp rounded-90° datacenter comb routing along U-slot seams
+///   and side cable-management raceways so cables never slash diagonally across faceplates or text.
+#[allow(clippy::too_many_arguments)]
 fn compute_patch_cable_path(
     sim: &Simulation,
     link: &Link,
     pa: Pos2,
     pb: Pos2,
     rack_rects: &HashMap<RackId, Rect>,
+    node_rects: &HashMap<NodeId, Rect>,
+    lane: usize,
+    sub_a: usize,
+    sub_b: usize,
     canvas_rect: Rect,
     state: &CanvasState,
 ) -> CablePath {
@@ -2172,29 +2505,127 @@ fn compute_patch_cable_path(
     }
 
     let zoom = state.zoom;
+    let radius = 7.0 * zoom;
     let mount_a = sim.device(link.node_a).and_then(|d| d.rack_mount);
     let mount_b = sim.device(link.node_b).and_then(|d| d.rack_mount);
 
-    if let (Some(ma), Some(mb)) = (mount_a, mount_b) {
-        if ma.rack_id == mb.rack_id {
+    let gutter_y_for = |nid: NodeId, port_pos: Pos2, sub: usize| -> f32 {
+        let offset = (sub as f32 % 3.0 - 1.0) * 1.8 * zoom;
+        node_rects
+            .get(&nid)
+            .map(|r| r.bottom() + 2.5 * zoom + offset)
+            .unwrap_or(port_pos.y + 18.0 * zoom)
+    };
+
+    match (mount_a, mount_b) {
+        // 1. Same-Rack Patch Cable: drop to U-slot seam -> right cable-management raceway -> target U-slot seam
+        (Some(ma), Some(mb)) if ma.rack_id == mb.rack_id => {
             if let Some(&r_rect) = rack_rects.get(&ma.rack_id) {
-                let lane = (link.id.0 % 5) as f32;
-                let channel_x = r_rect.right() + (18.0 + lane * 11.0) * zoom;
-                let c1 = Pos2::new(channel_x, pa.y + 8.0 * zoom);
-                let c2 = Pos2::new(channel_x, pb.y + 8.0 * zoom);
-                return CablePath::from_bezier(pa, c1, c2, pb);
+                let ga = gutter_y_for(link.node_a, pa, sub_a);
+                let gb = gutter_y_for(link.node_b, pb, sub_b);
+                let channel_x = r_rect.right() + (18.0 + lane as f32 * 9.5) * zoom;
+                return CablePath::from_orthogonal_rounded(
+                    &[
+                        pa,
+                        Pos2::new(pa.x, ga),
+                        Pos2::new(channel_x, ga),
+                        Pos2::new(channel_x, gb),
+                        Pos2::new(pb.x, gb),
+                        pb,
+                    ],
+                    radius,
+                );
             }
         }
+
+        // 2. Cross-Rack Patch Cable: Rack A raceway -> clean inter-rack aisle -> Rack B raceway
+        (Some(ma), Some(mb)) => {
+            if let (Some(&ra), Some(&rb)) = (rack_rects.get(&ma.rack_id), rack_rects.get(&mb.rack_id))
+            {
+                let ga = gutter_y_for(link.node_a, pa, sub_a);
+                let gb = gutter_y_for(link.node_b, pb, sub_b);
+                let exit_a = if rb.center().x >= ra.center().x {
+                    ra.right() + (18.0 + lane as f32 * 9.5) * zoom
+                } else {
+                    ra.left() - (32.0 + lane as f32 * 9.5) * zoom
+                };
+                let exit_b = if ra.center().x >= rb.center().x {
+                    rb.right() + (18.0 + lane as f32 * 9.5) * zoom
+                } else {
+                    rb.left() - (32.0 + lane as f32 * 9.5) * zoom
+                };
+                let mid_x = (exit_a + exit_b) * 0.5;
+                return CablePath::from_orthogonal_rounded(
+                    &[
+                        pa,
+                        Pos2::new(pa.x, ga),
+                        Pos2::new(exit_a, ga),
+                        Pos2::new(mid_x, ga),
+                        Pos2::new(mid_x, gb),
+                        Pos2::new(exit_b, gb),
+                        Pos2::new(pb.x, gb),
+                        pb,
+                    ],
+                    radius,
+                );
+            }
+        }
+
+        // 3. Rack <-> Floor Endpoint (PC / Laptop / Cloud):
+        //    Route cleanly through a side corridor into the exact U-slot seam so no device labels are crossed!
+        (Some(mr), None) | (None, Some(mr)) => {
+            if let Some(&r_rect) = rack_rects.get(&mr.rack_id) {
+                let rack_is_a = mount_a.is_some();
+                let (r_nid, r_pos, r_sub, f_pos) = if rack_is_a {
+                    (link.node_a, pa, sub_a, pb)
+                } else {
+                    (link.node_b, pb, sub_b, pa)
+                };
+                let r_gutter = gutter_y_for(r_nid, r_pos, r_sub);
+                let f_stub_y = f_pos.y + (16.0 + lane as f32 * 7.5) * zoom;
+
+                let mut pts = if f_pos.x < r_rect.center().x {
+                    // Floor node is to the LEFT of the rack:
+                    // Drop from PC -> vertical riser between PC and rack -> glide neatly along U-slot seam -> pop into RJ45!
+                    let corridor_x = (r_rect.left() - (48.0 + lane as f32 * 9.5) * zoom)
+                        .max(f_pos.x + 28.0 * zoom);
+                    vec![
+                        f_pos,
+                        Pos2::new(f_pos.x, f_stub_y),
+                        Pos2::new(corridor_x, f_stub_y),
+                        Pos2::new(corridor_x, r_gutter),
+                        Pos2::new(r_pos.x, r_gutter),
+                        r_pos,
+                    ]
+                } else {
+                    // Floor node is to the RIGHT of the rack:
+                    // Drop from floor node -> rack's right cable-management raceway -> U-slot seam -> RJ45!
+                    let channel_x = r_rect.right() + (18.0 + lane as f32 * 9.5) * zoom;
+                    vec![
+                        f_pos,
+                        Pos2::new(f_pos.x, f_stub_y),
+                        Pos2::new(channel_x, f_stub_y),
+                        Pos2::new(channel_x, r_gutter),
+                        Pos2::new(r_pos.x, r_gutter),
+                        r_pos,
+                    ]
+                };
+
+                if rack_is_a {
+                    pts.reverse();
+                }
+                return CablePath::from_orthogonal_rounded(&pts, radius);
+            }
+        }
+
+        // 4. Floor <-> Floor Endpoint
+        (None, None) => {}
     }
 
-    let dist = pa.distance(pb);
-    let sag = (dist * 0.22).clamp(26.0 * zoom, 105.0 * zoom);
-    let dx = (pb.x - pa.x) * 0.18;
-    CablePath::from_bezier(
-        pa,
-        Pos2::new(pa.x + dx, pa.y + sag),
-        Pos2::new(pb.x - dx, pb.y + sag),
-        pb,
+    let bus_y = pa.y.max(pb.y) + (20.0 + lane as f32 * 9.0) * zoom;
+    CablePath::from_orthogonal_rounded(
+        &[pa, Pos2::new(pa.x, bus_y), Pos2::new(pb.x, bus_y), pb],
+        radius,
     )
 }
 
@@ -2244,36 +2675,36 @@ fn draw_rack_cabinet(
         StrokeKind::Middle,
     );
 
-    // Left AC Power Bus Channel + Right Cat6 Cable-Management Channel guides
+    // Left AC Power Bus Channel + Right Cat6 Cable-Management Raceway trays
     let left_bus = Rect::from_min_max(
-        Pos2::new(rect.left() - 14.0 * zoom, rect.top() + RACK_HEADER_H * zoom),
+        Pos2::new(rect.left() - 36.0 * zoom, rect.top() + RACK_HEADER_H * zoom),
         Pos2::new(rect.left() - 2.0 * zoom, rect.bottom() - RACK_FOOTER_H * zoom),
     );
     painter.rect_filled(
         left_bus,
-        CornerRadius::same(3),
-        Color32::from_rgba_unmultiplied(36, 30, 18, 130),
+        CornerRadius::same(4),
+        Color32::from_rgba_unmultiplied(36, 30, 18, 95),
     );
     painter.rect_stroke(
         left_bus,
-        CornerRadius::same(3),
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(120, 95, 30, 110)),
+        CornerRadius::same(4),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(120, 95, 30, 90)),
         StrokeKind::Middle,
     );
 
     let chan_rect = Rect::from_min_max(
         Pos2::new(rect.right() + 2.0 * zoom, rect.top() + RACK_HEADER_H * zoom),
-        Pos2::new(rect.right() + 14.0 * zoom, rect.bottom() - RACK_FOOTER_H * zoom),
+        Pos2::new(rect.right() + 44.0 * zoom, rect.bottom() - RACK_FOOTER_H * zoom),
     );
     painter.rect_filled(
         chan_rect,
-        CornerRadius::same(3),
-        Color32::from_rgba_unmultiplied(24, 34, 52, 130),
+        CornerRadius::same(4),
+        Color32::from_rgba_unmultiplied(20, 29, 46, 105),
     );
     painter.rect_stroke(
         chan_rect,
-        CornerRadius::same(3),
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(55, 70, 95, 110)),
+        CornerRadius::same(4),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(55, 70, 95, 95)),
         StrokeKind::Middle,
     );
 

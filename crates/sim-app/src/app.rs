@@ -1,9 +1,9 @@
-use crate::canvas::{show_canvas, CanvasState, LayerOpacity, ToolMode};
+use crate::canvas::{show_canvas, CanvasState, ToolMode, WireOpacity};
 use crate::event_log::{show_event_log_drawer, EventLogState};
 use crate::inspector::{InspectorAction, InspectorState};
 use crate::palette::{show_palette, PaletteAction, PaletteItemKind};
 use crate::theme;
-use egui::{Color32, CornerRadius, RichText, Sense, Stroke, Vec2};
+use egui::{Color32, CornerRadius, RichText, Stroke};
 use sim_core::{CableColor, Simulation};
 use std::fs;
 use std::path::PathBuf;
@@ -29,7 +29,7 @@ pub struct PacketForgeApp {
 
     tool_mode: ToolMode,
     active_cable_color: CableColor,
-    layers: LayerOpacity,
+    wire_opacity: WireOpacity,
     canvas: CanvasState,
     inspector: InspectorState,
     event_log: EventLogState,
@@ -52,13 +52,13 @@ impl PacketForgeApp {
 
         Self {
             sim,
-            playing: true,
+            playing: false,
             speed_multiplier: 1.0,
             tick_accumulator: 0.0,
             last_frame_instant: Instant::now(),
             tool_mode: ToolMode::Select,
             active_cable_color: CableColor::Cyan,
-            layers: LayerOpacity::all_full(),
+            wire_opacity: WireOpacity::all_full(),
             canvas,
             inspector: InspectorState::default(),
             event_log: EventLogState::default(),
@@ -122,19 +122,6 @@ impl PacketForgeApp {
         if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
             self.playing = !self.playing;
         }
-
-        // Number keys 1-4 quick-apply layer presets
-        ctx.input(|i| {
-            if i.key_pressed(egui::Key::Num1) {
-                self.layers = LayerOpacity::all_full();
-            } else if i.key_pressed(egui::Key::Num2) {
-                self.layers.solo_data();
-            } else if i.key_pressed(egui::Key::Num3) {
-                self.layers.solo_power();
-            } else if i.key_pressed(egui::Key::Num4) {
-                self.layers.solo_gear();
-            }
-        });
     }
 
     fn poll_file_dialog_results(&mut self, now_secs: f64) {
@@ -455,26 +442,31 @@ impl PacketForgeApp {
                         self.canvas.power_from = None;
                     }
 
-                    // Patch cable jacket color swatches
-                    for c in CableColor::ALL {
-                        let col = theme::cable_color(c);
-                        let active = self.active_cable_color == c;
-                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::click());
-                        ui.painter().circle_filled(r.center(), 5.0, col);
-                        if active {
-                            ui.painter().circle_stroke(
-                                r.center(),
-                                6.8,
-                                Stroke::new(1.6_f32, Color32::WHITE),
-                            );
-                        }
-                        if resp.on_hover_text(c.label()).clicked() {
-                            self.active_cable_color = c;
-                            self.tool_mode = ToolMode::PatchCable;
-                            self.canvas.ping_source = None;
-                            self.canvas.power_from = None;
-                        }
-                    }
+                    // Semantic cable type selector (each cable type has its own assigned color)
+                    egui::ComboBox::from_id_salt("toolbar_cable_type")
+                        .width(86.0)
+                        .selected_text(
+                            RichText::new(format!("● {}", self.active_cable_color.short_type()))
+                                .color(theme::cable_color(self.active_cable_color))
+                                .strong(),
+                        )
+                        .show_ui(ui, |ui| {
+                            for c in CableColor::ALL {
+                                let col = theme::cable_color(c);
+                                if ui
+                                    .selectable_value(
+                                        &mut self.active_cable_color,
+                                        c,
+                                        RichText::new(format!("● {}", c.label())).color(col),
+                                    )
+                                    .clicked()
+                                {
+                                    self.tool_mode = ToolMode::PatchCable;
+                                    self.canvas.ping_source = None;
+                                    self.canvas.power_from = None;
+                                }
+                            }
+                        });
 
                     if ui
                         .selectable_label(
@@ -700,7 +692,7 @@ impl eframe::App for PacketForgeApp {
                     &mut self.canvas,
                     self.tool_mode,
                     self.active_cable_color,
-                    &mut self.layers,
+                    &mut self.wire_opacity,
                     sub_tick_alpha,
                     &mut self.dragging_palette,
                 );

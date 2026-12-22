@@ -28,14 +28,25 @@ impl CableColor {
         CableColor::Red,
     ];
 
+    pub fn short_type(self) -> &'static str {
+        match self {
+            CableColor::Cyan => "LAN",
+            CableColor::Yellow => "Uplink",
+            CableColor::Green => "Mgmt",
+            CableColor::Violet => "Server",
+            CableColor::Orange => "Fiber",
+            CableColor::Red => "WAN",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
-            CableColor::Cyan => "Cat6 Cyan (LAN)",
-            CableColor::Yellow => "Cat6 Yellow (Uplink)",
-            CableColor::Green => "Cat6 Green (Mgmt)",
-            CableColor::Violet => "Cat6 Violet (Server)",
-            CableColor::Orange => "Fiber Orange (Trunk)",
-            CableColor::Red => "Cat6 Red (WAN/DMZ)",
+            CableColor::Cyan => "LAN (Cat6 Cyan)",
+            CableColor::Yellow => "Uplink (Cat6 Yellow)",
+            CableColor::Green => "Mgmt (Cat6 Green)",
+            CableColor::Violet => "Server (Cat6 Violet)",
+            CableColor::Orange => "Fiber / Trunk (Orange)",
+            CableColor::Red => "WAN / DMZ (Cat6 Red)",
         }
     }
 }

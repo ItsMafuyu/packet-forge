@@ -453,21 +453,23 @@ impl InspectorState {
                 if let Some(l) = sim.links.get_mut(&link_id) {
                     ui.checkbox(&mut l.up, "Patch Cable Connected (Carrier Up)");
                     ui.add_space(6.0);
-                    ui.label(RichText::new("Jacket Color / Type:").size(11.0).color(theme::TEXT_SECONDARY));
+                    ui.label(
+                        RichText::new("Cable Type (Color-Coded):")
+                            .size(11.0)
+                            .color(theme::TEXT_SECONDARY),
+                    );
                     ui.horizontal_wrapped(|ui| {
                         for c in CableColor::ALL {
                             let col = theme::cable_color(c);
                             let selected = l.color == c;
-                            let (r, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
-                            ui.painter().circle_filled(r.center(), 7.5, col);
-                            if selected {
-                                ui.painter().circle_stroke(
-                                    r.center(),
-                                    9.5,
-                                    Stroke::new(2.0_f32, Color32::WHITE),
-                                );
-                            }
-                            if resp.on_hover_text(c.label()).clicked() {
+                            let text = RichText::new(format!("● {}", c.short_type()))
+                                .size(11.0)
+                                .color(if selected { Color32::WHITE } else { col });
+                            if ui
+                                .selectable_label(selected, text)
+                                .on_hover_text(c.label())
+                                .clicked()
+                            {
                                 l.color = c;
                             }
                         }
