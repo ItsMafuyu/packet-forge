@@ -1,5 +1,7 @@
 # Packet Forge
 
+# DEVELOPER NOTE: THIS WAS MADE WITH GOOGLE ANTIGRAVITY. IF YOU DONT LIKE THIS, GET STUFFED.
+
 A modern, standalone, pure-Rust graphical drag-and-drop server rack, power, and networking simulator.
 
 **Pure Simulation Only:** Zero real sockets, TUN/TAP interfaces, containers, or OS networking—all frames, MAC tables, ARP caches, routing tables, firewall ACLs, ICMP packets, and electrical power grids are simulated deterministically in memory inside `sim-core`.
@@ -30,4 +32,3 @@ cargo test --workspace
 # Run desktop application (release mode)
 cargo run -p sim-app --release
 ```
-# DEVELOPER NOTE: THIS WAS MADE WITH GOOGLE ANTIGRAVITY. IF YOU DONT LIKE THIS, GET STUFFED.
