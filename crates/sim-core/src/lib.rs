@@ -25,5 +25,7 @@ pub use tables::{
     ArpCache, ArpEntry, FirewallAction, FirewallConfig, FirewallProtocol, FirewallRule, MacEntry,
     MacTable, RouteEntry, RoutingTable,
 };
-pub use topology::{CableColor, Link, PowerLink, Rack, TopologyFile};
+pub use topology::{
+    CableColor, ClipboardData, Link, PasteResult, PowerLink, Rack, TopologyFile, TopologySnapshot,
+};
 pub use types::{Ipv4Addr, LinkId, MacAddr, NodeId, PacketId, PortId, PowerLinkId, RackId, Vec2};

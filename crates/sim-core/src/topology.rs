@@ -58,7 +58,7 @@ impl fmt::Display for CableColor {
 }
 
 /// A physical 19-inch server/network equipment cabinet holding rack-mountable devices in 1U..=u_slots.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Rack {
     pub id: RackId,
     pub name: String,
@@ -67,7 +67,7 @@ pub struct Rack {
     pub u_slots: u8,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Link {
     pub id: LinkId,
     pub node_a: NodeId,
@@ -98,7 +98,7 @@ impl Link {
 
 /// A physical AC power cord feeding electrical power from `source_node` (Wall Outlet / UPS / PDU)
 /// into `target_node` (downstream UPS / PDU / Server / Switch / Router / Workstation).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PowerLink {
     pub id: PowerLinkId,
     pub source_node: NodeId,
@@ -121,6 +121,101 @@ pub struct TopologyFile {
 
 impl TopologyFile {
     pub const CURRENT_VERSION: u32 = 3;
+}
+
+/// Snapshot of the editable topology state for deterministic Undo / Redo history.
+#[derive(Debug, Clone)]
+pub struct TopologySnapshot {
+    pub racks: std::collections::BTreeMap<RackId, Rack>,
+    pub devices: std::collections::BTreeMap<NodeId, Device>,
+    pub links: std::collections::BTreeMap<LinkId, Link>,
+    pub power_links: std::collections::BTreeMap<PowerLinkId, PowerLink>,
+    pub(crate) next_rack_id: u64,
+    pub(crate) next_node_id: u64,
+    pub(crate) next_port_id: u64,
+    pub(crate) next_link_id: u64,
+    pub(crate) next_power_link_id: u64,
+    pub(crate) next_mac_seq: u64,
+}
+
+impl TopologySnapshot {
+    /// Structural comparison of user-editable topology & device configuration.
+    /// Ignores transient simulation-tick fields (ARP/MAC caches, activity ticks, battery drain).
+    pub fn topology_eq(&self, other: &Self) -> bool {
+        if self.racks != other.racks
+            || self.links != other.links
+            || self.power_links != other.power_links
+            || self.devices.len() != other.devices.len()
+        {
+            return false;
+        }
+        for (id, a) in &self.devices {
+            let Some(b) = other.devices.get(id) else {
+                return false;
+            };
+            if a.kind != b.kind
+                || a.name != b.name
+                || a.hostname != b.hostname
+                || a.position != b.position
+                || a.rack_mount != b.rack_mount
+                || a.default_gateway != b.default_gateway
+                || a.server_role != b.server_role
+                || a.nas_config != b.nas_config
+                || a.routing_table != b.routing_table
+                || a.firewall != b.firewall
+                || a.power.power_switch != b.power.power_switch
+                || a.power.max_watts != b.power.max_watts
+                || a.power.tripped != b.power.tripped
+                || a.ports.len() != b.ports.len()
+            {
+                return false;
+            }
+            for (pa, pb) in a.ports.iter().zip(b.ports.iter()) {
+                if pa.id != pb.id
+                    || pa.name != pb.name
+                    || pa.mac != pb.mac
+                    || pa.ip != pb.ip
+                    || pa.subnet_mask != pb.subnet_mask
+                    || pa.link_id != pb.link_id
+                    || pa.admin_up != pb.admin_up
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Serializable clipboard payload holding copied racks, devices, and their internal cables.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClipboardData {
+    pub racks: Vec<Rack>,
+    pub devices: Vec<Device>,
+    pub links: Vec<Link>,
+    pub power_links: Vec<PowerLink>,
+    /// Bounding-box center in world coordinates of the copied selection.
+    pub anchor: Vec2,
+}
+
+impl ClipboardData {
+    pub fn is_empty(&self) -> bool {
+        self.racks.is_empty() && self.devices.is_empty()
+    }
+}
+
+/// Summary of newly spawned IDs produced by [`Simulation::paste_clipboard`].
+#[derive(Debug, Clone, Default)]
+pub struct PasteResult {
+    pub racks: Vec<RackId>,
+    /// Newly pasted floor devices + individually pasted rack devices (excluding devices inside pasted racks).
+    pub top_level_nodes: Vec<NodeId>,
+    /// All newly pasted devices (including devices mounted inside pasted racks).
+    pub all_nodes: Vec<NodeId>,
+    pub links: Vec<LinkId>,
+    pub power_links: Vec<PowerLinkId>,
+    /// Count of rack-mountable devices skipped because no open U-slot fit them.
+    pub skipped_rack_devices: usize,
 }
 
 /// Build the pre-configured Rack-based Starter Topology with full Power Infrastructure:

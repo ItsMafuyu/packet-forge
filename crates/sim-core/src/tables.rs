@@ -111,7 +111,7 @@ impl RouteEntry {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutingTable {
     pub routes: Vec<RouteEntry>,
 }
@@ -203,7 +203,7 @@ impl FirewallRule {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FirewallConfig {
     pub default_policy: FirewallAction,
     pub rules: Vec<FirewallRule>,

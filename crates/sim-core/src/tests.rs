@@ -339,3 +339,97 @@ fn test_power_grid_ups_battery_failover_and_overload_breaker() {
     assert!(sim.device(pdu).unwrap().power.tripped);
     assert!(!sim.device(web).unwrap().is_powered());
 }
+
+#[test]
+fn test_snapshot_undo_redo_and_topology_eq() {
+    let mut sim = Simulation::with_starter_topology();
+    let snap0 = sim.snapshot();
+
+    // Stepping simulation runtime ticks does not change structural topology equality
+    sim.step_n(4);
+    assert!(snap0.topology_eq(&sim.snapshot()));
+
+    // Adding a device changes structural topology
+    let pc = sim.add_device(NodeKind::Pc, Vec2::new(100.0, 200.0));
+    let snap1 = sim.snapshot();
+    assert!(!snap0.topology_eq(&snap1));
+    assert!(sim.device(pc).is_some());
+
+    // Restoring snap0 removes the newly added PC
+    sim.restore_snapshot(&snap0);
+    assert!(sim.device(pc).is_none());
+    assert!(snap0.topology_eq(&sim.snapshot()));
+
+    // Restoring snap1 brings it back (Redo)
+    sim.restore_snapshot(&snap1);
+    assert!(sim.device(pc).is_some());
+    assert!(snap1.topology_eq(&sim.snapshot()));
+}
+
+#[test]
+fn test_clipboard_copy_paste_rack_and_internal_cables() {
+    let mut sim = Simulation::with_starter_topology();
+    let orig_rack_id = *sim.racks.keys().next().unwrap();
+    let orig_rack_count = sim.racks.len();
+    let orig_dev_count = sim.devices.len();
+    let orig_link_count = sim.links.len();
+    let orig_plink_count = sim.power_links.len();
+
+    // Copy the entire starter rack (6 mounted devices + intra-rack patch cables & power cords)
+    let clip = sim.copy_selection(&[orig_rack_id], &[]);
+    assert_eq!(clip.racks.len(), 1);
+    assert_eq!(clip.devices.len(), 6);
+    assert!(!clip.links.is_empty());
+    assert!(!clip.power_links.is_empty());
+
+    let pasted = sim.paste_clipboard(&clip, Vec2::new(420.0, 0.0), None);
+    assert_eq!(pasted.racks.len(), 1);
+    assert_eq!(pasted.all_nodes.len(), 6);
+    assert_eq!(pasted.skipped_rack_devices, 0);
+    assert_eq!(sim.racks.len(), orig_rack_count + 1);
+    assert_eq!(sim.devices.len(), orig_dev_count + 6);
+    assert_eq!(sim.links.len(), orig_link_count + clip.links.len());
+    assert_eq!(
+        sim.power_links.len(),
+        orig_plink_count + clip.power_links.len()
+    );
+
+    // Verify new rack has unique name & shifted position, and all pasted MACs are unique
+    let new_rack = sim.rack(pasted.racks[0]).unwrap();
+    assert_eq!(new_rack.name, "CORE-RACK-02");
+    assert!((new_rack.position.x - (115.0 + 420.0)).abs() < 0.01);
+
+    let mut all_macs = std::collections::BTreeSet::new();
+    for dev in sim.devices.values() {
+        for p in &dev.ports {
+            assert!(all_macs.insert(p.mac), "Duplicate MAC address after paste!");
+        }
+    }
+
+    // Copy a single rack-mounted switch and paste it into an open slot in the starter rack
+    let sw_id = sim
+        .devices
+        .values()
+        .find(|d| d.name == "SW-1")
+        .unwrap()
+        .id;
+    let sw_clip = sim.copy_selection(&[], &[sw_id]);
+    let sw_pasted = sim.paste_clipboard(&sw_clip, Vec2::new(0.0, 0.0), Some(orig_rack_id));
+    assert_eq!(sw_pasted.top_level_nodes.len(), 1);
+    assert_eq!(sw_pasted.skipped_rack_devices, 0);
+    let new_sw = sim.device(sw_pasted.top_level_nodes[0]).unwrap();
+    assert_eq!(new_sw.rack_mount.unwrap().rack_id, orig_rack_id);
+    assert_ne!(new_sw.name, "SW-1");
+
+    // Copy the rack WITHOUT cables (Ctrl+Shift+C): rack & 6 mounted devices copy cleanly with 0 links/power cords
+    let no_cables = sim.copy_selection_options(&[orig_rack_id], &[], false);
+    assert_eq!(no_cables.racks.len(), 1);
+    assert_eq!(no_cables.devices.len(), 7); // 6 original + pasted switch
+    assert!(no_cables.links.is_empty());
+    assert!(no_cables.power_links.is_empty());
+    let pasted_bare = sim.paste_clipboard(&no_cables, Vec2::new(840.0, 0.0), None);
+    assert_eq!(pasted_bare.racks.len(), 1);
+    assert_eq!(pasted_bare.all_nodes.len(), 7);
+    assert!(pasted_bare.links.is_empty());
+    assert!(pasted_bare.power_links.is_empty());
+}

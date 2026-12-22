@@ -10,8 +10,8 @@ use crate::tables::{
     ArpCache, FirewallAction, FirewallConfig, FirewallProtocol, MacTable, RoutingTable,
 };
 use crate::topology::{
-    build_starter_topology, CableColor, Link, PowerLink, Rack, TopologyFile,
-    DEFAULT_LINK_LATENCY_TICKS,
+    build_starter_topology, CableColor, ClipboardData, Link, PasteResult, PowerLink, Rack,
+    TopologyFile, TopologySnapshot, DEFAULT_LINK_LATENCY_TICKS,
 };
 use crate::types::{
     Ipv4Addr, LinkId, MacAddr, NodeId, PacketId, PortId, PowerLinkId, RackId, Vec2,
@@ -910,6 +910,386 @@ impl Simulation {
         self.next_mac_seq = max_port + 10;
         self.recompute_power_grid(false);
         Ok(())
+    }
+
+    /// Capture the current editable topology state for Undo / Redo.
+    pub fn snapshot(&self) -> TopologySnapshot {
+        TopologySnapshot {
+            racks: self.racks.clone(),
+            devices: self.devices.clone(),
+            links: self.links.clone(),
+            power_links: self.power_links.clone(),
+            next_rack_id: self.next_rack_id,
+            next_node_id: self.next_node_id,
+            next_port_id: self.next_port_id,
+            next_link_id: self.next_link_id,
+            next_power_link_id: self.next_power_link_id,
+            next_mac_seq: self.next_mac_seq,
+        }
+    }
+
+    /// Restore a previously captured topology snapshot, clearing transient in-flight visuals.
+    pub fn restore_snapshot(&mut self, snap: &TopologySnapshot) {
+        self.racks = snap.racks.clone();
+        self.devices = snap.devices.clone();
+        self.links = snap.links.clone();
+        self.power_links = snap.power_links.clone();
+        self.next_rack_id = snap.next_rack_id;
+        self.next_node_id = snap.next_node_id;
+        self.next_port_id = snap.next_port_id;
+        self.next_link_id = snap.next_link_id;
+        self.next_power_link_id = snap.next_power_link_id;
+        self.next_mac_seq = snap.next_mac_seq;
+
+        self.in_flight.clear();
+        self.visual_drops.clear();
+        self.visual_ripples.clear();
+        for dev in self.devices.values_mut() {
+            dev.pending_arp.clear();
+        }
+        self.recompute_power_grid(false);
+    }
+
+    /// Copy the selected racks and devices (plus any devices inside selected racks and
+    /// any patch cables / power cords connecting two copied devices) into a [`ClipboardData`].
+    pub fn copy_selection(&self, rack_ids: &[RackId], node_ids: &[NodeId]) -> ClipboardData {
+        self.copy_selection_options(rack_ids, node_ids, true)
+    }
+
+    /// Copy the selected racks and devices into a [`ClipboardData`], optionally omitting
+    /// all patch cables and AC power cords when `include_cables` is `false`.
+    pub fn copy_selection_options(
+        &self,
+        rack_ids: &[RackId],
+        node_ids: &[NodeId],
+        include_cables: bool,
+    ) -> ClipboardData {
+        let selected_rack_set: BTreeSet<RackId> = rack_ids
+            .iter()
+            .copied()
+            .filter(|rid| self.racks.contains_key(rid))
+            .collect();
+
+        let mut copied_node_set: BTreeSet<NodeId> = BTreeSet::new();
+        for &nid in node_ids {
+            if self.devices.contains_key(&nid) {
+                copied_node_set.insert(nid);
+            }
+        }
+        for dev in self.devices.values() {
+            if let Some(m) = dev.rack_mount {
+                if selected_rack_set.contains(&m.rack_id) {
+                    copied_node_set.insert(dev.id);
+                }
+            }
+        }
+
+        let racks: Vec<Rack> = selected_rack_set
+            .iter()
+            .filter_map(|rid| self.racks.get(rid).cloned())
+            .collect();
+
+        let devices: Vec<Device> = copied_node_set
+            .iter()
+            .filter_map(|nid| self.devices.get(nid).cloned())
+            .collect();
+
+        let links: Vec<Link> = if include_cables {
+            self.links
+                .values()
+                .filter(|l| {
+                    copied_node_set.contains(&l.node_a) && copied_node_set.contains(&l.node_b)
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let power_links: Vec<PowerLink> = if include_cables {
+            self.power_links
+                .values()
+                .filter(|pl| {
+                    copied_node_set.contains(&pl.source_node)
+                        && copied_node_set.contains(&pl.target_node)
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // Compute world-space bounding-box center for placement during paste.
+        let mut bounds = (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
+        let include_pt = |b: &mut (f32, f32, f32, f32), p: Vec2| {
+            b.0 = b.0.min(p.x);
+            b.1 = b.1.max(p.x);
+            b.2 = b.2.min(p.y);
+            b.3 = b.3.max(p.y);
+        };
+
+        for r in &racks {
+            include_pt(&mut bounds, r.position);
+        }
+        for d in &devices {
+            if d.rack_mount.is_none() {
+                include_pt(&mut bounds, d.position);
+            }
+        }
+        if !bounds.0.is_finite() {
+            for d in &devices {
+                if let Some(m) = d.rack_mount {
+                    if let Some(r) = self.racks.get(&m.rack_id) {
+                        include_pt(&mut bounds, r.position);
+                    }
+                }
+            }
+        }
+
+        let anchor = if bounds.0.is_finite() {
+            Vec2::new((bounds.0 + bounds.1) * 0.5, (bounds.2 + bounds.3) * 0.5)
+        } else {
+            Vec2::new(0.0, 0.0)
+        };
+
+        ClipboardData {
+            racks,
+            devices,
+            links,
+            power_links,
+            anchor,
+        }
+    }
+
+    /// Paste a [`ClipboardData`] payload shifted by `delta` in world coordinates.
+    /// Generates fresh unique IDs, MAC addresses, and names while preserving configuration,
+    /// rack mounting, and internal patch cables & AC power cords.
+    pub fn paste_clipboard(
+        &mut self,
+        clip: &ClipboardData,
+        delta: Vec2,
+        preferred_rack: Option<RackId>,
+    ) -> PasteResult {
+        let mut result = PasteResult::default();
+        if clip.is_empty() {
+            return result;
+        }
+
+        let mut existing_rack_names: BTreeSet<String> =
+            self.racks.values().map(|r| r.name.clone()).collect();
+        let mut existing_dev_names: BTreeSet<String> =
+            self.devices.values().map(|d| d.name.clone()).collect();
+
+        let mut rack_map: BTreeMap<RackId, RackId> = BTreeMap::new();
+        for orig_rack in &clip.racks {
+            let new_rid = RackId(self.next_rack_id);
+            self.next_rack_id += 1;
+            let new_name = next_unique_copy_name(&existing_rack_names, &orig_rack.name);
+            existing_rack_names.insert(new_name.clone());
+
+            let new_rack = Rack {
+                id: new_rid,
+                name: new_name,
+                position: Vec2::new(orig_rack.position.x + delta.x, orig_rack.position.y + delta.y),
+                u_slots: orig_rack.u_slots,
+            };
+            self.racks.insert(new_rid, new_rack);
+            rack_map.insert(orig_rack.id, new_rid);
+            result.racks.push(new_rid);
+        }
+
+        let mut node_map: BTreeMap<NodeId, NodeId> = BTreeMap::new();
+        let mut port_map: BTreeMap<(NodeId, PortId), PortId> = BTreeMap::new();
+
+        for orig_dev in &clip.devices {
+            // Determine target rack mount or floor placement.
+            let (target_mount, target_pos, is_top_level) = if let Some(m) = orig_dev.rack_mount {
+                if let Some(&new_rid) = rack_map.get(&m.rack_id) {
+                    let rpos = self.racks[&new_rid].position;
+                    (
+                        Some(RackMount {
+                            rack_id: new_rid,
+                            slot_u: m.slot_u,
+                        }),
+                        rpos,
+                        false,
+                    )
+                } else {
+                    // Individually copied rack-mounted hardware: find an open slot in preferred/original/any rack.
+                    let height_u = orig_dev.rack_units().unwrap_or(1);
+                    let slot_found = preferred_rack
+                        .and_then(|rid| self.first_available_slot(rid, height_u).map(|u| (rid, u)))
+                        .or_else(|| {
+                            self.first_available_slot(m.rack_id, height_u)
+                                .map(|u| (m.rack_id, u))
+                        })
+                        .or_else(|| {
+                            self.racks.keys().find_map(|&rid| {
+                                self.first_available_slot(rid, height_u).map(|u| (rid, u))
+                            })
+                        });
+                    if let Some((rid, slot_u)) = slot_found {
+                        let rpos = self.racks[&rid].position;
+                        (Some(RackMount { rack_id: rid, slot_u }), rpos, true)
+                    } else {
+                        result.skipped_rack_devices += 1;
+                        continue;
+                    }
+                }
+            } else {
+                (
+                    None,
+                    Vec2::new(orig_dev.position.x + delta.x, orig_dev.position.y + delta.y),
+                    true,
+                )
+            };
+
+            let new_nid = NodeId(self.next_node_id);
+            self.next_node_id += 1;
+
+            let new_name = next_unique_copy_name(&existing_dev_names, &orig_dev.name);
+            existing_dev_names.insert(new_name.clone());
+            let new_hostname = new_name.to_lowercase();
+
+            let mut new_ports = Vec::with_capacity(orig_dev.ports.len());
+            for orig_port in &orig_dev.ports {
+                let new_pid = PortId(self.next_port_id);
+                self.next_port_id += 1;
+                let new_mac = MacAddr::from_seq(self.next_mac_seq);
+                self.next_mac_seq += 1;
+                port_map.insert((orig_dev.id, orig_port.id), new_pid);
+
+                new_ports.push(Port {
+                    id: new_pid,
+                    name: orig_port.name.clone(),
+                    mac: new_mac,
+                    ip: orig_port.ip,
+                    subnet_mask: orig_port.subnet_mask,
+                    link_id: None,
+                    admin_up: orig_port.admin_up,
+                    last_activity_tick: None,
+                });
+            }
+
+            let mut new_routes = orig_dev.routing_table.clone();
+            for route in &mut new_routes.routes {
+                if let Some(old_pid) = route.out_port {
+                    route.out_port = port_map.get(&(orig_dev.id, old_pid)).copied();
+                }
+            }
+
+            let mut new_power = orig_dev.power.clone();
+            new_power.current_load_watts = 0;
+            new_power.on_battery = false;
+
+            let new_dev = Device {
+                id: new_nid,
+                kind: orig_dev.kind,
+                name: new_name,
+                hostname: new_hostname,
+                position: target_pos,
+                rack_mount: target_mount,
+                ports: new_ports,
+                default_gateway: orig_dev.default_gateway,
+                server_role: orig_dev.server_role,
+                nas_config: orig_dev.nas_config.clone(),
+                power: new_power,
+                mac_table: MacTable::default(),
+                arp_cache: ArpCache::default(),
+                routing_table: new_routes,
+                firewall: orig_dev.firewall.clone(),
+                pending_arp: Vec::new(),
+                terminal_lines: Vec::new(),
+                next_icmp_seq: 1,
+            };
+
+            self.devices.insert(new_nid, new_dev);
+            node_map.insert(orig_dev.id, new_nid);
+            result.all_nodes.push(new_nid);
+            if is_top_level {
+                result.top_level_nodes.push(new_nid);
+            }
+        }
+
+        // Recreate internal patch cables between pasted devices
+        for orig_link in &clip.links {
+            let (Some(&new_a), Some(&new_b)) = (
+                node_map.get(&orig_link.node_a),
+                node_map.get(&orig_link.node_b),
+            ) else {
+                continue;
+            };
+            let (Some(&new_pa), Some(&new_pb)) = (
+                port_map.get(&(orig_link.node_a, orig_link.port_a)),
+                port_map.get(&(orig_link.node_b, orig_link.port_b)),
+            ) else {
+                continue;
+            };
+
+            let new_lid = LinkId(self.next_link_id);
+            self.next_link_id += 1;
+
+            let shifted_waypoints: Vec<Vec2> = orig_link
+                .waypoints
+                .iter()
+                .map(|wp| Vec2::new(wp.x + delta.x, wp.y + delta.y))
+                .collect();
+
+            if let Some(pa) = self.devices.get_mut(&new_a).and_then(|d| d.port_mut(new_pa)) {
+                pa.link_id = Some(new_lid);
+            }
+            if let Some(pb) = self.devices.get_mut(&new_b).and_then(|d| d.port_mut(new_pb)) {
+                pb.link_id = Some(new_lid);
+            }
+
+            self.links.insert(
+                new_lid,
+                Link {
+                    id: new_lid,
+                    node_a: new_a,
+                    port_a: new_pa,
+                    node_b: new_b,
+                    port_b: new_pb,
+                    latency_ticks: orig_link.latency_ticks,
+                    up: orig_link.up,
+                    color: orig_link.color,
+                    waypoints: shifted_waypoints,
+                },
+            );
+            result.links.push(new_lid);
+        }
+
+        // Recreate internal AC power cords between pasted devices
+        for orig_pl in &clip.power_links {
+            let (Some(&new_src), Some(&new_dst)) = (
+                node_map.get(&orig_pl.source_node),
+                node_map.get(&orig_pl.target_node),
+            ) else {
+                continue;
+            };
+            let new_plid = PowerLinkId(self.next_power_link_id);
+            self.next_power_link_id += 1;
+
+            let shifted_waypoints: Vec<Vec2> = orig_pl
+                .waypoints
+                .iter()
+                .map(|wp| Vec2::new(wp.x + delta.x, wp.y + delta.y))
+                .collect();
+
+            self.power_links.insert(
+                new_plid,
+                PowerLink {
+                    id: new_plid,
+                    source_node: new_src,
+                    target_node: new_dst,
+                    waypoints: shifted_waypoints,
+                },
+            );
+            result.power_links.push(new_plid);
+        }
+
+        self.recompute_power_grid(false);
+        result
     }
 
     /// Dispatch an ICMP Echo Request from `src_node` to `dst_node`'s first configured IPv4 address.
@@ -2175,4 +2555,31 @@ impl Simulation {
         self.next_packet_id += 1;
         id
     }
+}
+
+/// Generate a clean unique copy name (e.g. `PC-1` -> `PC-2`, `CORE-RACK-01` -> `CORE-RACK-02`,
+/// `WEB-SRV` -> `WEB-SRV-2`) avoiding any collision in `existing`.
+fn next_unique_copy_name(existing: &BTreeSet<String>, original: &str) -> String {
+    if !existing.contains(original) {
+        return original.to_string();
+    }
+    if let Some((prefix, suffix)) = original.rsplit_once('-') {
+        if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
+            let width = suffix.len();
+            let start = suffix.parse::<usize>().unwrap_or(1);
+            for n in (start + 1)..100_000 {
+                let candidate = format!("{prefix}-{n:0width$}");
+                if !existing.contains(&candidate) {
+                    return candidate;
+                }
+            }
+        }
+    }
+    for n in 2..100_000 {
+        let candidate = format!("{original}-{n}");
+        if !existing.contains(&candidate) {
+            return candidate;
+        }
+    }
+    format!("{original}-copy")
 }

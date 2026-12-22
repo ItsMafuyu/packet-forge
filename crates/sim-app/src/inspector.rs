@@ -6,7 +6,7 @@ use sim_core::{
     CableColor, FirewallAction, FirewallProtocol, FirewallRule, Ipv4Addr, LinkId, NasConfig,
     NodeId, NodeKind, PortId, PowerLinkId, RackId, RouteEntry, ServerRole, Simulation,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +68,11 @@ pub enum InspectorAction {
     DeletePowerLink(PowerLinkId),
     StartPingFrom(NodeId),
     EnsurePlaying,
+    CopySelection,
+    CutSelection,
+    DuplicateSelection,
+    DeleteMultiSelection,
+    ClearSelection,
 }
 
 impl InspectorState {
@@ -76,6 +81,7 @@ impl InspectorState {
         self.gateway_buffer = (None, String::new());
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -84,10 +90,16 @@ impl InspectorState {
         selected_node: Option<NodeId>,
         selected_link: Option<LinkId>,
         selected_power_link: Option<PowerLinkId>,
+        selected_racks: &BTreeSet<RackId>,
+        selected_nodes: &BTreeSet<NodeId>,
     ) -> InspectorAction {
         if self.last_selected_node != selected_node {
             self.last_selected_node = selected_node;
             self.invalidate_buffers();
+        }
+
+        if selected_racks.len() + selected_nodes.len() > 1 {
+            return self.show_multi_selection_inspector(ui, sim, selected_racks, selected_nodes);
         }
 
         if let Some(nid) = selected_node {
@@ -116,6 +128,146 @@ impl InspectorState {
 
         self.show_empty_inspector(ui, sim);
         InspectorAction::None
+    }
+
+    fn show_multi_selection_inspector(
+        &self,
+        ui: &mut egui::Ui,
+        sim: &Simulation,
+        selected_racks: &BTreeSet<RackId>,
+        selected_nodes: &BTreeSet<NodeId>,
+    ) -> InspectorAction {
+        let mut action = InspectorAction::None;
+        let total = selected_racks.len() + selected_nodes.len();
+
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!("MULTI-SELECTION ({total} ITEMS)"))
+                .size(11.5)
+                .strong()
+                .color(theme::ACCENT_CYAN),
+        );
+        ui.add_space(6.0);
+
+        egui::Frame::new()
+            .fill(theme::BG_CARD)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(10.0)
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} rack(s) • {} device(s) selected",
+                        selected_racks.len(),
+                        selected_nodes.len()
+                    ))
+                    .size(12.0)
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Drag any selected rack or floor device to move the group together, or use Arrow keys to nudge.",
+                    )
+                    .size(10.5)
+                    .color(theme::TEXT_MUTED),
+                );
+                ui.add_space(8.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button("Copy (Ctrl+C)")
+                        .clicked()
+                    {
+                        action = InspectorAction::CopySelection;
+                    }
+                    if ui
+                        .button("Cut (Ctrl+X)")
+                        .clicked()
+                    {
+                        action = InspectorAction::CutSelection;
+                    }
+                    if ui
+                        .button("Duplicate (Ctrl+D)")
+                        .clicked()
+                    {
+                        action = InspectorAction::DuplicateSelection;
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(RichText::new("Delete All (Del)").color(theme::ACCENT_RED))
+                        .clicked()
+                    {
+                        action = InspectorAction::DeleteMultiSelection;
+                    }
+                    if ui.button("Clear (Esc)").clicked() {
+                        action = InspectorAction::ClearSelection;
+                    }
+                });
+            });
+
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new("SELECTED ITEMS (click to focus)")
+                .size(10.5)
+                .strong()
+                .color(theme::TEXT_MUTED),
+        );
+        ui.add_space(4.0);
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for &rid in selected_racks {
+                if let Some(rack) = sim.rack(rid) {
+                    let mounted_count = sim
+                        .devices
+                        .values()
+                        .filter(|d| d.rack_mount.is_some_and(|m| m.rack_id == rid))
+                        .count();
+                    if ui
+                        .button(
+                            RichText::new(format!(
+                                "🗄 {} ({}U • {mounted_count} mounted)",
+                                rack.name, rack.u_slots
+                            ))
+                            .size(11.5)
+                            .color(theme::ACCENT_CYAN),
+                        )
+                        .clicked()
+                    {
+                        action = InspectorAction::SelectRack(rid);
+                    }
+                }
+            }
+            for &nid in selected_nodes {
+                if let Some(dev) = sim.device(nid) {
+                    let loc = match dev.rack_mount {
+                        Some(m) => {
+                            let rname = sim
+                                .rack(m.rack_id)
+                                .map(|r| r.name.as_str())
+                                .unwrap_or("Rack");
+                            format!("{rname} @ {}U", m.slot_u)
+                        }
+                        None => "Floor".into(),
+                    };
+                    if ui
+                        .button(
+                            RichText::new(format!("▪ {} ({} • {loc})", dev.name, dev.display_type()))
+                                .size(11.5)
+                                .color(theme::TEXT_PRIMARY),
+                        )
+                        .clicked()
+                    {
+                        action = InspectorAction::SelectNode(nid);
+                    }
+                }
+            }
+        });
+
+        action
     }
 
     fn show_power_link_inspector(

@@ -7,7 +7,7 @@ use sim_core::{
     CableColor, Device, Link, LinkId, NodeId, NodeKind, PacketVisualKind, PortId, PowerLink,
     PowerLinkId, Rack, RackId, ServerRole, Simulation,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 // 19-inch Rack Cabinet dimensions in world coordinates
 const RACK_WIDTH: f32 = 348.0;
@@ -141,18 +141,75 @@ pub struct PortPickerPopup {
     pub screen_pos: Pos2,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct BoxSelectState {
+    pub start_screen: Pos2,
+    pub current_screen: Pos2,
+    pub additive: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct MultiDragState {
+    pub last_world: Pos2,
+    pub racks: Vec<RackId>,
+    pub floor_nodes: Vec<NodeId>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CanvasContextMenu {
+    pub screen_pos: Pos2,
+    pub world_pos: Pos2,
+    pub target_rack: Option<RackId>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CanvasCapabilities {
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub has_clipboard: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum CanvasContextAction {
+    Copy,
+    CopyWithoutCables,
+    Cut,
+    PasteAt {
+        world_pos: sim_core::Vec2,
+        target_rack: Option<RackId>,
+    },
+    Duplicate,
+    SelectAll,
+    DeleteSelection,
+    Undo,
+    Redo,
+    StartPingFrom(NodeId),
+    TogglePower(NodeId),
+    ResetCableWaypoints(LinkId),
+    ResetPowerWaypoints(PowerLinkId),
+    FitToScreen,
+    ResetView,
+}
+
 pub struct CanvasState {
     pub pan: Vec2,
     pub zoom: f32,
+    pub last_canvas_rect: Rect,
     pub selected_rack: Option<RackId>,
     pub selected_node: Option<NodeId>,
     pub selected_link: Option<LinkId>,
     pub selected_power_link: Option<PowerLinkId>,
+    pub selected_racks: BTreeSet<RackId>,
+    pub selected_nodes: BTreeSet<NodeId>,
+    pub box_select: Option<BoxSelectState>,
+    pub dragging_multi: Option<MultiDragState>,
     pub dragging_rack: Option<(RackId, Vec2)>,
     pub dragging_floor_node: Option<(NodeId, Vec2)>,
     pub dragging_rack_node: Option<NodeId>,
     pub dragging_cable_waypoint: Option<(LinkId, usize)>,
     pub dragging_power_waypoint: Option<(PowerLinkId, usize)>,
+    pub secondary_drag_moved: bool,
+    pub context_menu: Option<CanvasContextMenu>,
     pub cable_from: Option<(NodeId, PortId)>,
     pub power_from: Option<NodeId>,
     pub ping_source: Option<NodeId>,
@@ -165,15 +222,22 @@ impl Default for CanvasState {
         Self {
             pan: Vec2::ZERO,
             zoom: 1.0,
+            last_canvas_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 700.0)),
             selected_rack: None,
             selected_node: None,
             selected_link: None,
             selected_power_link: None,
+            selected_racks: BTreeSet::new(),
+            selected_nodes: BTreeSet::new(),
+            box_select: None,
+            dragging_multi: None,
             dragging_rack: None,
             dragging_floor_node: None,
             dragging_rack_node: None,
             dragging_cable_waypoint: None,
             dragging_power_waypoint: None,
+            secondary_drag_moved: false,
+            context_menu: None,
             cable_from: None,
             power_from: None,
             ping_source: None,
@@ -186,12 +250,203 @@ impl Default for CanvasState {
 pub struct CanvasOutcome {
     pub triggered_ping: bool,
     pub topology_changed: bool,
+    pub context_action: Option<CanvasContextAction>,
 }
 
 impl CanvasState {
     pub fn reset_view(&mut self) {
         self.pan = Vec2::ZERO;
         self.zoom = 1.0;
+    }
+
+    pub fn fit_to_topology(&mut self, sim: &Simulation) {
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+
+        for rack in sim.racks.values() {
+            let hw = RACK_WIDTH * 0.5;
+            let hh = rack_world_height(rack.u_slots) * 0.5;
+            min_x = min_x.min(rack.position.x - hw);
+            max_x = max_x.max(rack.position.x + hw);
+            min_y = min_y.min(rack.position.y - hh);
+            max_y = max_y.max(rack.position.y + hh);
+        }
+        for dev in sim.devices.values() {
+            if dev.rack_mount.is_none() {
+                let sz = floor_node_world_size(dev.kind) * 0.5;
+                min_x = min_x.min(dev.position.x - sz.x);
+                max_x = max_x.max(dev.position.x + sz.x);
+                min_y = min_y.min(dev.position.y - sz.y);
+                max_y = max_y.max(dev.position.y + sz.y);
+            }
+        }
+
+        if !min_x.is_finite() {
+            self.reset_view();
+            return;
+        }
+
+        let world_w = (max_x - min_x).max(200.0) + 120.0;
+        let world_h = (max_y - min_y).max(160.0) + 140.0;
+        let view_w = self.last_canvas_rect.width().max(320.0);
+        let view_h = self.last_canvas_rect.height().max(240.0);
+
+        self.zoom = (view_w / world_w).min(view_h / world_h).clamp(0.35, 1.5);
+        self.pan = Vec2::new(-(min_x + max_x) * 0.5, -(min_y + max_y) * 0.5);
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected_rack = None;
+        self.selected_node = None;
+        self.selected_link = None;
+        self.selected_power_link = None;
+        self.selected_racks.clear();
+        self.selected_nodes.clear();
+    }
+
+    pub fn select_single_rack(&mut self, rid: RackId) {
+        self.clear_selection();
+        self.selected_rack = Some(rid);
+        self.selected_racks.insert(rid);
+    }
+
+    pub fn select_single_node(&mut self, nid: NodeId) {
+        self.clear_selection();
+        self.selected_node = Some(nid);
+        self.selected_nodes.insert(nid);
+    }
+
+    pub fn select_single_link(&mut self, lid: LinkId) {
+        self.clear_selection();
+        self.selected_link = Some(lid);
+    }
+
+    pub fn select_single_power_link(&mut self, plid: PowerLinkId) {
+        self.clear_selection();
+        self.selected_power_link = Some(plid);
+    }
+
+    pub fn toggle_rack_in_selection(&mut self, rid: RackId) {
+        self.selected_link = None;
+        self.selected_power_link = None;
+        if !self.selected_racks.remove(&rid) {
+            self.selected_racks.insert(rid);
+        }
+        self.sync_primary_from_sets();
+    }
+
+    pub fn toggle_node_in_selection(&mut self, nid: NodeId) {
+        self.selected_link = None;
+        self.selected_power_link = None;
+        if !self.selected_nodes.remove(&nid) {
+            self.selected_nodes.insert(nid);
+        }
+        self.sync_primary_from_sets();
+    }
+
+    pub fn set_multi_selection(&mut self, racks: Vec<RackId>, nodes: Vec<NodeId>) {
+        self.clear_selection();
+        for rid in racks {
+            self.selected_racks.insert(rid);
+        }
+        for nid in nodes {
+            self.selected_nodes.insert(nid);
+        }
+        self.sync_primary_from_sets();
+    }
+
+    pub fn sync_primary_from_sets(&mut self) {
+        let total = self.selected_racks.len() + self.selected_nodes.len();
+        if total == 1 {
+            self.selected_rack = self.selected_racks.iter().next().copied();
+            self.selected_node = self.selected_nodes.iter().next().copied();
+            self.selected_link = None;
+            self.selected_power_link = None;
+        } else if total > 1 {
+            self.selected_rack = None;
+            self.selected_node = None;
+            self.selected_link = None;
+            self.selected_power_link = None;
+        } else {
+            self.selected_rack = None;
+            self.selected_node = None;
+        }
+    }
+
+    pub fn is_rack_selected(&self, rid: RackId) -> bool {
+        self.selected_racks.contains(&rid) || self.selected_rack == Some(rid)
+    }
+
+    pub fn is_node_selected(&self, nid: NodeId) -> bool {
+        self.selected_nodes.contains(&nid) || self.selected_node == Some(nid)
+    }
+
+    pub fn is_multi_selection(&self) -> bool {
+        self.selected_racks.len() + self.selected_nodes.len() > 1
+    }
+
+    pub fn has_copyable_selection(&self) -> bool {
+        !self.selected_racks.is_empty()
+            || !self.selected_nodes.is_empty()
+            || self.selected_rack.is_some()
+            || self.selected_node.is_some()
+    }
+
+    pub fn selection_count(&self) -> usize {
+        let count = self.selected_racks.len() + self.selected_nodes.len();
+        if count > 0 {
+            count
+        } else if self.selected_link.is_some() || self.selected_power_link.is_some() {
+            1
+        } else {
+            0
+        }
+    }
+
+    pub fn is_mutating_drag_active(&self) -> bool {
+        self.dragging_multi.is_some()
+            || self.dragging_rack.is_some()
+            || self.dragging_floor_node.is_some()
+            || self.dragging_rack_node.is_some()
+            || self.dragging_cable_waypoint.is_some()
+            || self.dragging_power_waypoint.is_some()
+    }
+
+    pub fn prune_missing(&mut self, sim: &Simulation) {
+        self.selected_racks.retain(|rid| sim.racks.contains_key(rid));
+        self.selected_nodes
+            .retain(|nid| sim.devices.contains_key(nid));
+        if let Some(rid) = self.selected_rack {
+            if !sim.racks.contains_key(&rid) {
+                self.selected_rack = None;
+            }
+        }
+        if let Some(nid) = self.selected_node {
+            if !sim.devices.contains_key(&nid) {
+                self.selected_node = None;
+            }
+        }
+        if let Some(lid) = self.selected_link {
+            if !sim.links.contains_key(&lid) {
+                self.selected_link = None;
+            }
+        }
+        if let Some(plid) = self.selected_power_link {
+            if !sim.power_links.contains_key(&plid) {
+                self.selected_power_link = None;
+            }
+        }
+        if self.selected_link.is_none() && self.selected_power_link.is_none() {
+            self.sync_primary_from_sets();
+        }
+        self.cable_from = None;
+        self.power_from = None;
+        self.ping_source = None;
+        self.context_menu = None;
+        self.box_select = None;
+        self.dragging_multi = None;
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>, color: Color32, now_secs: f64) {
@@ -204,6 +459,19 @@ impl CanvasState {
 
     pub fn screen_to_world(&self, rect: Rect, screen: Pos2) -> Pos2 {
         ((screen - rect.center()) / self.zoom - self.pan).to_pos2()
+    }
+
+    pub fn rack_at_world_pos(&self, sim: &Simulation, world: Pos2) -> Option<RackId> {
+        for (&rid, rack) in sim.racks.iter().rev() {
+            let half_w = RACK_WIDTH * 0.5;
+            let half_h = rack_world_height(rack.u_slots) * 0.5;
+            if (world.x - rack.position.x).abs() <= half_w
+                && (world.y - rack.position.y).abs() <= half_h
+            {
+                return Some(rid);
+            }
+        }
+        None
     }
 }
 
@@ -447,10 +715,12 @@ pub fn show_canvas(
     wire_opacity: &mut WireOpacity,
     sub_tick_alpha: f32,
     dragging_palette: &mut Option<PaletteItemKind>,
+    caps: CanvasCapabilities,
 ) -> CanvasOutcome {
     let mut outcome = CanvasOutcome {
         triggered_ping: false,
         topology_changed: false,
+        context_action: None,
     };
 
     let power_alpha = if tool_mode == ToolMode::PowerCord {
@@ -470,6 +740,7 @@ pub fn show_canvas(
     let now_secs = ui.input(|i| i.time);
     let available = ui.available_rect_before_wrap();
     let (rect, response) = ui.allocate_exact_size(available.size(), Sense::click_and_drag());
+    state.last_canvas_rect = rect;
     let painter = ui.painter_at(rect);
 
     // 1. Background + Infinite Scaled Grid
@@ -490,12 +761,22 @@ pub fn show_canvas(
         }
     }
 
-    // 3. Pan with middle or right mouse drag
+    // 3. Pan with middle or right mouse drag (distinguishing right-drag pan from right-click menu)
     let pointer_pos = ui.input(|i| i.pointer.hover_pos());
-    if response.dragged_by(egui::PointerButton::Middle)
-        || response.dragged_by(egui::PointerButton::Secondary)
-    {
+    if ui.input(|i| i.pointer.secondary_pressed()) {
+        state.secondary_drag_moved = false;
+    }
+    if response.dragged_by(egui::PointerButton::Middle) {
         state.pan += response.drag_delta() / state.zoom;
+        state.context_menu = None;
+    }
+    if response.dragged_by(egui::PointerButton::Secondary) {
+        let delta = response.drag_delta();
+        if delta.length_sq() > 0.25 {
+            state.secondary_drag_moved = true;
+            state.pan += delta / state.zoom;
+            state.context_menu = None;
+        }
     }
 
     // Precompute screen rects of all racks
@@ -623,9 +904,7 @@ pub fn show_canvas(
                             let world = state.screen_to_world(rect, mp);
                             let rid =
                                 sim.add_rack(None, sim_core::Vec2::new(world.x, world.y), u_slots);
-                            state.selected_rack = Some(rid);
-                            state.selected_node = None;
-                            state.selected_link = None;
+                            state.select_single_rack(rid);
                             outcome.topology_changed = true;
                             state.set_toast(
                                 format!("Placed {u_slots}U Server Rack — now drag hardware into its U-slots!"),
@@ -647,9 +926,7 @@ pub fn show_canvas(
                                     };
                                     match add_res {
                                         Ok(nid) => {
-                                            state.selected_node = Some(nid);
-                                            state.selected_rack = None;
-                                            state.selected_link = None;
+                                            state.select_single_node(nid);
                                             outcome.topology_changed = true;
                                             let rname = sim.racks[&rid].name.clone();
                                             state.set_toast(
@@ -687,9 +964,7 @@ pub fn show_canvas(
                             let world = state.screen_to_world(rect, mp);
                             let nid =
                                 sim.add_device(kind, sim_core::Vec2::new(world.x, world.y));
-                            state.selected_node = Some(nid);
-                            state.selected_rack = None;
-                            state.selected_link = None;
+                            state.select_single_node(nid);
                             outcome.topology_changed = true;
                         }
                         PaletteItemKind::Server(_) => unreachable!(),
@@ -857,29 +1132,27 @@ pub fn show_canvas(
     // 5. Handle Pointer Interactions
     let popup_open = state.port_picker.is_some();
     if !popup_open && dragging_palette.is_none() {
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            state.cable_from = None;
-            state.power_from = None;
-            state.ping_source = None;
-            state.port_picker = None;
-            state.dragging_rack_node = None;
-            state.dragging_cable_waypoint = None;
-            state.dragging_power_waypoint = None;
-        }
+        let modifiers = ui.input(|i| i.modifiers);
+        let shift_or_cmd = modifiers.shift || modifiers.command;
 
-        // Right-click on an existing waypoint handle deletes that bend point
-        if response.clicked_by(egui::PointerButton::Secondary) {
+        // Right-click: delete waypoint handle if directly on one, otherwise open Context Menu
+        if response.clicked_by(egui::PointerButton::Secondary) && !state.secondary_drag_moved {
+            state.box_select = None;
             if let Some((lid, wp_idx)) = hovered_waypoint {
+                state.context_menu = None;
                 if let Some(link) = sim.links.get_mut(&lid) {
                     if wp_idx < link.waypoints.len() {
                         link.waypoints.remove(wp_idx);
+                        outcome.topology_changed = true;
                         state.set_toast("Removed cable bend point", theme::TEXT_SECONDARY, now_secs);
                     }
                 }
             } else if let Some((plid, wp_idx)) = hovered_power_waypoint {
+                state.context_menu = None;
                 if let Some(pl) = sim.power_links.get_mut(&plid) {
                     if wp_idx < pl.waypoints.len() {
                         pl.waypoints.remove(wp_idx);
+                        outcome.topology_changed = true;
                         state.set_toast(
                             "Removed power cord bend point",
                             theme::TEXT_SECONDARY,
@@ -887,11 +1160,36 @@ pub fn show_canvas(
                         );
                     }
                 }
+            } else if let Some(mp) = pointer_pos {
+                // If right-clicking an unselected item, select it first (preserving multi-selection if already selected!)
+                if let Some(nid) = hovered_node {
+                    if !state.is_node_selected(nid) {
+                        state.select_single_node(nid);
+                    }
+                } else if let Some(rid) = hovered_rack {
+                    if !state.is_rack_selected(rid) {
+                        state.select_single_rack(rid);
+                    }
+                } else if let Some((lid, _)) = hovered_link {
+                    if state.selected_link != Some(lid) {
+                        state.select_single_link(lid);
+                    }
+                } else if let Some((plid, _)) = hovered_power_link {
+                    if state.selected_power_link != Some(plid) {
+                        state.select_single_power_link(plid);
+                    }
+                }
+                state.context_menu = Some(CanvasContextMenu {
+                    screen_pos: mp,
+                    world_pos: state.screen_to_world(rect, mp),
+                    target_rack: hovered_rack,
+                });
             }
         }
 
         // Start Drag
         if response.drag_started_by(egui::PointerButton::Primary) {
+            state.context_menu = None;
             if let Some(mp) = pointer_pos {
                 if let Some((lid, wp_idx)) = hovered_waypoint {
                     state.dragging_cable_waypoint = Some((lid, wp_idx));
@@ -919,10 +1217,7 @@ pub fn show_canvas(
                 {
                     if let Some((lid, seg_idx)) = hovered_link {
                         let world = state.screen_to_world(rect, mp);
-                        state.selected_link = Some(lid);
-                        state.selected_power_link = None;
-                        state.selected_node = None;
-                        state.selected_rack = None;
+                        state.select_single_link(lid);
                         if let Some(link) = sim.links.get_mut(&lid) {
                             let insert_at = seg_idx.min(link.waypoints.len());
                             link.waypoints
@@ -931,10 +1226,7 @@ pub fn show_canvas(
                         }
                     } else if let Some((plid, seg_idx)) = hovered_power_link {
                         let world = state.screen_to_world(rect, mp);
-                        state.selected_power_link = Some(plid);
-                        state.selected_link = None;
-                        state.selected_node = None;
-                        state.selected_rack = None;
+                        state.select_single_power_link(plid);
                         if let Some(pl) = sim.power_links.get_mut(&plid) {
                             let insert_at = seg_idx.min(pl.waypoints.len());
                             pl.waypoints
@@ -942,31 +1234,77 @@ pub fn show_canvas(
                             state.dragging_power_waypoint = Some((plid, insert_at));
                         }
                     } else if let Some(nid) = hovered_node {
-                        state.selected_node = Some(nid);
-                        state.selected_rack = None;
-                        state.selected_link = None;
-                        state.selected_power_link = None;
-                        if sim.devices[&nid].rack_mount.is_some() {
-                            state.dragging_rack_node = Some(nid);
-                        } else {
+                        let is_floor = sim.devices[&nid].rack_mount.is_none();
+                        if is_floor && state.is_node_selected(nid) && state.is_multi_selection() {
                             let world_mouse = state.screen_to_world(rect, mp);
-                            let dev_pos = sim.devices[&nid].position;
-                            state.dragging_floor_node = Some((
-                                nid,
-                                Vec2::new(dev_pos.x - world_mouse.x, dev_pos.y - world_mouse.y),
-                            ));
+                            let racks: Vec<RackId> =
+                                state.selected_racks.iter().copied().collect();
+                            let floor_nodes: Vec<NodeId> = state
+                                .selected_nodes
+                                .iter()
+                                .copied()
+                                .filter(|id| {
+                                    sim.device(*id).is_some_and(|d| d.rack_mount.is_none())
+                                })
+                                .collect();
+                            state.dragging_multi = Some(MultiDragState {
+                                last_world: world_mouse,
+                                racks,
+                                floor_nodes,
+                            });
+                        } else {
+                            state.select_single_node(nid);
+                            if !is_floor {
+                                state.dragging_rack_node = Some(nid);
+                            } else {
+                                let world_mouse = state.screen_to_world(rect, mp);
+                                let dev_pos = sim.devices[&nid].position;
+                                state.dragging_floor_node = Some((
+                                    nid,
+                                    Vec2::new(
+                                        dev_pos.x - world_mouse.x,
+                                        dev_pos.y - world_mouse.y,
+                                    ),
+                                ));
+                            }
                         }
                     } else if let Some(rid) = hovered_rack {
-                        let world_mouse = state.screen_to_world(rect, mp);
-                        let rack_pos = sim.racks[&rid].position;
-                        state.dragging_rack = Some((
-                            rid,
-                            Vec2::new(rack_pos.x - world_mouse.x, rack_pos.y - world_mouse.y),
-                        ));
-                        state.selected_rack = Some(rid);
-                        state.selected_node = None;
-                        state.selected_link = None;
-                        state.selected_power_link = None;
+                        if state.is_rack_selected(rid) && state.is_multi_selection() {
+                            let world_mouse = state.screen_to_world(rect, mp);
+                            let racks: Vec<RackId> =
+                                state.selected_racks.iter().copied().collect();
+                            let floor_nodes: Vec<NodeId> = state
+                                .selected_nodes
+                                .iter()
+                                .copied()
+                                .filter(|id| {
+                                    sim.device(*id).is_some_and(|d| d.rack_mount.is_none())
+                                })
+                                .collect();
+                            state.dragging_multi = Some(MultiDragState {
+                                last_world: world_mouse,
+                                racks,
+                                floor_nodes,
+                            });
+                        } else {
+                            let world_mouse = state.screen_to_world(rect, mp);
+                            let rack_pos = sim.racks[&rid].position;
+                            state.dragging_rack = Some((
+                                rid,
+                                Vec2::new(
+                                    rack_pos.x - world_mouse.x,
+                                    rack_pos.y - world_mouse.y,
+                                ),
+                            ));
+                            state.select_single_rack(rid);
+                        }
+                    } else {
+                        // Left-drag on empty canvas -> Drag Box Select (Marquee)!
+                        state.box_select = Some(BoxSelectState {
+                            start_screen: mp,
+                            current_screen: mp,
+                            additive: modifiers.shift,
+                        });
                     }
                 }
             }
@@ -974,7 +1312,24 @@ pub fn show_canvas(
 
         // Continue Drag
         if response.dragged_by(egui::PointerButton::Primary) {
-            if let Some((lid, wp_idx)) = state.dragging_cable_waypoint {
+            if let Some(bs) = state.box_select.as_mut() {
+                if let Some(mp) = pointer_pos {
+                    bs.current_screen = mp;
+                }
+            } else if state.dragging_multi.is_some() {
+                if let Some(mp) = pointer_pos {
+                    let world_mouse = state.screen_to_world(rect, mp);
+                    if let Some(md) = state.dragging_multi.as_mut() {
+                        let delta = world_mouse - md.last_world;
+                        md.last_world = world_mouse;
+                        if delta != Vec2::ZERO {
+                            let moving_racks = md.racks.clone();
+                            let moving_floors = md.floor_nodes.clone();
+                            translate_selection_group(sim, &moving_racks, &moving_floors, delta);
+                        }
+                    }
+                }
+            } else if let Some((lid, wp_idx)) = state.dragging_cable_waypoint {
                 if let Some(mp) = pointer_pos {
                     let world = state.screen_to_world(rect, mp);
                     if let Some(link) = sim.links.get_mut(&lid) {
@@ -999,61 +1354,12 @@ pub fn show_canvas(
                     let world_mouse = state.screen_to_world(rect, mp);
                     let new_x = world_mouse.x + offset.x;
                     let new_y = world_mouse.y + offset.y;
-                    let mut delta = Vec2::ZERO;
-                    if let Some(r) = sim.rack_mut(rid) {
-                        delta = Vec2::new(new_x - r.position.x, new_y - r.position.y);
-                        r.position.x = new_x;
-                        r.position.y = new_y;
-                    }
+                    let delta = sim
+                        .rack(rid)
+                        .map(|r| Vec2::new(new_x - r.position.x, new_y - r.position.y))
+                        .unwrap_or(Vec2::ZERO);
                     if delta != Vec2::ZERO {
-                        let intra_links: Vec<LinkId> = sim
-                            .links
-                            .values()
-                            .filter(|l| {
-                                !l.waypoints.is_empty()
-                                    && sim
-                                        .device(l.node_a)
-                                        .and_then(|d| d.rack_mount)
-                                        .is_some_and(|m| m.rack_id == rid)
-                                    && sim
-                                        .device(l.node_b)
-                                        .and_then(|d| d.rack_mount)
-                                        .is_some_and(|m| m.rack_id == rid)
-                            })
-                            .map(|l| l.id)
-                            .collect();
-                        for lid in intra_links {
-                            if let Some(l) = sim.links.get_mut(&lid) {
-                                for wp in &mut l.waypoints {
-                                    wp.x += delta.x;
-                                    wp.y += delta.y;
-                                }
-                            }
-                        }
-                        let intra_plinks: Vec<PowerLinkId> = sim
-                            .power_links
-                            .values()
-                            .filter(|pl| {
-                                !pl.waypoints.is_empty()
-                                    && sim
-                                        .device(pl.source_node)
-                                        .and_then(|d| d.rack_mount)
-                                        .is_some_and(|m| m.rack_id == rid)
-                                    && sim
-                                        .device(pl.target_node)
-                                        .and_then(|d| d.rack_mount)
-                                        .is_some_and(|m| m.rack_id == rid)
-                            })
-                            .map(|pl| pl.id)
-                            .collect();
-                        for plid in intra_plinks {
-                            if let Some(pl) = sim.power_links.get_mut(&plid) {
-                                for wp in &mut pl.waypoints {
-                                    wp.x += delta.x;
-                                    wp.y += delta.y;
-                                }
-                            }
-                        }
+                        translate_selection_group(sim, &[rid], &[], delta);
                     }
                 }
             } else if let Some((nid, offset)) = state.dragging_floor_node {
@@ -1064,19 +1370,41 @@ pub fn show_canvas(
                         dev.position.y = world_mouse.y + offset.y;
                     }
                 }
-            } else if state.dragging_rack_node.is_none()
-                && tool_mode == ToolMode::Select
-                && hovered_node.is_none()
-                && hovered_rack.is_none()
-                && hovered_link.is_none()
-                && hovered_power_link.is_none()
-            {
-                state.pan += response.drag_delta() / state.zoom;
             }
         }
 
-        // Drop dragged items
+        // Drop dragged items / finalize Drag Box Select
         if response.drag_stopped() {
+            if let Some(bs) = state.box_select.take() {
+                let sel_rect = Rect::from_two_pos(bs.start_screen, bs.current_screen);
+                if sel_rect.width() > 3.0 || sel_rect.height() > 3.0 {
+                    if !bs.additive {
+                        state.clear_selection();
+                    }
+                    let (hit_racks, hit_nodes) = compute_box_selection(
+                        sim,
+                        sel_rect,
+                        &rack_rects,
+                        &node_rects,
+                        state.zoom,
+                    );
+                    for rid in hit_racks {
+                        state.selected_racks.insert(rid);
+                    }
+                    for nid in hit_nodes {
+                        state.selected_nodes.insert(nid);
+                    }
+                    // Ensure no mounted node stays redundantly selected if its parent rack is also selected
+                    let sel_racks_copy = state.selected_racks.clone();
+                    state.selected_nodes.retain(|nid| {
+                        sim.device(*nid)
+                            .and_then(|d| d.rack_mount)
+                            .is_none_or(|m| !sel_racks_copy.contains(&m.rack_id))
+                    });
+                    state.sync_primary_from_sets();
+                }
+            }
+            state.dragging_multi = None;
             state.dragging_cable_waypoint = None;
             state.dragging_power_waypoint = None;
             if let Some(nid) = state.dragging_rack_node.take() {
@@ -1108,126 +1436,115 @@ pub fn show_canvas(
 
         // Left Click
         if response.clicked_by(egui::PointerButton::Primary) {
-            match tool_mode {
-                ToolMode::Select => {
-                    if let Some((nid, _)) = hovered_power_socket {
-                        handle_power_click(sim, state, nid, now_secs);
-                    } else if let Some((nid, pid, _)) = hovered_port {
-                        handle_port_click(sim, state, nid, pid, active_cable_color, now_secs);
-                    } else if let Some((lid, _)) = hovered_link {
-                        state.selected_link = Some(lid);
-                        state.selected_power_link = None;
-                        state.selected_node = None;
-                        state.selected_rack = None;
-                        state.cable_from = None;
-                        state.power_from = None;
-                    } else if let Some((plid, _)) = hovered_power_link {
-                        state.selected_power_link = Some(plid);
-                        state.selected_link = None;
-                        state.selected_node = None;
-                        state.selected_rack = None;
-                        state.cable_from = None;
-                        state.power_from = None;
-                    } else if let Some(nid) = hovered_node {
-                        state.selected_node = Some(nid);
-                        state.selected_rack = None;
-                        state.selected_link = None;
-                        state.selected_power_link = None;
-                        state.cable_from = None;
-                        state.power_from = None;
-                    } else if let Some(rid) = hovered_rack {
-                        state.selected_rack = Some(rid);
-                        state.selected_node = None;
-                        state.selected_link = None;
-                        state.selected_power_link = None;
-                        state.cable_from = None;
-                        state.power_from = None;
-                    } else {
-                        state.selected_rack = None;
-                        state.selected_node = None;
-                        state.selected_link = None;
-                        state.selected_power_link = None;
-                        state.cable_from = None;
-                        state.power_from = None;
-                    }
-                }
-                ToolMode::PatchCable => {
-                    if let Some((nid, pid, _)) = hovered_port {
-                        handle_port_click(sim, state, nid, pid, active_cable_color, now_secs);
-                    } else if let Some(nid) = hovered_node {
-                        if let Some(mp) = pointer_pos {
-                            state.port_picker = Some(PortPickerPopup {
-                                node_id: nid,
-                                screen_pos: mp,
-                            });
-                        }
-                    } else if let Some((lid, _)) = hovered_link {
-                        state.selected_link = Some(lid);
-                        state.selected_power_link = None;
-                        state.selected_node = None;
-                        state.selected_rack = None;
-                    } else {
-                        state.cable_from = None;
-                    }
-                }
-                ToolMode::PowerCord => {
-                    if let Some((nid, _)) = hovered_power_socket {
-                        handle_power_click(sim, state, nid, now_secs);
-                    } else if let Some(nid) = hovered_node {
-                        handle_power_click(sim, state, nid, now_secs);
-                    } else if let Some((plid, _)) = hovered_power_link {
-                        state.selected_power_link = Some(plid);
-                        state.selected_link = None;
-                        state.selected_node = None;
-                        state.selected_rack = None;
-                    } else {
-                        state.power_from = None;
-                    }
-                }
-                ToolMode::Ping => {
-                    if let Some(nid) = hovered_node {
-                        if let Some(src_id) = state.ping_source {
-                            if src_id == nid {
-                                state.ping_source = None;
+            if state.context_menu.is_some() {
+                state.context_menu = None;
+            } else {
+                match tool_mode {
+                    ToolMode::Select => {
+                        if let Some((nid, _)) = hovered_power_socket {
+                            handle_power_click(sim, state, nid, now_secs);
+                        } else if let Some((nid, pid, _)) = hovered_port {
+                            handle_port_click(sim, state, nid, pid, active_cable_color, now_secs);
+                        } else if let Some((lid, _)) = hovered_link {
+                            state.select_single_link(lid);
+                            state.cable_from = None;
+                            state.power_from = None;
+                        } else if let Some((plid, _)) = hovered_power_link {
+                            state.select_single_power_link(plid);
+                            state.cable_from = None;
+                            state.power_from = None;
+                        } else if let Some(nid) = hovered_node {
+                            if shift_or_cmd {
+                                state.toggle_node_in_selection(nid);
                             } else {
-                                let src_name = sim
-                                    .device(src_id)
-                                    .map(|d| d.name.clone())
-                                    .unwrap_or_default();
-                                let dst_name = sim
-                                    .device(nid)
-                                    .map(|d| d.name.clone())
-                                    .unwrap_or_default();
-                                match sim.send_ping_between_nodes(src_id, nid) {
-                                    Ok(()) => {
-                                        state.set_toast(
-                                            format!("Ping dispatched: {src_name} -> {dst_name}"),
-                                            theme::ACCENT_CYAN,
-                                            now_secs,
-                                        );
-                                        outcome.triggered_ping = true;
-                                    }
-                                    Err(err) => {
-                                        state.set_toast(err, theme::ACCENT_RED, now_secs);
-                                        outcome.triggered_ping = true;
-                                    }
-                                }
-                                state.ping_source = None;
+                                state.select_single_node(nid);
                             }
-                        } else if sim.devices[&nid].kind.is_layer2_switch() {
-                            state.set_toast(
-                                "Switches are Layer 2 only — pick an IP host or router as Ping source",
-                                theme::ACCENT_AMBER,
-                                now_secs,
-                            );
+                            state.cable_from = None;
+                            state.power_from = None;
+                        } else if let Some(rid) = hovered_rack {
+                            if shift_or_cmd {
+                                state.toggle_rack_in_selection(rid);
+                            } else {
+                                state.select_single_rack(rid);
+                            }
+                            state.cable_from = None;
+                            state.power_from = None;
                         } else {
-                            state.ping_source = Some(nid);
-                            state.selected_node = Some(nid);
-                            state.selected_rack = None;
-                            state.selected_link = None;
+                            state.clear_selection();
+                            state.cable_from = None;
+                            state.power_from = None;
                         }
-                    } else {
-                        state.ping_source = None;
+                    }
+                    ToolMode::PatchCable => {
+                        if let Some((nid, pid, _)) = hovered_port {
+                            handle_port_click(sim, state, nid, pid, active_cable_color, now_secs);
+                        } else if let Some(nid) = hovered_node {
+                            if let Some(mp) = pointer_pos {
+                                state.port_picker = Some(PortPickerPopup {
+                                    node_id: nid,
+                                    screen_pos: mp,
+                                });
+                            }
+                        } else if let Some((lid, _)) = hovered_link {
+                            state.select_single_link(lid);
+                        } else {
+                            state.cable_from = None;
+                        }
+                    }
+                    ToolMode::PowerCord => {
+                        if let Some((nid, _)) = hovered_power_socket {
+                            handle_power_click(sim, state, nid, now_secs);
+                        } else if let Some(nid) = hovered_node {
+                            handle_power_click(sim, state, nid, now_secs);
+                        } else if let Some((plid, _)) = hovered_power_link {
+                            state.select_single_power_link(plid);
+                        } else {
+                            state.power_from = None;
+                        }
+                    }
+                    ToolMode::Ping => {
+                        if let Some(nid) = hovered_node {
+                            if let Some(src_id) = state.ping_source {
+                                if src_id == nid {
+                                    state.ping_source = None;
+                                } else {
+                                    let src_name = sim
+                                        .device(src_id)
+                                        .map(|d| d.name.clone())
+                                        .unwrap_or_default();
+                                    let dst_name = sim
+                                        .device(nid)
+                                        .map(|d| d.name.clone())
+                                        .unwrap_or_default();
+                                    match sim.send_ping_between_nodes(src_id, nid) {
+                                        Ok(()) => {
+                                            state.set_toast(
+                                                format!("Ping dispatched: {src_name} -> {dst_name}"),
+                                                theme::ACCENT_CYAN,
+                                                now_secs,
+                                            );
+                                            outcome.triggered_ping = true;
+                                        }
+                                        Err(err) => {
+                                            state.set_toast(err, theme::ACCENT_RED, now_secs);
+                                            outcome.triggered_ping = true;
+                                        }
+                                    }
+                                    state.ping_source = None;
+                                }
+                            } else if sim.devices[&nid].kind.is_layer2_switch() {
+                                state.set_toast(
+                                    "Switches are Layer 2 only — pick an IP host or router as Ping source",
+                                    theme::ACCENT_AMBER,
+                                    now_secs,
+                                );
+                            } else {
+                                state.ping_source = Some(nid);
+                                state.select_single_node(nid);
+                            }
+                        } else {
+                            state.ping_source = None;
+                        }
                     }
                 }
             }
@@ -1239,7 +1556,7 @@ pub fn show_canvas(
     for &rid in &rack_ids {
         let rack = &sim.racks[&rid];
         let r_rect = rack_rects[&rid];
-        let is_selected = state.selected_rack == Some(rid);
+        let is_selected = state.is_rack_selected(rid);
         let is_hovered = hovered_rack == Some(rid) && hovered_node.is_none();
         let snap_for_rack = snap_candidate
             .filter(|(sr, _, _, _)| *sr == rid)
@@ -1280,7 +1597,7 @@ pub fn show_canvas(
     // 8. Draw Devices (always 100% readable — wire opacity sliders only control wires!)
     for (nid, r) in &node_rects {
         let dev = &sim.devices[nid];
-        let is_selected = state.selected_node == Some(*nid);
+        let is_selected = state.is_node_selected(*nid);
         let is_hovered = hovered_node == Some(*nid);
         let is_ping_src = state.ping_source == Some(*nid);
         let is_being_reracked = state.dragging_rack_node == Some(*nid);
@@ -1893,6 +2210,47 @@ pub fn show_canvas(
         handle_port_click(sim, state, nid, pid, active_cable_color, now_secs);
     }
 
+    // 15.5. Draw Drag Box Select (Marquee) overlay with live hit preview
+    if let Some(bs) = state.box_select {
+        let sel_rect = Rect::from_two_pos(bs.start_screen, bs.current_screen);
+        if sel_rect.width() > 2.0 || sel_rect.height() > 2.0 {
+            painter.rect(
+                sel_rect,
+                CornerRadius::same(3),
+                Color32::from_rgba_unmultiplied(56, 189, 248, 36),
+                Stroke::new(1.5_f32, theme::ACCENT_CYAN),
+                StrokeKind::Middle,
+            );
+            let (preview_racks, preview_nodes) =
+                compute_box_selection(sim, sel_rect, &rack_rects, &node_rects, state.zoom);
+            if !preview_racks.is_empty() || !preview_nodes.is_empty() {
+                let mut parts = Vec::new();
+                if !preview_racks.is_empty() {
+                    let s = if preview_racks.len() == 1 { "" } else { "s" };
+                    parts.push(format!("{} rack{s}", preview_racks.len()));
+                }
+                if !preview_nodes.is_empty() {
+                    let s = if preview_nodes.len() == 1 { "" } else { "s" };
+                    parts.push(format!("{} device{s}", preview_nodes.len()));
+                }
+                draw_pill_label(
+                    &painter,
+                    Pos2::new(sel_rect.center().x, sel_rect.bottom() + 14.0),
+                    &parts.join(" • "),
+                    theme::ACCENT_CYAN,
+                );
+            }
+        }
+    }
+
+    // 15.8. Right-Click Context Menu
+    if let Some(menu) = state.context_menu {
+        if let Some(act) = show_context_menu(ui.ctx(), rect, sim, state, menu, caps) {
+            outcome.context_action = Some(act);
+            state.context_menu = None;
+        }
+    }
+
     // 16. Canvas Overlay HUD + Interactive Bottom-Left Color-Coded Wire Opacity Mixer
     draw_canvas_hud(&painter, rect, state, tool_mode, active_cable_color, now_secs);
     show_wire_opacity_hud(ui.ctx(), rect, wire_opacity);
@@ -2081,10 +2439,7 @@ fn handle_power_click(
 
         match sim.connect_power(src, dst) {
             Ok(plid) => {
-                state.selected_power_link = Some(plid);
-                state.selected_link = None;
-                state.selected_node = None;
-                state.selected_rack = None;
+                state.select_single_power_link(plid);
                 let sname = sim.devices[&src].name.clone();
                 let dname = sim.devices[&dst].name.clone();
                 state.set_toast(
@@ -2106,10 +2461,7 @@ fn handle_power_click(
             return;
         }
         state.power_from = Some(node_id);
-        state.selected_node = Some(node_id);
-        state.selected_rack = None;
-        state.selected_link = None;
-        state.selected_power_link = None;
+        state.select_single_node(node_id);
     }
 }
 
@@ -2128,9 +2480,7 @@ fn handle_port_click(
         }
         match sim.connect_ports_with_color(from_node, from_port, node_id, port_id, cable_color) {
             Ok(lid) => {
-                state.selected_link = Some(lid);
-                state.selected_node = None;
-                state.selected_rack = None;
+                state.select_single_link(lid);
                 state.set_toast(
                     format!("Patch cable plugged ({})", cable_color.label()),
                     theme::cable_color(cable_color),
@@ -3809,7 +4159,7 @@ fn draw_canvas_hud(
 ) {
     let (hint, col) = match tool_mode {
         ToolMode::Select => (
-            "SELECT • Drag racks/gear • Drag any patch cable or '+' handle to reroute • Right-click handle to delete".to_string(),
+            "SELECT • Drag empty space to box-select • Right-drag/Middle-drag to pan • Right-click for menu • ? for shortcuts".to_string(),
             theme::TEXT_SECONDARY,
         ),
         ToolMode::PatchCable => {
@@ -3934,4 +4284,395 @@ fn draw_dashed_line(painter: &egui::Painter, a: Pos2, b: Pos2, stroke: Stroke) {
         painter.line_segment([a + dir * d, a + dir * seg_end], stroke);
         d += dash + gap;
     }
+}
+
+/// Shift a group of racks and floor-standing devices by `delta` in world coordinates,
+/// along with custom waypoints of any patch cables or AC power cords wholly inside the moving group.
+pub fn translate_selection_group(
+    sim: &mut Simulation,
+    racks: &[RackId],
+    floor_nodes: &[NodeId],
+    delta: Vec2,
+) {
+    if delta == Vec2::ZERO || (racks.is_empty() && floor_nodes.is_empty()) {
+        return;
+    }
+
+    let mut moving_racks = BTreeSet::new();
+    for &rid in racks {
+        if let Some(r) = sim.rack_mut(rid) {
+            r.position.x += delta.x;
+            r.position.y += delta.y;
+            moving_racks.insert(rid);
+        }
+    }
+
+    let mut moving_nodes = BTreeSet::new();
+    for &nid in floor_nodes {
+        if let Some(dev) = sim.device_mut(nid) {
+            if dev.rack_mount.is_none() {
+                dev.position.x += delta.x;
+                dev.position.y += delta.y;
+                moving_nodes.insert(nid);
+            }
+        }
+    }
+    for dev in sim.devices.values() {
+        if let Some(m) = dev.rack_mount {
+            if moving_racks.contains(&m.rack_id) {
+                moving_nodes.insert(dev.id);
+            }
+        }
+    }
+
+    let internal_links: Vec<LinkId> = sim
+        .links
+        .values()
+        .filter(|l| {
+            !l.waypoints.is_empty()
+                && moving_nodes.contains(&l.node_a)
+                && moving_nodes.contains(&l.node_b)
+        })
+        .map(|l| l.id)
+        .collect();
+    for lid in internal_links {
+        if let Some(l) = sim.links.get_mut(&lid) {
+            for wp in &mut l.waypoints {
+                wp.x += delta.x;
+                wp.y += delta.y;
+            }
+        }
+    }
+
+    let internal_plinks: Vec<PowerLinkId> = sim
+        .power_links
+        .values()
+        .filter(|pl| {
+            !pl.waypoints.is_empty()
+                && moving_nodes.contains(&pl.source_node)
+                && moving_nodes.contains(&pl.target_node)
+        })
+        .map(|pl| pl.id)
+        .collect();
+    for plid in internal_plinks {
+        if let Some(pl) = sim.power_links.get_mut(&plid) {
+            for wp in &mut pl.waypoints {
+                wp.x += delta.x;
+                wp.y += delta.y;
+            }
+        }
+    }
+}
+
+/// Determine which racks and devices fall inside a screen-space drag box (`sel_rect`).
+/// Selecting a rack's header, ≥45% of its cabinet, or an empty rack selects the rack itself;
+/// dragging strictly across specific mounted devices inside a rack selects those devices.
+fn compute_box_selection(
+    sim: &Simulation,
+    sel_rect: Rect,
+    rack_rects: &HashMap<RackId, Rect>,
+    node_rects: &[(NodeId, Rect)],
+    zoom: f32,
+) -> (Vec<RackId>, Vec<NodeId>) {
+    let mut hit_racks = Vec::new();
+    let mut hit_rack_set = BTreeSet::new();
+
+    for (&rid, &r_rect) in rack_rects {
+        if !sel_rect.intersects(r_rect) {
+            continue;
+        }
+        let header_rect = Rect::from_min_max(
+            r_rect.min,
+            Pos2::new(r_rect.right(), r_rect.top() + RACK_HEADER_H * zoom),
+        );
+        let overlap = sel_rect.intersect(r_rect);
+        let overlap_area = overlap.width().max(0.0) * overlap.height().max(0.0);
+        let rack_area = (r_rect.width() * r_rect.height()).max(1.0);
+        let has_mounted = sim
+            .devices
+            .values()
+            .any(|d| d.rack_mount.is_some_and(|m| m.rack_id == rid));
+
+        if sel_rect.intersects(header_rect)
+            || sel_rect.contains_rect(r_rect)
+            || overlap_area >= rack_area * 0.45
+            || !has_mounted
+        {
+            hit_racks.push(rid);
+            hit_rack_set.insert(rid);
+        }
+    }
+
+    let mut hit_nodes = Vec::new();
+    for &(nid, dev_rect) in node_rects {
+        if !sel_rect.intersects(dev_rect) {
+            continue;
+        }
+        if let Some(dev) = sim.device(nid) {
+            if let Some(m) = dev.rack_mount {
+                if hit_rack_set.contains(&m.rack_id) {
+                    continue;
+                }
+            }
+            hit_nodes.push(nid);
+        }
+    }
+
+    (hit_racks, hit_nodes)
+}
+
+fn show_context_menu(
+    ctx: &egui::Context,
+    canvas_rect: Rect,
+    sim: &Simulation,
+    state: &CanvasState,
+    menu: CanvasContextMenu,
+    caps: CanvasCapabilities,
+) -> Option<CanvasContextAction> {
+    let mut chosen: Option<CanvasContextAction> = None;
+    let menu_w = 224.0;
+    let approx_h = 310.0;
+    let pos = Pos2::new(
+        menu.screen_pos
+            .x
+            .clamp(canvas_rect.left() + 6.0, (canvas_rect.right() - menu_w - 6.0).max(canvas_rect.left() + 6.0)),
+        menu.screen_pos
+            .y
+            .clamp(canvas_rect.top() + 6.0, (canvas_rect.bottom() - approx_h - 6.0).max(canvas_rect.top() + 6.0)),
+    );
+
+    let has_copyable = state.has_copyable_selection();
+    let has_any_sel = state.selection_count() > 0;
+    let single_node = if !state.is_multi_selection() {
+        state.selected_node
+    } else {
+        None
+    };
+
+    egui::Area::new(egui::Id::new("canvas_context_menu"))
+        .fixed_pos(pos)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(Color32::from_rgb(17, 24, 39))
+                .stroke(Stroke::new(1.2_f32, Color32::from_rgb(56, 76, 108)))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(6, 6))
+                .show(ui, |ui| {
+                    ui.set_width(menu_w);
+
+                    // Header showing what is targeted
+                    let title = if state.is_multi_selection() {
+                        format!(
+                            "SELECTION ({} items)",
+                            state.selected_racks.len() + state.selected_nodes.len()
+                        )
+                    } else if let Some(nid) = state.selected_node {
+                        sim.device(nid)
+                            .map(|d| d.name.clone())
+                            .unwrap_or_else(|| "DEVICE".into())
+                    } else if let Some(rid) = state.selected_rack {
+                        sim.rack(rid)
+                            .map(|r| r.name.clone())
+                            .unwrap_or_else(|| "RACK".into())
+                    } else if state.selected_link.is_some() {
+                        "PATCH CABLE".into()
+                    } else if state.selected_power_link.is_some() {
+                        "AC POWER CORD".into()
+                    } else {
+                        "CANVAS".into()
+                    };
+                    ui.label(
+                        RichText::new(title)
+                            .monospace()
+                            .strong()
+                            .size(10.5)
+                            .color(theme::ACCENT_CYAN),
+                    );
+                    ui.separator();
+
+                    if context_menu_row(ui, "Copy", "Ctrl+C", has_copyable, theme::TEXT_PRIMARY) {
+                        chosen = Some(CanvasContextAction::Copy);
+                    }
+                    if context_menu_row(
+                        ui,
+                        "Copy (No Cables)",
+                        "Ctrl+Shift+C",
+                        has_copyable,
+                        theme::TEXT_PRIMARY,
+                    ) {
+                        chosen = Some(CanvasContextAction::CopyWithoutCables);
+                    }
+                    if context_menu_row(ui, "Cut", "Ctrl+X", has_copyable, theme::TEXT_PRIMARY) {
+                        chosen = Some(CanvasContextAction::Cut);
+                    }
+                    if context_menu_row(
+                        ui,
+                        "Paste Here",
+                        "Ctrl+V",
+                        caps.has_clipboard,
+                        theme::TEXT_PRIMARY,
+                    ) {
+                        chosen = Some(CanvasContextAction::PasteAt {
+                            world_pos: sim_core::Vec2::new(menu.world_pos.x, menu.world_pos.y),
+                            target_rack: menu.target_rack,
+                        });
+                    }
+                    if context_menu_row(
+                        ui,
+                        "Duplicate",
+                        "Ctrl+D",
+                        has_copyable,
+                        theme::TEXT_PRIMARY,
+                    ) {
+                        chosen = Some(CanvasContextAction::Duplicate);
+                    }
+
+                    ui.separator();
+
+                    if context_menu_row(ui, "Undo", "Ctrl+Z", caps.can_undo, theme::TEXT_PRIMARY) {
+                        chosen = Some(CanvasContextAction::Undo);
+                    }
+                    if context_menu_row(ui, "Redo", "Ctrl+Y", caps.can_redo, theme::TEXT_PRIMARY) {
+                        chosen = Some(CanvasContextAction::Redo);
+                    }
+
+                    ui.separator();
+
+                    // Context-specific device / cable actions
+                    if let Some(nid) = single_node {
+                        if let Some(dev) = sim.device(nid) {
+                            if !dev.kind.is_layer2_switch() && !dev.kind.is_power_device() {
+                                if context_menu_row(
+                                    ui,
+                                    "Ping from here...",
+                                    "P",
+                                    true,
+                                    theme::ACCENT_BLUE,
+                                ) {
+                                    chosen = Some(CanvasContextAction::StartPingFrom(nid));
+                                }
+                            }
+                            if dev.kind != NodeKind::Cloud {
+                                let pwr_lbl = if dev.power.power_switch {
+                                    "Turn Power Off"
+                                } else {
+                                    "Turn Power On"
+                                };
+                                if context_menu_row(
+                                    ui,
+                                    pwr_lbl,
+                                    "",
+                                    true,
+                                    theme::ACCENT_POWER_LIVE,
+                                ) {
+                                    chosen = Some(CanvasContextAction::TogglePower(nid));
+                                }
+                            }
+                            ui.separator();
+                        }
+                    } else if let Some(lid) = state.selected_link {
+                        if sim.links.get(&lid).is_some_and(|l| !l.waypoints.is_empty()) {
+                            if context_menu_row(
+                                ui,
+                                "Reset Cable Routing",
+                                "",
+                                true,
+                                theme::ACCENT_CYAN,
+                            ) {
+                                chosen = Some(CanvasContextAction::ResetCableWaypoints(lid));
+                            }
+                            ui.separator();
+                        }
+                    } else if let Some(plid) = state.selected_power_link {
+                        if sim
+                            .power_links
+                            .get(&plid)
+                            .is_some_and(|pl| !pl.waypoints.is_empty())
+                        {
+                            if context_menu_row(
+                                ui,
+                                "Reset Cord Routing",
+                                "",
+                                true,
+                                theme::ACCENT_POWER_LIVE,
+                            ) {
+                                chosen = Some(CanvasContextAction::ResetPowerWaypoints(plid));
+                            }
+                            ui.separator();
+                        }
+                    }
+
+                    if context_menu_row(
+                        ui,
+                        "Select All",
+                        "Ctrl+A",
+                        !sim.racks.is_empty() || !sim.devices.is_empty(),
+                        theme::TEXT_PRIMARY,
+                    ) {
+                        chosen = Some(CanvasContextAction::SelectAll);
+                    }
+                    if context_menu_row(ui, "Fit to Screen", "F", true, theme::TEXT_SECONDARY) {
+                        chosen = Some(CanvasContextAction::FitToScreen);
+                    }
+                    if context_menu_row(ui, "Reset View", "Ctrl+0", true, theme::TEXT_SECONDARY) {
+                        chosen = Some(CanvasContextAction::ResetView);
+                    }
+
+                    if has_any_sel {
+                        ui.separator();
+                        if context_menu_row(ui, "Delete", "Del", true, theme::ACCENT_RED) {
+                            chosen = Some(CanvasContextAction::DeleteSelection);
+                        }
+                    }
+                });
+        });
+
+    chosen
+}
+
+fn context_menu_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    shortcut: &str,
+    enabled: bool,
+    color: Color32,
+) -> bool {
+    let text_col = if enabled { color } else { theme::TEXT_MUTED };
+    let desired = Vec2::new(ui.available_width(), 24.0);
+    let (row_rect, resp) = ui.allocate_exact_size(
+        desired,
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+
+    if enabled && resp.hovered() {
+        ui.painter()
+            .rect_filled(row_rect, CornerRadius::same(4), theme::BG_CARD_HOVER);
+    }
+
+    let left_pos = Pos2::new(row_rect.left() + 8.0, row_rect.center().y);
+    ui.painter().text(
+        left_pos,
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.0),
+        text_col,
+    );
+
+    if !shortcut.is_empty() {
+        let right_pos = Pos2::new(row_rect.right() - 8.0, row_rect.center().y);
+        ui.painter().text(
+            right_pos,
+            Align2::RIGHT_CENTER,
+            shortcut,
+            FontId::monospace(10.5),
+            if enabled {
+                theme::TEXT_SECONDARY
+            } else {
+                theme::TEXT_MUTED
+            },
+        );
+    }
+
+    enabled && resp.clicked()
 }

@@ -28,8 +28,7 @@ impl PaletteItemKind {
 
     pub fn display_name(self) -> &'static str {
         match self {
-            PaletteItemKind::Rack(8) => "8U Server Rack",
-            PaletteItemKind::Rack(_) => "12U Server Rack",
+            PaletteItemKind::Rack(_) => "Server Rack",
             PaletteItemKind::Server(r) => r.display_name(),
             PaletteItemKind::Device(k) => k.display_name(),
         }
@@ -49,20 +48,12 @@ struct PaletteEntry {
     accent: Color32,
 }
 
-const RACK_CABINETS: &[PaletteEntry] = &[
-    PaletteEntry {
-        item: PaletteItemKind::Rack(8),
-        title: "8U Server Rack",
-        subtitle: "19\" cabinet • 8 U-slots",
-        accent: Color32::from_rgb(148, 163, 184),
-    },
-    PaletteEntry {
-        item: PaletteItemKind::Rack(12),
-        title: "12U Server Rack",
-        subtitle: "19\" cabinet • 12 U-slots",
-        accent: Color32::from_rgb(148, 163, 184),
-    },
-];
+const RACK_CABINETS: &[PaletteEntry] = &[PaletteEntry {
+    item: PaletteItemKind::Rack(8),
+    title: "Server Rack",
+    subtitle: "19\" cabinet • 4U–16U",
+    accent: Color32::from_rgb(148, 163, 184),
+}];
 
 const NETWORK_RACK_HARDWARE: &[PaletteEntry] = &[
     PaletteEntry {
