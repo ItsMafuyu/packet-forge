@@ -30,3 +30,4 @@ cargo test --workspace
 # Run desktop application (release mode)
 cargo run -p sim-app --release
 ```
+# DEVELOPER NOTE: THIS WAS MADE WITH GOOGLE ANTIGRAVITY. IF YOU DONT LIKE THIS, GET STUFFED.
