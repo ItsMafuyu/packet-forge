@@ -61,6 +61,18 @@ pub fn device_accent(kind: NodeKind) -> Color32 {
     match kind {
         NodeKind::Pc => ACCENT_CYAN,
         NodeKind::Laptop => Color32::from_rgb(103, 232, 249),
+        NodeKind::Workstation => Color32::from_rgb(56, 189, 248),
+        NodeKind::ThinClient => Color32::from_rgb(125, 211, 252),
+        NodeKind::Smartphone => Color32::from_rgb(165, 180, 252),
+        NodeKind::Tablet => Color32::from_rgb(129, 140, 248),
+        NodeKind::SingleBoardPc => Color32::from_rgb(74, 222, 128),
+        NodeKind::NetworkPrinter => Color32::from_rgb(148, 163, 184),
+        NodeKind::PosTerminal => Color32::from_rgb(52, 211, 153),
+        NodeKind::SmartTv => Color32::from_rgb(99, 102, 241),
+        NodeKind::GameConsole => Color32::from_rgb(192, 132, 252),
+        NodeKind::Kiosk => Color32::from_rgb(45, 212, 191),
+        NodeKind::IndustrialPlc => Color32::from_rgb(251, 191, 36),
+        NodeKind::EdgeNode => Color32::from_rgb(249, 115, 22),
         NodeKind::Server => ACCENT_VIOLET,
         NodeKind::Nas => ACCENT_TEAL,
         NodeKind::San => Color32::from_rgb(6, 182, 212),
@@ -93,6 +105,41 @@ pub fn device_accent(kind: NodeKind) -> Color32 {
         NodeKind::IotSensor => Color32::from_rgb(74, 222, 128),
         NodeKind::PoeLighting => Color32::from_rgb(253, 224, 71),
         NodeKind::DigitalSignage => Color32::from_rgb(99, 102, 241),
+        // Rack Passive & Management
+        NodeKind::PatchPanel => Color32::from_rgb(148, 163, 184),
+        NodeKind::BlankingPanel => Color32::from_rgb(100, 116, 139),
+        NodeKind::CableManager => Color32::from_rgb(120, 138, 162),
+        NodeKind::TerminalServer => Color32::from_rgb(34, 211, 238),
+        NodeKind::KvmSwitch => Color32::from_rgb(139, 92, 246),
+        NodeKind::EnvSensorBar => Color32::from_rgb(45, 212, 191),
+        // Network & Fabric
+        NodeKind::AggregationSwitch => Color32::from_rgb(16, 185, 129),
+        NodeKind::ModularCoreSwitch => Color32::from_rgb(34, 211, 126),
+        NodeKind::SanSwitch => Color32::from_rgb(251, 146, 60),
+        NodeKind::InfinibandSwitch => Color32::from_rgb(132, 204, 22),
+        NodeKind::MediaConverter => Color32::from_rgb(245, 158, 11),
+        NodeKind::LoadBalancer => Color32::from_rgb(59, 130, 246),
+        NodeKind::WlanController => Color32::from_rgb(56, 189, 248),
+        // Security & Timing
+        NodeKind::DdosWaf => Color32::from_rgb(244, 63, 94),
+        NodeKind::Hsm => Color32::from_rgb(234, 179, 8),
+        NodeKind::PtpClock => Color32::from_rgb(192, 132, 252),
+        // Compute & Storage
+        NodeKind::AiTrainingNode => Color32::from_rgb(163, 230, 53),
+        NodeKind::Nvr => Color32::from_rgb(248, 113, 113),
+        // Power & Cooling
+        NodeKind::CircuitBreaker => Color32::from_rgb(239, 98, 68),
+        NodeKind::Ats => Color32::from_rgb(251, 191, 36),
+        NodeKind::DieselGenerator => Color32::from_rgb(249, 115, 22),
+        NodeKind::CoolingUnit => Color32::from_rgb(96, 215, 255),
+        // Telecom, WAN & RF
+        NodeKind::CableModem => Color32::from_rgb(14, 165, 233),
+        NodeKind::CmtsDslam => Color32::from_rgb(99, 102, 241),
+        NodeKind::CellularModem => Color32::from_rgb(52, 211, 153),
+        NodeKind::SatelliteTerminal => Color32::from_rgb(129, 140, 248),
+        NodeKind::VoipPbx => Color32::from_rgb(168, 85, 247),
+        NodeKind::ConferencePhone => Color32::from_rgb(217, 70, 239),
+        NodeKind::LoraGateway => Color32::from_rgb(74, 222, 128),
     }
 }
 

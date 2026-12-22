@@ -8,6 +8,18 @@ use std::fmt;
 pub enum NodeKind {
     Pc,
     Laptop,
+    Workstation,
+    ThinClient,
+    Smartphone,
+    Tablet,
+    SingleBoardPc,
+    NetworkPrinter,
+    PosTerminal,
+    SmartTv,
+    GameConsole,
+    Kiosk,
+    IndustrialPlc,
+    EdgeNode,
     Server,
     Nas,
     San,
@@ -40,6 +52,41 @@ pub enum NodeKind {
     IotSensor,
     PoeLighting,
     DigitalSignage,
+    // Passive Rack Accessories
+    PatchPanel,
+    BlankingPanel,
+    CableManager,
+    // Enterprise Switching, Fiber & OOB Management
+    AggregationSwitch,
+    ModularCoreSwitch,
+    SanSwitch,
+    InfinibandSwitch,
+    MediaConverter,
+    TerminalServer,
+    KvmSwitch,
+    LoadBalancer,
+    // Video, Wireless & Voice Infrastructure
+    Nvr,
+    WlanController,
+    ConferencePhone,
+    VoipPbx,
+    // WAN, Telecom & RF
+    CableModem,
+    CmtsDslam,
+    CellularModem,
+    SatelliteTerminal,
+    LoraGateway,
+    // Power Distribution & Facility Cooling
+    CircuitBreaker,
+    Ats,
+    DieselGenerator,
+    CoolingUnit,
+    EnvSensorBar,
+    // High-Density Compute, Security & Timing
+    AiTrainingNode,
+    Hsm,
+    DdosWaf,
+    PtpClock,
 }
 
 impl NodeKind {
@@ -47,6 +94,18 @@ impl NodeKind {
         match self {
             NodeKind::Pc => "PC",
             NodeKind::Laptop => "Laptop",
+            NodeKind::Workstation => "Pro Workstation",
+            NodeKind::ThinClient => "Thin Client / VDI",
+            NodeKind::Smartphone => "Smartphone",
+            NodeKind::Tablet => "Tablet",
+            NodeKind::SingleBoardPc => "Single-Board PC",
+            NodeKind::NetworkPrinter => "Network Printer",
+            NodeKind::PosTerminal => "POS Terminal",
+            NodeKind::SmartTv => "Smart TV / Display",
+            NodeKind::GameConsole => "Game Console",
+            NodeKind::Kiosk => "Self-Service Kiosk",
+            NodeKind::IndustrialPlc => "Industrial PLC",
+            NodeKind::EdgeNode => "Edge AI Box",
             NodeKind::Server => "Server",
             NodeKind::Nas => "NAS Storage",
             NodeKind::San => "SAN Array",
@@ -74,6 +133,35 @@ impl NodeKind {
             NodeKind::IotSensor => "IoT Sensor Hub",
             NodeKind::PoeLighting => "PoE Smart LED Panel",
             NodeKind::DigitalSignage => "Digital Signage Display",
+            NodeKind::PatchPanel => "Patch Panel (12P)",
+            NodeKind::BlankingPanel => "Blanking Panel (1U)",
+            NodeKind::CableManager => "Cable Manager (1U)",
+            NodeKind::AggregationSwitch => "Aggregation Switch",
+            NodeKind::ModularCoreSwitch => "Modular Core Switch",
+            NodeKind::SanSwitch => "SAN Fiber Switch",
+            NodeKind::InfinibandSwitch => "InfiniBand NDR Switch",
+            NodeKind::MediaConverter => "Media Converter",
+            NodeKind::TerminalServer => "Serial Terminal Server",
+            NodeKind::KvmSwitch => "Rack KVM Switch",
+            NodeKind::LoadBalancer => "Load Balancer (ADC)",
+            NodeKind::Nvr => "Dedicated NVR",
+            NodeKind::WlanController => "Wireless LAN Controller",
+            NodeKind::ConferencePhone => "VoIP Conference Phone",
+            NodeKind::VoipPbx => "PBX / VoIP Gateway",
+            NodeKind::CableModem => "Cable Modem (DOCSIS)",
+            NodeKind::CmtsDslam => "DOCSIS CMTS / DSLAM",
+            NodeKind::CellularModem => "Cellular Failover Modem",
+            NodeKind::SatelliteTerminal => "Satellite / LEO Terminal",
+            NodeKind::LoraGateway => "RF / LoRaWAN Gateway",
+            NodeKind::CircuitBreaker => "Circuit Breaker Panel",
+            NodeKind::Ats => "Auto Transfer Switch",
+            NodeKind::DieselGenerator => "Backup Diesel Generator",
+            NodeKind::CoolingUnit => "In-Row Cooling (CRAC)",
+            NodeKind::EnvSensorBar => "Rack Temp/Humidity Bar",
+            NodeKind::AiTrainingNode => "AI Training Node (GPU)",
+            NodeKind::Hsm => "Hardware Security Module",
+            NodeKind::DdosWaf => "DDoS Scrubber / WAF",
+            NodeKind::PtpClock => "PTP Grandmaster Clock",
         }
     }
 
@@ -81,6 +169,18 @@ impl NodeKind {
         match self {
             NodeKind::Pc => "PC",
             NodeKind::Laptop => "LAPTOP",
+            NodeKind::Workstation => "WS",
+            NodeKind::ThinClient => "VDI",
+            NodeKind::Smartphone => "PHONE",
+            NodeKind::Tablet => "TAB",
+            NodeKind::SingleBoardPc => "SBC",
+            NodeKind::NetworkPrinter => "PRT",
+            NodeKind::PosTerminal => "POS",
+            NodeKind::SmartTv => "TV",
+            NodeKind::GameConsole => "GAME",
+            NodeKind::Kiosk => "KIOSK",
+            NodeKind::IndustrialPlc => "PLC",
+            NodeKind::EdgeNode => "EDGE",
             NodeKind::Server => "SRV",
             NodeKind::Nas => "NAS",
             NodeKind::San => "SAN",
@@ -108,7 +208,43 @@ impl NodeKind {
             NodeKind::IotSensor => "IOT",
             NodeKind::PoeLighting => "LED",
             NodeKind::DigitalSignage => "SIGN",
+            NodeKind::PatchPanel => "PP",
+            NodeKind::BlankingPanel => "BLANK",
+            NodeKind::CableManager => "CABLE",
+            NodeKind::AggregationSwitch => "AGG",
+            NodeKind::ModularCoreSwitch => "CORE",
+            NodeKind::SanSwitch => "SANSW",
+            NodeKind::InfinibandSwitch => "IBSW",
+            NodeKind::MediaConverter => "MC",
+            NodeKind::TerminalServer => "TERM",
+            NodeKind::KvmSwitch => "KVM",
+            NodeKind::LoadBalancer => "LB",
+            NodeKind::Nvr => "NVR",
+            NodeKind::WlanController => "WLC",
+            NodeKind::ConferencePhone => "CONF",
+            NodeKind::VoipPbx => "PBX",
+            NodeKind::CableModem => "MODEM",
+            NodeKind::CmtsDslam => "CMTS",
+            NodeKind::CellularModem => "CELL",
+            NodeKind::SatelliteTerminal => "SAT",
+            NodeKind::LoraGateway => "LORA",
+            NodeKind::CircuitBreaker => "BRK",
+            NodeKind::Ats => "ATS",
+            NodeKind::DieselGenerator => "GEN",
+            NodeKind::CoolingUnit => "CRAC",
+            NodeKind::EnvSensorBar => "ENV",
+            NodeKind::AiTrainingNode => "AI",
+            NodeKind::Hsm => "HSM",
+            NodeKind::DdosWaf => "WAF",
+            NodeKind::PtpClock => "PTP",
         }
+    }
+
+    pub fn is_passive(self) -> bool {
+        matches!(
+            self,
+            NodeKind::PatchPanel | NodeKind::BlankingPanel | NodeKind::CableManager
+        )
     }
 
     pub fn is_layer2_switch(self) -> bool {
@@ -119,6 +255,11 @@ impl NodeKind {
                 | NodeKind::PoeSwitch
                 | NodeKind::PoeCoreSwitch
                 | NodeKind::PoeInjector
+                | NodeKind::PatchPanel
+                | NodeKind::AggregationSwitch
+                | NodeKind::SanSwitch
+                | NodeKind::InfinibandSwitch
+                | NodeKind::MediaConverter
         )
     }
 
@@ -142,6 +283,8 @@ impl NodeKind {
                 | NodeKind::IotSensor
                 | NodeKind::PoeLighting
                 | NodeKind::DigitalSignage
+                | NodeKind::ConferencePhone
+                | NodeKind::LoraGateway
         )
     }
 
@@ -152,11 +295,13 @@ impl NodeKind {
             NodeKind::PoeInjector => Some("802.3bt PSE"),
             NodeKind::IpCamera
             | NodeKind::VoipPhone
+            | NodeKind::ConferencePhone
             | NodeKind::IpIntercom
             | NodeKind::IotSensor => Some("802.3af PoE"),
-            NodeKind::WifiAp | NodeKind::WirelessBridge | NodeKind::AccessController => {
-                Some("802.3at PoE+")
-            }
+            NodeKind::WifiAp
+            | NodeKind::WirelessBridge
+            | NodeKind::AccessController
+            | NodeKind::LoraGateway => Some("802.3at PoE+"),
             NodeKind::PtzCamera | NodeKind::PoeLighting | NodeKind::DigitalSignage => {
                 Some("802.3bt PoE++")
             }
@@ -173,7 +318,23 @@ impl NodeKind {
     }
 
     pub fn is_router_like(self) -> bool {
-        matches!(self, NodeKind::Router | NodeKind::Firewall | NodeKind::Cloud)
+        matches!(
+            self,
+            NodeKind::Router
+                | NodeKind::Firewall
+                | NodeKind::Cloud
+                | NodeKind::ModularCoreSwitch
+                | NodeKind::LoadBalancer
+                | NodeKind::CableModem
+                | NodeKind::CmtsDslam
+                | NodeKind::CellularModem
+                | NodeKind::SatelliteTerminal
+                | NodeKind::DdosWaf
+        )
+    }
+
+    pub fn has_firewall_acl(self) -> bool {
+        matches!(self, NodeKind::Firewall | NodeKind::DdosWaf)
     }
 
     pub fn is_storage(self) -> bool {
@@ -184,11 +345,20 @@ impl NodeKind {
                 | NodeKind::ObjectStorage
                 | NodeKind::DiskShelf
                 | NodeKind::BackupAppliance
+                | NodeKind::Nvr
         )
     }
 
     pub fn is_power_device(self) -> bool {
-        matches!(self, NodeKind::PowerSource | NodeKind::Ups | NodeKind::Pdu)
+        matches!(
+            self,
+            NodeKind::PowerSource
+                | NodeKind::Ups
+                | NodeKind::Pdu
+                | NodeKind::CircuitBreaker
+                | NodeKind::Ats
+                | NodeKind::DieselGenerator
+        )
     }
 
     pub fn can_supply_power(self) -> bool {
@@ -196,7 +366,21 @@ impl NodeKind {
     }
 
     pub fn requires_power_input(self) -> bool {
-        !matches!(self, NodeKind::PowerSource | NodeKind::Cloud) && !self.is_poe_pd()
+        !matches!(
+            self,
+            NodeKind::PowerSource | NodeKind::DieselGenerator | NodeKind::Cloud
+        ) && !self.is_poe_pd()
+            && !self.is_passive()
+    }
+
+    pub fn max_power_inputs(self) -> usize {
+        if !self.requires_power_input() {
+            0
+        } else if self == NodeKind::Ats {
+            2
+        } else {
+            1
+        }
     }
 
     pub fn max_power_outlets(self) -> usize {
@@ -204,17 +388,45 @@ impl NodeKind {
             NodeKind::PowerSource => 4,
             NodeKind::Ups => 4,
             NodeKind::Pdu => 8,
+            NodeKind::CircuitBreaker => 6,
+            NodeKind::Ats => 6,
+            NodeKind::DieselGenerator => 6,
             _ => 0,
         }
     }
 
     pub fn is_end_device(self) -> bool {
-        matches!(self, NodeKind::Pc | NodeKind::Laptop | NodeKind::Server)
-            || self.is_storage()
+        matches!(
+            self,
+            NodeKind::Pc
+                | NodeKind::Laptop
+                | NodeKind::Workstation
+                | NodeKind::ThinClient
+                | NodeKind::Smartphone
+                | NodeKind::Tablet
+                | NodeKind::SingleBoardPc
+                | NodeKind::NetworkPrinter
+                | NodeKind::PosTerminal
+                | NodeKind::SmartTv
+                | NodeKind::GameConsole
+                | NodeKind::Kiosk
+                | NodeKind::IndustrialPlc
+                | NodeKind::EdgeNode
+                | NodeKind::Server
+                | NodeKind::TerminalServer
+                | NodeKind::KvmSwitch
+                | NodeKind::WlanController
+                | NodeKind::VoipPbx
+                | NodeKind::CoolingUnit
+                | NodeKind::EnvSensorBar
+                | NodeKind::AiTrainingNode
+                | NodeKind::Hsm
+                | NodeKind::PtpClock
+        ) || self.is_storage()
             || self.is_poe_pd()
     }
 
-    /// Default rack unit height (`1U`, `2U`, ...) if this hardware must be mounted in a 19-inch rack.
+    /// Default rack unit height (`1U`, `2U`, `4U`, ...) if this hardware must be mounted in a 19-inch rack.
     /// Returns `None` for free-standing endpoints / external cloud / wall mains / PoE endpoints.
     pub fn rack_units(self) -> Option<u8> {
         match self {
@@ -223,7 +435,22 @@ impl NodeKind {
             | NodeKind::Router
             | NodeKind::Firewall
             | NodeKind::ObjectStorage
-            | NodeKind::Pdu => Some(1),
+            | NodeKind::Pdu
+            | NodeKind::PatchPanel
+            | NodeKind::BlankingPanel
+            | NodeKind::CableManager
+            | NodeKind::AggregationSwitch
+            | NodeKind::SanSwitch
+            | NodeKind::InfinibandSwitch
+            | NodeKind::TerminalServer
+            | NodeKind::KvmSwitch
+            | NodeKind::LoadBalancer
+            | NodeKind::WlanController
+            | NodeKind::VoipPbx
+            | NodeKind::Ats
+            | NodeKind::EnvSensorBar
+            | NodeKind::Hsm
+            | NodeKind::PtpClock => Some(1),
             NodeKind::Server
             | NodeKind::CoreSwitch
             | NodeKind::PoeCoreSwitch
@@ -231,9 +458,25 @@ impl NodeKind {
             | NodeKind::San
             | NodeKind::DiskShelf
             | NodeKind::BackupAppliance
-            | NodeKind::Ups => Some(2),
+            | NodeKind::Ups
+            | NodeKind::Nvr
+            | NodeKind::CmtsDslam
+            | NodeKind::DdosWaf => Some(2),
+            NodeKind::ModularCoreSwitch | NodeKind::AiTrainingNode => Some(4),
             NodeKind::Pc
             | NodeKind::Laptop
+            | NodeKind::Workstation
+            | NodeKind::ThinClient
+            | NodeKind::Smartphone
+            | NodeKind::Tablet
+            | NodeKind::SingleBoardPc
+            | NodeKind::NetworkPrinter
+            | NodeKind::PosTerminal
+            | NodeKind::SmartTv
+            | NodeKind::GameConsole
+            | NodeKind::Kiosk
+            | NodeKind::IndustrialPlc
+            | NodeKind::EdgeNode
             | NodeKind::Cloud
             | NodeKind::PowerSource
             | NodeKind::PoeInjector
@@ -246,7 +489,16 @@ impl NodeKind {
             | NodeKind::IpIntercom
             | NodeKind::IotSensor
             | NodeKind::PoeLighting
-            | NodeKind::DigitalSignage => None,
+            | NodeKind::DigitalSignage
+            | NodeKind::MediaConverter
+            | NodeKind::ConferencePhone
+            | NodeKind::CableModem
+            | NodeKind::CellularModem
+            | NodeKind::SatelliteTerminal
+            | NodeKind::LoraGateway
+            | NodeKind::CircuitBreaker
+            | NodeKind::DieselGenerator
+            | NodeKind::CoolingUnit => None,
         }
     }
 
@@ -256,27 +508,72 @@ impl NodeKind {
 
     pub fn default_port_names(self) -> &'static [&'static str] {
         match self {
-            NodeKind::Pc | NodeKind::Laptop => &["eth0"],
+            NodeKind::Pc
+            | NodeKind::Laptop
+            | NodeKind::ThinClient
+            | NodeKind::SingleBoardPc
+            | NodeKind::NetworkPrinter
+            | NodeKind::SmartTv
+            | NodeKind::GameConsole
+            | NodeKind::Kiosk
+            | NodeKind::ConferencePhone
+            | NodeKind::EnvSensorBar => &["eth0"],
+            NodeKind::Smartphone | NodeKind::Tablet => &["wlan0"],
+            NodeKind::Workstation | NodeKind::IndustrialPlc | NodeKind::EdgeNode => {
+                &["eth0", "eth1"]
+            }
+            NodeKind::PosTerminal => &["eth0", "aux0"],
             NodeKind::Server
             | NodeKind::Nas
             | NodeKind::ObjectStorage
             | NodeKind::BackupAppliance => &["eth0", "eth1"],
             NodeKind::San => &["iscsi0", "iscsi1", "fc0", "mgmt0"],
             NodeKind::DiskShelf => &["sas0", "sas1", "mgmt0"],
+            NodeKind::Nvr => &["eth0", "eth1", "cam0", "cam1"],
             NodeKind::Switch | NodeKind::PoeSwitch => {
                 &["fa0/1", "fa0/2", "fa0/3", "fa0/4", "fa0/5", "fa0/6"]
             }
-            NodeKind::CoreSwitch | NodeKind::PoeCoreSwitch => &[
+            NodeKind::CoreSwitch | NodeKind::PoeCoreSwitch | NodeKind::ModularCoreSwitch => &[
                 "gi0/1", "gi0/2", "gi0/3", "gi0/4", "gi0/5", "gi0/6", "gi0/7", "gi0/8", "gi0/9",
                 "gi0/10", "gi0/11", "gi0/12", "gi0/13", "gi0/14", "gi0/15", "gi0/16", "gi0/17",
                 "gi0/18", "gi0/19", "gi0/20", "gi0/21", "gi0/22", "gi0/23", "gi0/24",
             ],
+            NodeKind::PatchPanel => &[
+                "p01", "p02", "p03", "p04", "p05", "p06", "p07", "p08", "p09", "p10", "p11", "p12",
+            ],
+            NodeKind::AggregationSwitch => &[
+                "sfp0/1", "sfp0/2", "sfp0/3", "sfp0/4", "sfp0/5", "sfp0/6", "sfp0/7", "sfp0/8",
+                "sfp0/9", "sfp0/10", "sfp0/11", "sfp0/12",
+            ],
+            NodeKind::SanSwitch => &["fc0", "fc1", "fc2", "fc3", "fc4", "fc5", "fc6", "fc7"],
+            NodeKind::InfinibandSwitch => &[
+                "ib0", "ib1", "ib2", "ib3", "ib4", "ib5", "ib6", "ib7", "ib8", "ib9", "ib10",
+                "ib11",
+            ],
+            NodeKind::MediaConverter => &["eth0", "sfp0"],
+            NodeKind::TerminalServer => &["eth0", "tty0", "tty1", "tty2", "tty3", "tty4", "tty5"],
+            NodeKind::KvmSwitch => &["mgmt0", "kvm0", "kvm1", "kvm2", "kvm3"],
+            NodeKind::LoadBalancer => &["vip0", "srv0", "srv1", "mgmt0"],
+            NodeKind::WlanController => &["eth0", "eth1", "mgmt0"],
+            NodeKind::VoipPbx => &["eth0", "wan0", "fxo0", "fxo1"],
+            NodeKind::CableModem | NodeKind::CellularModem | NodeKind::SatelliteTerminal => {
+                &["wan0", "eth0"]
+            }
+            NodeKind::CmtsDslam => &["wan0", "line0", "line1", "line2", "line3", "line4", "line5"],
             NodeKind::PoeInjector => &["data0", "poe0"],
             NodeKind::Router => &["eth0", "eth1", "eth2", "eth3"],
             NodeKind::Firewall => &["wan0", "lan0", "dmz0"],
+            NodeKind::DdosWaf => &["wan0", "clean0", "mgmt0"],
             NodeKind::Cloud => &["wan0", "wan1"],
-            NodeKind::PowerSource => &[],
-            NodeKind::Ups | NodeKind::Pdu => &["mgmt0"],
+            NodeKind::PowerSource
+            | NodeKind::BlankingPanel
+            | NodeKind::CableManager
+            | NodeKind::CircuitBreaker => &[],
+            NodeKind::Ups
+            | NodeKind::Pdu
+            | NodeKind::Ats
+            | NodeKind::DieselGenerator
+            | NodeKind::CoolingUnit => &["mgmt0"],
             NodeKind::WifiAp
             | NodeKind::IpCamera
             | NodeKind::PtzCamera
@@ -285,8 +582,11 @@ impl NodeKind {
             | NodeKind::IotSensor
             | NodeKind::PoeLighting
             | NodeKind::DigitalSignage => &["eth0"],
-            NodeKind::WirelessBridge => &["eth0", "rf0"],
+            NodeKind::WirelessBridge | NodeKind::LoraGateway => &["eth0", "rf0"],
             NodeKind::VoipPhone => &["eth0", "pc0"],
+            NodeKind::AiTrainingNode => &["eth0", "eth1", "ib0", "ib1"],
+            NodeKind::Hsm => &["eth0", "mgmt0"],
+            NodeKind::PtpClock => &["eth0", "eth1", "pps0"],
         }
     }
 }
@@ -396,6 +696,11 @@ impl NasConfig {
             NodeKind::BackupAppliance => Self {
                 raid_level: "LTO-9 Tape Library".into(),
                 capacity_tb: 240,
+                drive_bays: 8,
+            },
+            NodeKind::Nvr => Self {
+                raid_level: "RAID 5 (NVR)".into(),
+                capacity_tb: 64,
                 drive_bays: 8,
             },
             _ => Self::default(),
@@ -513,6 +818,9 @@ impl PowerState {
             NodeKind::PowerSource => 2400,
             NodeKind::Ups => 1500,
             NodeKind::Pdu => 1800,
+            NodeKind::CircuitBreaker => 4800,
+            NodeKind::Ats => 2400,
+            NodeKind::DieselGenerator => 12000,
             _ => 0,
         };
         let poe_budget_watts = match kind {
@@ -527,7 +835,10 @@ impl PowerState {
             poe_budget_watts,
             battery_pct: 100.0,
             tripped: false,
-            is_powered: matches!(kind, NodeKind::PowerSource | NodeKind::Cloud),
+            is_powered: matches!(
+                kind,
+                NodeKind::PowerSource | NodeKind::DieselGenerator | NodeKind::Cloud
+            ) || kind.is_passive(),
             powered_via_poe: false,
             poe_source_node: None,
             poe_load_watts: 0,
@@ -601,6 +912,18 @@ impl Device {
         match self.kind {
             NodeKind::Pc => 150,
             NodeKind::Laptop => 65,
+            NodeKind::Workstation => 350,
+            NodeKind::ThinClient => 20,
+            NodeKind::Smartphone => 5,
+            NodeKind::Tablet => 12,
+            NodeKind::SingleBoardPc => 10,
+            NodeKind::NetworkPrinter => 120,
+            NodeKind::PosTerminal => 45,
+            NodeKind::SmartTv => 110,
+            NodeKind::GameConsole => 180,
+            NodeKind::Kiosk => 85,
+            NodeKind::IndustrialPlc => 35,
+            NodeKind::EdgeNode => 90,
             NodeKind::Switch => 45,
             NodeKind::CoreSwitch => 95,
             NodeKind::PoeSwitch => 55,
@@ -633,11 +956,44 @@ impl Device {
             NodeKind::IotSensor => 4,
             NodeKind::PoeLighting => 35,
             NodeKind::DigitalSignage => 50,
+            // Passive Rack Accessories
+            NodeKind::PatchPanel | NodeKind::BlankingPanel | NodeKind::CableManager => 0,
+            // Enterprise Switching, Fiber & OOB Management
+            NodeKind::AggregationSwitch => 110,
+            NodeKind::ModularCoreSwitch => 420,
+            NodeKind::SanSwitch => 85,
+            NodeKind::InfinibandSwitch => 180,
+            NodeKind::MediaConverter => 8,
+            NodeKind::TerminalServer => 30,
+            NodeKind::KvmSwitch => 25,
+            NodeKind::LoadBalancer => 95,
+            // Video, Wireless & Voice Infrastructure
+            NodeKind::Nvr => 130,
+            NodeKind::WlanController => 70,
+            NodeKind::ConferencePhone => 12,
+            NodeKind::VoipPbx => 55,
+            // WAN, Telecom & RF
+            NodeKind::CableModem => 15,
+            NodeKind::CmtsDslam => 220,
+            NodeKind::CellularModem => 18,
+            NodeKind::SatelliteTerminal => 75,
+            NodeKind::LoraGateway => 14,
+            // Power Distribution & Facility Cooling
+            NodeKind::CircuitBreaker => 0,
+            NodeKind::Ats => 10,
+            NodeKind::DieselGenerator => 0,
+            NodeKind::CoolingUnit => 650,
+            NodeKind::EnvSensorBar => 10,
+            // High-Density Compute, Security & Timing
+            NodeKind::AiTrainingNode => 1400,
+            NodeKind::Hsm => 65,
+            NodeKind::DdosWaf => 190,
+            NodeKind::PtpClock => 35,
         }
     }
 
     pub fn is_powered(&self) -> bool {
-        if self.kind == NodeKind::Cloud {
+        if self.kind == NodeKind::Cloud || self.kind.is_passive() {
             return true;
         }
         self.power.is_powered

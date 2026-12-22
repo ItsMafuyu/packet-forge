@@ -529,3 +529,504 @@ fn test_poe_switch_injector_budget_and_ping() {
     assert_eq!(sim.device(poe24).unwrap().ports.len(), 24);
     assert_eq!(sim.device(poe24).unwrap().power.poe_budget_watts, 740);
 }
+
+#[test]
+fn test_endpoint_variants_power_ping_and_json_roundtrip() {
+    let mut sim = Simulation::new();
+    let mains = sim.add_device(NodeKind::PowerSource, Vec2::new(-200.0, 0.0));
+    let rack = sim.add_rack(Some("EDGE-RACK".into()), Vec2::new(0.0, 0.0), 6);
+    let pdu = sim.add_device_in_rack(NodeKind::Pdu, rack, 1).unwrap();
+    let sw = sim.add_device_in_rack(NodeKind::Switch, rack, 2).unwrap();
+    sim.connect_power(mains, pdu).unwrap();
+    sim.connect_power(pdu, sw).unwrap();
+
+    // Verify all 12 new endpoint variants spawn as floor end-devices with expected ports & wattage
+    let kinds = [
+        (NodeKind::Workstation, 2usize, 350u32),
+        (NodeKind::ThinClient, 1, 20),
+        (NodeKind::Smartphone, 1, 5),
+        (NodeKind::Tablet, 1, 12),
+        (NodeKind::SingleBoardPc, 1, 10),
+        (NodeKind::NetworkPrinter, 1, 120),
+        (NodeKind::PosTerminal, 2, 45),
+        (NodeKind::SmartTv, 1, 110),
+        (NodeKind::GameConsole, 1, 180),
+        (NodeKind::Kiosk, 1, 85),
+        (NodeKind::IndustrialPlc, 2, 35),
+        (NodeKind::EdgeNode, 2, 90),
+    ];
+    let mut ids = Vec::new();
+    for (idx, (kind, expected_ports, expected_watts)) in kinds.iter().enumerate() {
+        assert!(kind.is_end_device());
+        assert!(!kind.is_rack_mountable());
+        let id = sim.add_device(*kind, Vec2::new(200.0, idx as f32 * 100.0));
+        let dev = sim.device(id).unwrap();
+        assert_eq!(dev.ports.len(), *expected_ports);
+        assert_eq!(dev.power_draw_watts(), *expected_watts);
+        ids.push(id);
+    }
+
+    // Power & wire Pro Workstation <-> Switch <-> Industrial PLC and verify live ICMP ping
+    let ws = ids[0];
+    let plc = ids[10];
+    sim.connect_power(pdu, ws).unwrap();
+    sim.connect_power(pdu, plc).unwrap();
+    let ws_p0 = sim.device(ws).unwrap().ports[0].id;
+    let plc_p0 = sim.device(plc).unwrap().ports[0].id;
+    let sw_p0 = sim.device(sw).unwrap().ports[0].id;
+    let sw_p1 = sim.device(sw).unwrap().ports[1].id;
+    sim.connect_ports(ws, ws_p0, sw, sw_p0).unwrap();
+    sim.connect_ports(plc, plc_p0, sw, sw_p1).unwrap();
+    sim.device_mut(ws).unwrap().ports[0].ip = Some(Ipv4Addr::new(10, 20, 0, 10));
+    sim.device_mut(ws).unwrap().ports[0].subnet_mask = Some(Ipv4Addr::MASK_24);
+    sim.device_mut(plc).unwrap().ports[0].ip = Some(Ipv4Addr::new(10, 20, 0, 20));
+    sim.device_mut(plc).unwrap().ports[0].subnet_mask = Some(Ipv4Addr::MASK_24);
+    sim.send_ping(ws, Ipv4Addr::new(10, 20, 0, 20)).unwrap();
+    sim.step_n(200);
+    assert!(
+        sim.events
+            .iter()
+            .any(|e| e.node_id == ws && e.protocol == "ICMP-REP" && e.action == SimAction::Delivered),
+        "Expected ICMP-REP delivered between Workstation and IndustrialPlc"
+    );
+
+    // JSON round-trip preserves all new endpoint variants
+    let json = sim.export_json("endpoints-showcase").unwrap();
+    let mut reloaded = Simulation::new();
+    reloaded.import_json(&json).unwrap();
+    assert_eq!(reloaded.devices.len(), sim.devices.len());
+    assert_eq!(reloaded.device(ws).unwrap().kind, NodeKind::Workstation);
+    assert_eq!(reloaded.device(plc).unwrap().kind, NodeKind::IndustrialPlc);
+}
+
+#[test]
+fn test_wire_types_latency_poe_reach_media_and_congestion() {
+    use crate::{CableColor, LinkHealth};
+    let mut sim = Simulation::new();
+    let mains = sim.add_device(NodeKind::PowerSource, Vec2::new(-300.0, 0.0));
+    let rack = sim.add_rack(Some("WIRE-LAB".into()), Vec2::new(0.0, 0.0), 8);
+    let pdu = sim.add_device_in_rack(NodeKind::Pdu, rack, 1).unwrap();
+    let poe_sw = sim.add_device_in_rack(NodeKind::PoeSwitch, rack, 2).unwrap();
+    let san = sim.add_device_in_rack(NodeKind::San, rack, 3).unwrap();
+    let cam = sim.add_device(NodeKind::IpCamera, Vec2::new(220.0, -80.0));
+    let ptz = sim.add_device(NodeKind::PtzCamera, Vec2::new(220.0, 80.0));
+    let pc = sim.add_device(NodeKind::Pc, Vec2::new(220.0, 180.0));
+
+    sim.connect_power(mains, pdu).unwrap();
+    sim.connect_power(pdu, poe_sw).unwrap();
+    sim.connect_power(pdu, san).unwrap();
+    sim.connect_power(pdu, pc).unwrap();
+
+    // 1. PoE cable physics: Fiber (0W) blocks PoE, Cat5e (15W) powers 12W Cam but blocks 45W PTZ, Cat6A (90W) powers PTZ
+    let sw_p0 = sim.device(poe_sw).unwrap().ports[0].id;
+    let sw_p1 = sim.device(poe_sw).unwrap().ports[1].id;
+    let sw_p2 = sim.device(poe_sw).unwrap().ports[2].id;
+    let sw_p3 = sim.device(poe_sw).unwrap().ports[3].id;
+    let cam_p0 = sim.device(cam).unwrap().ports[0].id;
+    let ptz_p0 = sim.device(ptz).unwrap().ports[0].id;
+    let pc_p0 = sim.device(pc).unwrap().ports[0].id;
+    let san_fc0 = sim.device(san).unwrap().port_by_name("fc0").unwrap().id;
+
+    let cam_link = sim
+        .connect_ports_with_color(poe_sw, sw_p0, cam, cam_p0, CableColor::Orange)
+        .unwrap();
+    assert_eq!(sim.links[&cam_link].latency_ticks, 3);
+    assert!(!sim.device(cam).unwrap().is_powered());
+    assert!(sim.link_poe_issue(cam_link).is_some());
+
+    // Switch camera link to Cat5e Mgmt (15W max) -> 12W IP Camera powers up!
+    sim.set_link_color(cam_link, CableColor::Green);
+    assert_eq!(sim.links[&cam_link].latency_ticks, 18);
+    assert!(sim.device(cam).unwrap().is_powered());
+    assert!(sim.link_poe_issue(cam_link).is_none());
+
+    // Wire 45W PTZ camera with Cat5e Mgmt (15W max) -> blocked until upgraded to Cat6A (90W)!
+    let ptz_link = sim
+        .connect_ports_with_color(poe_sw, sw_p1, ptz, ptz_p0, CableColor::Green)
+        .unwrap();
+    assert!(!sim.device(ptz).unwrap().is_powered());
+    assert!(sim.link_poe_issue(ptz_link).is_some());
+    sim.set_link_color(ptz_link, CableColor::Yellow);
+    assert_eq!(sim.links[&ptz_link].latency_ticks, 7);
+    assert!(sim.device(ptz).unwrap().is_powered());
+
+    // 2. Optical media matching: SAN fc0 rejects Cat6 copper, succeeds with Orange Fiber
+    let fc_link = sim
+        .connect_ports_with_color(poe_sw, sw_p2, san, san_fc0, CableColor::Cyan)
+        .unwrap();
+    assert!(matches!(
+        sim.link_health(fc_link),
+        LinkHealth::MediaMismatch { .. }
+    ));
+    sim.set_link_color(fc_link, CableColor::Orange);
+    assert_eq!(sim.link_health(fc_link), LinkHealth::Ok);
+
+    // 3. Distance / max reach attenuation: 25G DAC (5m / 550px) works close, fails at 900px, Fiber works at 900px
+    let pc_link = sim
+        .connect_ports_with_color(poe_sw, sw_p3, pc, pc_p0, CableColor::Violet)
+        .unwrap();
+    assert_eq!(sim.links[&pc_link].latency_ticks, 4);
+    assert_eq!(sim.link_health(pc_link), LinkHealth::Ok);
+
+    sim.device_mut(pc).unwrap().ports[0].ip = Some(Ipv4Addr::new(10, 50, 0, 10));
+    sim.device_mut(pc).unwrap().ports[0].subnet_mask = Some(Ipv4Addr::MASK_24);
+    sim.device_mut(ptz).unwrap().ports[0].ip = Some(Ipv4Addr::new(10, 50, 0, 20));
+    sim.device_mut(ptz).unwrap().ports[0].subnet_mask = Some(Ipv4Addr::MASK_24);
+
+    // Stretch PC far away (900px > 550px DAC limit) -> signal lost & ping fails!
+    sim.device_mut(pc).unwrap().position = Vec2::new(900.0, 180.0);
+    assert!(matches!(
+        sim.link_health(pc_link),
+        LinkHealth::ExceedsMaxReach { .. }
+    ));
+    assert!(sim.send_ping(pc, Ipv4Addr::new(10, 50, 0, 20)).is_err());
+
+    // Switch long run to Orange Fiber (unlimited reach) -> ping delivers!
+    sim.set_link_color(pc_link, CableColor::Orange);
+    assert_eq!(sim.link_health(pc_link), LinkHealth::Ok);
+    sim.send_ping(pc, Ipv4Addr::new(10, 50, 0, 20)).unwrap();
+    sim.step_n(80);
+    assert!(sim.events.iter().any(|e| {
+        e.node_id == pc && e.protocol == "ICMP-REP" && e.action == SimAction::Delivered
+    }));
+
+    // 4. Congestion limit on 100 Mbps Green Cat5e Mgmt (max 2 frames in flight per direction)
+    sim.set_link_color(pc_link, CableColor::Green);
+    // Bring PC within 100m copper limit so reach is OK and ARP is already cached
+    sim.device_mut(pc).unwrap().position = Vec2::new(300.0, 180.0);
+    assert!(sim.send_ping(pc, Ipv4Addr::new(10, 50, 0, 20)).is_ok());
+    assert!(sim.send_ping(pc, Ipv4Addr::new(10, 50, 0, 20)).is_ok());
+    // 3rd simultaneous frame on 100M link hits congestion cap!
+    let congested = sim.send_ping(pc, Ipv4Addr::new(10, 50, 0, 20));
+    assert!(congested.is_err());
+    assert!(congested.unwrap_err().contains("congested"));
+}
+
+#[test]
+fn test_28_new_hardware_variants_specs_4u_rack_and_json_roundtrip() {
+    let mut sim = Simulation::new();
+    let rack_4u = sim.add_rack(Some("CORE-8U".into()), Vec2::new(0.0, 0.0), 8);
+
+    // Verify all 28 new variants have exact expected U-height, port count, and wattage
+    let specs: [(NodeKind, Option<u8>, usize, u32); 28] = [
+        (NodeKind::PatchPanel, Some(1), 12, 0),
+        (NodeKind::BlankingPanel, Some(1), 0, 0),
+        (NodeKind::CableManager, Some(1), 0, 0),
+        (NodeKind::AggregationSwitch, Some(1), 12, 110),
+        (NodeKind::ModularCoreSwitch, Some(4), 24, 420),
+        (NodeKind::SanSwitch, Some(1), 8, 85),
+        (NodeKind::MediaConverter, None, 2, 8),
+        (NodeKind::TerminalServer, Some(1), 7, 30),
+        (NodeKind::KvmSwitch, Some(1), 5, 25),
+        (NodeKind::LoadBalancer, Some(1), 4, 95),
+        (NodeKind::Nvr, Some(2), 4, 130),
+        (NodeKind::WlanController, Some(1), 3, 70),
+        (NodeKind::ConferencePhone, None, 1, 12),
+        (NodeKind::VoipPbx, Some(1), 4, 55),
+        (NodeKind::CableModem, None, 2, 15),
+        (NodeKind::CmtsDslam, Some(2), 7, 220),
+        (NodeKind::CellularModem, None, 2, 18),
+        (NodeKind::SatelliteTerminal, None, 2, 75),
+        (NodeKind::LoraGateway, None, 2, 14),
+        (NodeKind::CircuitBreaker, None, 0, 0),
+        (NodeKind::Ats, Some(1), 1, 10),
+        (NodeKind::DieselGenerator, None, 1, 0),
+        (NodeKind::CoolingUnit, None, 1, 650),
+        (NodeKind::EnvSensorBar, Some(1), 1, 10),
+        (NodeKind::AiTrainingNode, Some(4), 4, 1400),
+        (NodeKind::Hsm, Some(1), 2, 65),
+        (NodeKind::DdosWaf, Some(2), 3, 190),
+        (NodeKind::PtpClock, Some(1), 3, 35),
+    ];
+
+    let mut spawned = Vec::new();
+    for (idx, (kind, expected_u, expected_ports, expected_watts)) in specs.iter().enumerate() {
+        assert_eq!(kind.rack_units(), *expected_u, "U-height mismatch for {kind:?}");
+        let id = sim.add_device(*kind, Vec2::new(300.0 + (idx % 7) as f32 * 90.0, (idx / 7) as f32 * 90.0));
+        let dev = sim.device(id).unwrap();
+        assert_eq!(dev.ports.len(), *expected_ports, "Port count mismatch for {kind:?}");
+        assert_eq!(dev.power_draw_watts(), *expected_watts, "Watts mismatch for {kind:?}");
+        spawned.push((id, *kind));
+    }
+
+    // Verify passive hardware starts powered with 0W and rejects power cords
+    for &kind in &[NodeKind::PatchPanel, NodeKind::BlankingPanel, NodeKind::CableManager] {
+        assert!(kind.is_passive());
+        assert!(!kind.requires_power_input());
+        let id = spawned.iter().find(|(_, k)| *k == kind).unwrap().0;
+        assert!(sim.device(id).unwrap().is_powered());
+    }
+
+    // Verify NVR storage config (RAID 5, 64 TB, 8 bays)
+    let nvr_id = spawned.iter().find(|(_, k)| *k == NodeKind::Nvr).unwrap().0;
+    let nvr_cfg = sim.device(nvr_id).unwrap().nas_config.as_ref().unwrap();
+    assert_eq!(nvr_cfg.capacity_tb, 64);
+    assert_eq!(nvr_cfg.drive_bays, 8);
+    assert!(nvr_cfg.raid_level.contains("RAID 5"));
+
+    // Verify PoE PDs
+    assert!(NodeKind::ConferencePhone.is_poe_pd());
+    assert_eq!(NodeKind::ConferencePhone.poe_standard_label(), Some("802.3af PoE"));
+    assert!(NodeKind::LoraGateway.is_poe_pd());
+    assert_eq!(NodeKind::LoraGateway.poe_standard_label(), Some("802.3at PoE+"));
+
+    // Verify power devices max_watts and outlets
+    let brk_id = spawned.iter().find(|(_, k)| *k == NodeKind::CircuitBreaker).unwrap().0;
+    let ats_id = spawned.iter().find(|(_, k)| *k == NodeKind::Ats).unwrap().0;
+    let gen_id = spawned.iter().find(|(_, k)| *k == NodeKind::DieselGenerator).unwrap().0;
+    assert_eq!(sim.device(brk_id).unwrap().power.max_watts, 4800);
+    assert_eq!(NodeKind::CircuitBreaker.max_power_outlets(), 6);
+    assert_eq!(sim.device(ats_id).unwrap().power.max_watts, 2400);
+    assert_eq!(NodeKind::Ats.max_power_outlets(), 6);
+    assert_eq!(sim.device(gen_id).unwrap().power.max_watts, 12000);
+    assert_eq!(NodeKind::DieselGenerator.max_power_outlets(), 6);
+    assert!(sim.device(gen_id).unwrap().is_powered());
+    assert!(!NodeKind::DieselGenerator.requires_power_input());
+
+    // Verify 4U rack mounting (ModularCoreSwitch at 1U-4U, AiTrainingNode at 5U-8U)
+    let core4u = sim
+        .add_device_in_rack(NodeKind::ModularCoreSwitch, rack_4u, 1)
+        .unwrap();
+    assert_eq!(sim.device(core4u).unwrap().rack_units(), Some(4));
+    // Slot 4U overlaps 1U-4U -> rejected
+    assert!(sim.add_device_in_rack(NodeKind::PatchPanel, rack_4u, 4).is_err());
+    // 4U AI node at 6U would exceed 8U -> rejected
+    assert!(sim.add_device_in_rack(NodeKind::AiTrainingNode, rack_4u, 6).is_err());
+    // 4U AI node at 5U occupies 5U-8U -> succeeds!
+    let ai4u = sim
+        .add_device_in_rack(NodeKind::AiTrainingNode, rack_4u, 5)
+        .unwrap();
+    assert_eq!(sim.lowest_occupied_u(rack_4u), 8);
+    assert!(sim.first_available_slot(rack_4u, 1).is_none());
+
+    // JSON round-trip preserves all 28 new variants + 4U rack mounts + NVR NasConfig
+    let json = sim.export_json("enterprise-catalog-28").unwrap();
+    let mut reloaded = Simulation::new();
+    reloaded.import_json(&json).unwrap();
+    assert_eq!(reloaded.devices.len(), sim.devices.len());
+    assert_eq!(reloaded.device(core4u).unwrap().kind, NodeKind::ModularCoreSwitch);
+    assert_eq!(reloaded.device(core4u).unwrap().rack_mount.unwrap().slot_u, 1);
+    assert_eq!(reloaded.device(ai4u).unwrap().kind, NodeKind::AiTrainingNode);
+    assert_eq!(reloaded.device(ai4u).unwrap().rack_mount.unwrap().slot_u, 5);
+    assert_eq!(reloaded.device(nvr_id).unwrap().nas_config.as_ref().unwrap().capacity_tb, 64);
+    assert!(reloaded.device(gen_id).unwrap().is_powered());
+}
+
+#[test]
+fn test_ats_dual_input_failover_and_no_double_counting() {
+    let mut sim = Simulation::new();
+    let mains = sim.add_device(NodeKind::PowerSource, Vec2::new(-300.0, -80.0));
+    let brk = sim.add_device(NodeKind::CircuitBreaker, Vec2::new(-150.0, -80.0));
+    let generator = sim.add_device(NodeKind::DieselGenerator, Vec2::new(-300.0, 80.0));
+    let mains2 = sim.add_device(NodeKind::PowerSource, Vec2::new(-300.0, 200.0));
+
+    let rack = sim.add_rack(Some("PWR-RACK".into()), Vec2::new(50.0, 0.0), 8);
+    let ats = sim.add_device_in_rack(NodeKind::Ats, rack, 1).unwrap();
+    let ai = sim.add_device_in_rack(NodeKind::AiTrainingNode, rack, 2).unwrap();
+
+    // Feed A: Mains -> CircuitBreaker -> ATS; Feed B: DieselGenerator -> ATS; ATS -> AI (1400W)
+    sim.connect_power(mains, brk).unwrap();
+    sim.connect_power(brk, ats).unwrap();
+    // Duplicate same source -> target rejected
+    assert!(sim.connect_power(brk, ats).is_err());
+    // Second distinct feed accepted on ATS
+    sim.connect_power(generator, ats).unwrap();
+    // Third feed rejected (max 2 inputs on ATS)
+    assert!(sim.connect_power(mains2, ats).is_err());
+    // Power feedback loop through ATS rejected
+    assert!(sim.connect_power(ats, brk).is_err());
+
+    sim.connect_power(ats, ai).unwrap();
+
+    // Total load = ATS (10W) + AI Training Node (1400W) = 1410W
+    assert!(sim.device(ats).unwrap().is_powered());
+    assert!(sim.device(ai).unwrap().is_powered());
+    assert_eq!(sim.device(ats).unwrap().power.current_load_watts, 1410);
+    // Primary feed (Mains -> Breaker) carries the full 1410W; Generator carries 0W (no double counting!)
+    assert_eq!(sim.device(brk).unwrap().power.current_load_watts, 1410);
+    assert_eq!(sim.device(mains).unwrap().power.current_load_watts, 1410);
+    assert_eq!(sim.device(generator).unwrap().power.current_load_watts, 0);
+
+    // Cut Mains power: ATS fails over seamlessly to DieselGenerator without dropping AI node!
+    sim.device_mut(mains).unwrap().power.power_switch = false;
+    sim.recompute_power_grid(false);
+    assert!(!sim.device(brk).unwrap().is_powered());
+    assert!(sim.device(ats).unwrap().is_powered());
+    assert!(sim.device(ai).unwrap().is_powered());
+    assert_eq!(sim.device(mains).unwrap().power.current_load_watts, 0);
+    assert_eq!(sim.device(generator).unwrap().power.current_load_watts, 1410);
+
+    // Restore Mains: ATS returns to primary feed and Generator load drops back to 0W
+    sim.device_mut(mains).unwrap().power.power_switch = true;
+    sim.recompute_power_grid(false);
+    assert!(sim.device(ai).unwrap().is_powered());
+    assert_eq!(sim.device(mains).unwrap().power.current_load_watts, 1410);
+    assert_eq!(sim.device(generator).unwrap().power.current_load_watts, 0);
+
+    // Cut both Mains and Generator -> ATS and AI node lose power
+    sim.device_mut(mains).unwrap().power.power_switch = false;
+    sim.device_mut(generator).unwrap().power.power_switch = false;
+    sim.recompute_power_grid(false);
+    assert!(!sim.device(ats).unwrap().is_powered());
+    assert!(!sim.device(ai).unwrap().is_powered());
+}
+
+#[test]
+fn test_patch_panel_passive_forwarding_san_switch_fc_and_ddos_waf_acl() {
+    use crate::{CableColor, LinkHealth};
+    let mut sim = Simulation::new();
+    let mains = sim.add_device(NodeKind::PowerSource, Vec2::new(-300.0, 0.0));
+    let rack = sim.add_rack(Some("NET-RACK".into()), Vec2::new(0.0, 0.0), 8);
+
+    // 1. Passive PatchPanel forwards L2 traffic with NO power cord
+    let pp = sim.add_device_in_rack(NodeKind::PatchPanel, rack, 1).unwrap();
+    let pc1 = sim.add_device(NodeKind::Pc, Vec2::new(-180.0, -80.0));
+    let pc2 = sim.add_device(NodeKind::Pc, Vec2::new(180.0, -80.0));
+    assert!(sim.connect_power(mains, pp).is_err()); // Passive rejects AC cord
+    assert!(sim.device(pp).unwrap().is_powered());
+    sim.connect_power(mains, pc1).unwrap();
+    sim.connect_power(mains, pc2).unwrap();
+
+    sim.device_mut(pc1).unwrap().ports[0].ip = Some(Ipv4Addr::new(192, 168, 50, 10));
+    sim.device_mut(pc1).unwrap().ports[0].subnet_mask = Some(Ipv4Addr::MASK_24);
+    sim.device_mut(pc2).unwrap().ports[0].ip = Some(Ipv4Addr::new(192, 168, 50, 20));
+    sim.device_mut(pc2).unwrap().ports[0].subnet_mask = Some(Ipv4Addr::MASK_24);
+
+    let pc1_p0 = sim.device(pc1).unwrap().ports[0].id;
+    let pc2_p0 = sim.device(pc2).unwrap().ports[0].id;
+    let pp_p01 = sim.device(pp).unwrap().port_by_name("p01").unwrap().id;
+    let pp_p02 = sim.device(pp).unwrap().port_by_name("p02").unwrap().id;
+    sim.connect_ports(pc1, pc1_p0, pp, pp_p01).unwrap();
+    sim.connect_ports(pp, pp_p02, pc2, pc2_p0).unwrap();
+
+    sim.send_ping(pc1, Ipv4Addr::new(192, 168, 50, 20)).unwrap();
+    sim.step_n(120);
+    assert!(
+        sim.events
+            .iter()
+            .any(|e| e.node_id == pc1 && e.protocol == "ICMP-REP" && e.action == SimAction::Delivered),
+        "Expected ICMP Echo Reply forwarded through passive PatchPanel"
+    );
+
+    // 2. SanSwitch optical FC media matching
+    let sansw = sim.add_device_in_rack(NodeKind::SanSwitch, rack, 2).unwrap();
+    let san = sim.add_device_in_rack(NodeKind::San, rack, 3).unwrap();
+    let sansw_fc0 = sim.device(sansw).unwrap().port_by_name("fc0").unwrap().id;
+    let san_fc0 = sim.device(san).unwrap().port_by_name("fc0").unwrap().id;
+    let fc_link = sim
+        .connect_ports_with_color(sansw, sansw_fc0, san, san_fc0, CableColor::Cyan)
+        .unwrap();
+    assert!(matches!(
+        sim.link_health(fc_link),
+        LinkHealth::MediaMismatch { .. }
+    ));
+    sim.set_link_color(fc_link, CableColor::Orange);
+    assert_eq!(sim.link_health(fc_link), LinkHealth::Ok);
+
+    // 3. DdosWaf evaluates Firewall ACL rules and blocks matching traffic
+    let waf = sim.add_device_in_rack(NodeKind::DdosWaf, rack, 5).unwrap();
+    let srv = sim.add_device(NodeKind::Hsm, Vec2::new(260.0, 100.0));
+    let pdu = sim.add_device_in_rack(NodeKind::Pdu, rack, 7).unwrap();
+    sim.connect_power(mains, pdu).unwrap();
+    sim.connect_power(pdu, waf).unwrap();
+    sim.connect_power(pdu, srv).unwrap();
+
+    let client = sim.add_device(NodeKind::Laptop, Vec2::new(-200.0, 100.0));
+    sim.connect_power(pdu, client).unwrap();
+    sim.device_mut(client).unwrap().ports[0].ip = Some(Ipv4Addr::new(172, 20, 1, 10));
+    sim.device_mut(client).unwrap().ports[0].subnet_mask = Some(Ipv4Addr::MASK_24);
+    sim.device_mut(client).unwrap().default_gateway = Some(Ipv4Addr::new(172, 20, 1, 1));
+
+    {
+        let w = sim.device_mut(waf).unwrap();
+        w.ports[0].ip = Some(Ipv4Addr::new(172, 20, 1, 1)); // wan0
+        w.ports[0].subnet_mask = Some(Ipv4Addr::MASK_24);
+        w.ports[1].ip = Some(Ipv4Addr::new(10, 99, 0, 1)); // clean0
+        w.ports[1].subnet_mask = Some(Ipv4Addr::MASK_24);
+        w.firewall.rules.push(FirewallRule {
+            id: 1,
+            enabled: true,
+            action: FirewallAction::Deny,
+            src_ip: Some(Ipv4Addr::new(172, 20, 1, 0)),
+            src_mask: Some(Ipv4Addr::MASK_24),
+            dst_ip: Some(Ipv4Addr::new(10, 99, 0, 10)),
+            dst_mask: Some(Ipv4Addr::BROADCAST),
+            protocol: FirewallProtocol::Icmp,
+            description: "WAF drop ICMP flood".into(),
+        });
+    }
+
+    sim.device_mut(srv).unwrap().ports[0].ip = Some(Ipv4Addr::new(10, 99, 0, 10));
+    sim.device_mut(srv).unwrap().ports[0].subnet_mask = Some(Ipv4Addr::MASK_24);
+    sim.device_mut(srv).unwrap().default_gateway = Some(Ipv4Addr::new(10, 99, 0, 1));
+
+    let cl_p0 = sim.device(client).unwrap().ports[0].id;
+    let waf_wan0 = sim.device(waf).unwrap().port_by_name("wan0").unwrap().id;
+    let waf_clean0 = sim.device(waf).unwrap().port_by_name("clean0").unwrap().id;
+    let srv_p0 = sim.device(srv).unwrap().ports[0].id;
+    sim.connect_ports(client, cl_p0, waf, waf_wan0).unwrap();
+    sim.connect_ports(waf, waf_clean0, srv, srv_p0).unwrap();
+
+    sim.send_ping(client, Ipv4Addr::new(10, 99, 0, 10)).unwrap();
+    sim.step_n(120);
+    assert!(sim
+        .events
+        .iter()
+        .any(|e| e.node_id == waf && e.action == SimAction::Blocked));
+    assert!(!sim
+        .events
+        .iter()
+        .any(|e| e.node_id == srv && e.action == SimAction::Delivered));
+}
+
+#[test]
+fn test_infiniband_switch_fabric_and_ai_nodes() {
+    use crate::{CableColor, LinkHealth};
+    let mut sim = Simulation::new();
+    let diesel_gen = sim.add_device(NodeKind::DieselGenerator, Vec2::new(-300.0, 0.0));
+    let rack = sim.add_rack(Some("AI-CLUSTER".into()), Vec2::new(0.0, 0.0), 12);
+    let ib_sw = sim.add_device_in_rack(NodeKind::InfinibandSwitch, rack, 1).unwrap();
+    let ai1 = sim.add_device_in_rack(NodeKind::AiTrainingNode, rack, 2).unwrap();
+    let ai2 = sim.add_device_in_rack(NodeKind::AiTrainingNode, rack, 6).unwrap();
+
+    let dev = sim.device(ib_sw).unwrap();
+    assert_eq!(dev.rack_units(), Some(1));
+    assert_eq!(dev.ports.len(), 12);
+    assert_eq!(dev.power_draw_watts(), 180);
+    assert!(dev.kind.is_layer2_switch());
+
+    sim.connect_power(diesel_gen, ib_sw).unwrap();
+    sim.connect_power(diesel_gen, ai1).unwrap();
+    sim.connect_power(diesel_gen, ai2).unwrap();
+
+    let sw_ib0 = sim.device(ib_sw).unwrap().port_by_name("ib0").unwrap().id;
+    let sw_ib1 = sim.device(ib_sw).unwrap().port_by_name("ib1").unwrap().id;
+    let ai1_ib0 = sim.device(ai1).unwrap().port_by_name("ib0").unwrap().id;
+    let ai2_ib0 = sim.device(ai2).unwrap().port_by_name("ib0").unwrap().id;
+
+    // Cat6 copper on InfiniBand port flags MediaMismatch
+    let l1 = sim
+        .connect_ports_with_color(ai1, ai1_ib0, ib_sw, sw_ib0, CableColor::Cyan)
+        .unwrap();
+    assert!(matches!(sim.link_health(l1), LinkHealth::MediaMismatch { .. }));
+
+    // Violet DAC & Orange Fiber are valid InfiniBand fabric links
+    sim.set_link_color(l1, CableColor::Violet);
+    assert_eq!(sim.link_health(l1), LinkHealth::Ok);
+    let l2 = sim
+        .connect_ports_with_color(ai2, ai2_ib0, ib_sw, sw_ib1, CableColor::Orange)
+        .unwrap();
+    assert_eq!(sim.link_health(l2), LinkHealth::Ok);
+
+    // Ping between AI-1 and AI-2 across the InfiniBand switch
+    sim.device_mut(ai1).unwrap().port_mut(ai1_ib0).unwrap().ip = Some(Ipv4Addr::new(10, 88, 0, 1));
+    sim.device_mut(ai1).unwrap().port_mut(ai1_ib0).unwrap().subnet_mask = Some(Ipv4Addr::MASK_24);
+    sim.device_mut(ai2).unwrap().port_mut(ai2_ib0).unwrap().ip = Some(Ipv4Addr::new(10, 88, 0, 2));
+    sim.device_mut(ai2).unwrap().port_mut(ai2_ib0).unwrap().subnet_mask = Some(Ipv4Addr::MASK_24);
+
+    sim.send_ping(ai1, Ipv4Addr::new(10, 88, 0, 2)).unwrap();
+    sim.step_n(60);
+    assert!(sim.events.iter().any(|e| {
+        e.node_id == ai1 && e.protocol == "ICMP-REP" && e.action == SimAction::Delivered
+    }));
+}

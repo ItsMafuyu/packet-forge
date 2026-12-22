@@ -607,6 +607,57 @@ impl InspectorState {
                     let pd_name = sim.device(pd).map(|d| d.name.clone()).unwrap_or_default();
                     (pse_name, pd_name, w)
                 });
+                let link_health = sim.link_health(link_id);
+                let poe_issue = sim.link_poe_issue(link_id);
+                let run_px = sim.link_length_px(link_id);
+                let cur_color = sim
+                    .links
+                    .get(&link_id)
+                    .map(|l| l.color)
+                    .unwrap_or(CableColor::Cyan);
+                let spec = cur_color.spec();
+                let run_m = cur_color.format_run_meters(run_px);
+
+                // Live Link Physical Status Banner
+                match &link_health {
+                    sim_core::LinkHealth::Ok => {
+                        ui.label(
+                            RichText::new(format!(
+                                "● LINK UP — {} ({}) • Run: {} / {}",
+                                spec.standard, spec.speed_label, run_m, spec.max_reach_label
+                            ))
+                            .monospace()
+                            .size(10.5)
+                            .color(theme::ACCENT_EMERALD),
+                        );
+                    }
+                    sim_core::LinkHealth::AdminDown => {
+                        ui.label(
+                            RichText::new("● LINK DOWN — Carrier disabled")
+                                .monospace()
+                                .size(10.5)
+                                .color(theme::ACCENT_RED),
+                        );
+                    }
+                    sim_core::LinkHealth::MediaMismatch { reason }
+                    | sim_core::LinkHealth::ExceedsMaxReach { reason, .. } => {
+                        egui::Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 24))
+                            .stroke(Stroke::new(1.0_f32, theme::ACCENT_RED))
+                            .corner_radius(CornerRadius::same(5))
+                            .inner_margin(6.0)
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!("⚠ {reason}"))
+                                        .size(10.8)
+                                        .strong()
+                                        .color(theme::ACCENT_RED),
+                                );
+                            });
+                    }
+                }
+                ui.add_space(4.0);
+
                 if let Some((pse_name, pd_name, w)) = poe_info {
                     ui.label(
                         RichText::new(format!("⚡ Active PoE: {w}W ({pse_name} → {pd_name})"))
@@ -616,9 +667,58 @@ impl InspectorState {
                             .color(theme::ACCENT_POWER_LIVE),
                     );
                     ui.add_space(4.0);
+                } else if let Some(issue) = poe_issue {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 24))
+                        .stroke(Stroke::new(1.0_f32, theme::ACCENT_AMBER))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(6.0)
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!("⚡ {issue}"))
+                                    .size(10.5)
+                                    .strong()
+                                    .color(theme::ACCENT_AMBER),
+                            );
+                        });
+                    ui.add_space(4.0);
                 }
 
+                // Wire Physical Spec Summary Box
+                egui::Frame::new()
+                    .fill(theme::BG_INPUT)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        let poe_txt = if spec.poe_max_watts > 0 {
+                            format!("Up to {}W PoE", spec.poe_max_watts)
+                        } else {
+                            "No PoE (0W)".to_string()
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "Speed: {}  •  PoE: {}  •  Queue: {} frames",
+                                spec.speed_label, poe_txt, spec.max_in_flight
+                            ))
+                            .monospace()
+                            .size(10.2)
+                            .color(theme::TEXT_SECONDARY),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "Reach: {} / {} max  •  Default latency: {} ticks",
+                                run_m, spec.max_reach_label, spec.default_latency_ticks
+                            ))
+                            .monospace()
+                            .size(10.2)
+                            .color(theme::TEXT_MUTED),
+                        );
+                    });
+                ui.add_space(6.0);
+
                 let mut carrier_toggled = false;
+                let mut changed_color: Option<CableColor> = None;
                 if let Some(l) = sim.links.get_mut(&link_id) {
                     if ui
                         .checkbox(&mut l.up, "Patch Cable Connected (Carrier Up)")
@@ -628,7 +728,7 @@ impl InspectorState {
                     }
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("Cable Type (Color-Coded):")
+                        RichText::new("Wire Type (Speed / PoE / Reach):")
                             .size(11.0)
                             .color(theme::TEXT_SECONDARY),
                     );
@@ -644,7 +744,7 @@ impl InspectorState {
                                 .on_hover_text(c.label())
                                 .clicked()
                             {
-                                l.color = c;
+                                changed_color = Some(c);
                             }
                         }
                     });
@@ -676,6 +776,9 @@ impl InspectorState {
                         .size(10.2)
                         .color(theme::TEXT_MUTED),
                     );
+                }
+                if let Some(new_col) = changed_color {
+                    sim.set_link_color(link_id, new_col);
                 }
 
                 ui.add_space(10.0);
@@ -748,6 +851,7 @@ impl InspectorState {
                 }
                 if !kind.is_layer2_switch()
                     && !kind.is_power_device()
+                    && !kind.is_passive()
                     && ui
                         .button(RichText::new("Ping...").color(theme::ACCENT_CYAN))
                         .on_hover_text("Click another device on canvas to ping it from this node")
@@ -854,7 +958,10 @@ impl InspectorState {
                             }
                         });
 
-                    if !dev.kind.is_layer2_switch() {
+                    if !dev.kind.is_layer2_switch()
+                        && !dev.kind.is_passive()
+                        && !dev.ports.is_empty()
+                    {
                         ui.add_space(4.0);
                         if self.gateway_buffer.0 != Some(node_id) {
                             self.gateway_buffer = (
@@ -917,6 +1024,7 @@ impl InspectorState {
                         NodeKind::ObjectStorage => "OBJECT STORAGE NODE",
                         NodeKind::DiskShelf => "JBOD DISK SHELF",
                         NodeKind::BackupAppliance => "BACKUP / TAPE LIBRARY",
+                        NodeKind::Nvr => "DEDICATED NVR STORAGE",
                         _ => "STORAGE ARRAY",
                     };
                     let presets: &[&str] = match kind {
@@ -946,6 +1054,12 @@ impl InspectorState {
                             "LTO-9 Tape Library",
                             "Immutable Backup Vault",
                             "Dedupe Target (S3)",
+                        ],
+                        NodeKind::Nvr => &[
+                            "RAID 5 (NVR)",
+                            "RAID 6 (NVR 60-Day)",
+                            "RAID 10 (High-IOPS Cam)",
+                            "JBOD Ring Buffer",
                         ],
                         _ => &["RAID 5"],
                     };
@@ -988,8 +1102,8 @@ impl InspectorState {
                     });
                 }
 
-                // Power Status & Electrical Distribution Section (all devices except Cloud)
-                if kind != NodeKind::Cloud {
+                // Power Status & Electrical Distribution Section (skip Cloud & passive hardware)
+                if kind != NodeKind::Cloud && !kind.is_passive() {
                     ui.add_space(6.0);
                     section_frame(ui, "POWER & ELECTRICAL", |ui| {
                         let (
@@ -1057,10 +1171,12 @@ impl InspectorState {
 
                         ui.add_space(3.0);
                         ui.horizontal(|ui| {
-                            let sw_label = if kind == NodeKind::PowerSource {
-                                "Mains Breaker ON"
-                            } else {
-                                "Power Switch ON"
+                            let sw_label = match kind {
+                                NodeKind::PowerSource => "Mains Breaker ON",
+                                NodeKind::CircuitBreaker => "Panel Breaker ON",
+                                NodeKind::DieselGenerator => "Generator Engine ON",
+                                NodeKind::Ats => "ATS Transfer Switch ON",
+                                _ => "Power Switch ON",
                             };
                             if ui.checkbox(&mut power_sw, sw_label).changed() {
                                 if let Some(d) = sim.device_mut(node_id) {
@@ -1172,13 +1288,70 @@ impl InspectorState {
                             }
                         }
 
-                        // Upstream power feed info
+                        // Upstream power feed info (ATS supports dual redundant A/B AC inputs)
                         if kind.requires_power_input() {
-                            if let Some(in_pl) = sim.power_input_link(node_id).cloned() {
-                                let src_name = sim
-                                    .device(in_pl.source_node)
-                                    .map(|d| d.name.clone())
-                                    .unwrap_or_else(|| "?".into());
+                            let incoming: Vec<(PowerLinkId, String, bool)> = sim
+                                .power_links
+                                .values()
+                                .filter(|pl| pl.target_node == node_id)
+                                .map(|pl| {
+                                    let (name, live) = sim
+                                        .device(pl.source_node)
+                                        .map(|d| (d.name.clone(), d.is_powered()))
+                                        .unwrap_or_else(|| ("?".into(), false));
+                                    (pl.id, name, live)
+                                })
+                                .collect();
+
+                            if kind == NodeKind::Ats {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "AC Dual-Feed Inputs ({}/2):",
+                                        incoming.len()
+                                    ))
+                                    .size(10.5)
+                                    .color(theme::TEXT_MUTED),
+                                );
+                                for (idx, (plid, src_name, src_live)) in
+                                    incoming.iter().enumerate()
+                                {
+                                    let feed_lbl = if idx == 0 { "Feed A" } else { "Feed B" };
+                                    let (st_txt, st_col) = if *src_live {
+                                        ("LIVE", theme::ACCENT_POWER_LIVE)
+                                    } else {
+                                        ("OFF", theme::ACCENT_RED)
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "  {feed_lbl}: ⚡ {src_name} ({st_txt})"
+                                            ))
+                                            .size(10.8)
+                                            .color(st_col),
+                                        );
+                                        if ui.small_button("Unplug").clicked() {
+                                            disconnect_power_links.push(*plid);
+                                        }
+                                    });
+                                }
+                                if incoming.is_empty() {
+                                    ui.label(
+                                        RichText::new(
+                                            "AC Inputs: Unplugged (connect up to 2 power sources with ⚡ Power Cord)",
+                                        )
+                                        .size(10.5)
+                                        .color(theme::ACCENT_AMBER),
+                                    );
+                                } else if incoming.len() == 1 {
+                                    ui.label(
+                                        RichText::new(
+                                            "  Feed B: Unplugged (connect a backup source for A/B failover)",
+                                        )
+                                        .size(10.2)
+                                        .color(theme::TEXT_MUTED),
+                                    );
+                                }
+                            } else if let Some((plid, src_name, _)) = incoming.first() {
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new(format!("AC Input: ⚡ {src_name}"))
@@ -1186,7 +1359,7 @@ impl InspectorState {
                                             .color(theme::ACCENT_POWER_LIVE),
                                     );
                                     if ui.small_button("Unplug").clicked() {
-                                        disconnect_power_links.push(in_pl.id);
+                                        disconnect_power_links.push(*plid);
                                     }
                                 });
                             } else {
@@ -1218,12 +1391,21 @@ impl InspectorState {
                                         .fill(bar_col),
                                 );
                                 if let Some(d) = sim.device_mut(node_id) {
+                                    let max_slider = match kind {
+                                        NodeKind::DieselGenerator => 20000,
+                                        NodeKind::CircuitBreaker => 10000,
+                                        NodeKind::Ats => 6000,
+                                        _ => 3600,
+                                    };
                                     ui.horizontal(|ui| {
                                         ui.label(RichText::new("Breaker Limit:").size(11.0));
                                         if ui
                                             .add(
-                                                egui::Slider::new(&mut d.power.max_watts, 200..=3600)
-                                                    .suffix(" W"),
+                                                egui::Slider::new(
+                                                    &mut d.power.max_watts,
+                                                    200..=max_slider,
+                                                )
+                                                .suffix(" W"),
                                             )
                                             .changed()
                                         {
@@ -1564,10 +1746,15 @@ impl InspectorState {
                     });
                 }
 
-                // Firewall Rules section
-                if kind == NodeKind::Firewall {
+                // Firewall / WAF ACL Rules section
+                if kind.has_firewall_acl() {
                     ui.add_space(6.0);
-                    section_frame(ui, "FIREWALL RULES (ACL)", |ui| {
+                    let acl_title = if kind == NodeKind::DdosWaf {
+                        "WAF / DDoS SCRUBBER RULES (ACL)"
+                    } else {
+                        "FIREWALL RULES (ACL)"
+                    };
+                    section_frame(ui, acl_title, |ui| {
                         let mut remove_idx = None;
                         if let Some(dev) = sim.device_mut(node_id) {
                             ui.horizontal(|ui| {

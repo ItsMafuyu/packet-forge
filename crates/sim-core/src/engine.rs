@@ -10,8 +10,8 @@ use crate::tables::{
     ArpCache, FirewallAction, FirewallConfig, FirewallProtocol, MacTable, RoutingTable,
 };
 use crate::topology::{
-    build_starter_topology, CableColor, ClipboardData, Link, PasteResult, PowerLink, Rack,
-    TopologyFile, TopologySnapshot, DEFAULT_LINK_LATENCY_TICKS,
+    build_starter_topology, CableColor, ClipboardData, Link, LinkHealth, PasteResult, PowerLink,
+    Rack, TopologyFile, TopologySnapshot,
 };
 use crate::types::{
     Ipv4Addr, LinkId, MacAddr, NodeId, PacketId, PortId, PowerLinkId, RackId, Vec2,
@@ -419,7 +419,14 @@ impl Simulation {
             .find(|pl| pl.target_node == target_node)
     }
 
-    /// Connect an AC power cord from `source_node` (Wall Outlet / UPS / PDU) into `target_node`.
+    pub fn power_input_links(&self, target_node: NodeId) -> Vec<&PowerLink> {
+        self.power_links
+            .values()
+            .filter(|pl| pl.target_node == target_node)
+            .collect()
+    }
+
+    /// Connect an AC power cord from `source_node` (Mains / Generator / Breaker / ATS / UPS / PDU) into `target_node`.
     pub fn connect_power(
         &mut self,
         source_node: NodeId,
@@ -439,7 +446,7 @@ impl Simulation {
 
         if !src.kind.can_supply_power() {
             return Err(format!(
-                "{} cannot supply electrical power (start from a Wall Outlet, UPS, or PDU)",
+                "{} cannot supply electrical power (start from a Wall Outlet, Generator, Breaker, ATS, UPS, or PDU)",
                 src.name
             ));
         }
@@ -461,11 +468,21 @@ impl Simulation {
                 src.name
             ));
         }
-        if self.power_input_link(target_node).is_some() {
-            return Err(format!(
-                "{} already has a power cord plugged in",
-                dst.name
-            ));
+        let existing_inputs = self.power_input_links(target_node);
+        if existing_inputs.iter().any(|pl| pl.source_node == source_node) {
+            return Err(format!("{} is already plugged into {}", dst.name, src.name));
+        }
+        let max_inputs = dst.kind.max_power_inputs();
+        if existing_inputs.len() >= max_inputs {
+            return Err(if max_inputs > 1 {
+                format!(
+                    "{} already has {}/{max_inputs} power cords plugged in",
+                    dst.name,
+                    existing_inputs.len()
+                )
+            } else {
+                format!("{} already has a power cord plugged in", dst.name)
+            });
         }
         if self.would_create_power_cycle(source_node, target_node) {
             return Err("Cannot create a power feedback loop".into());
@@ -493,17 +510,22 @@ impl Simulation {
     }
 
     fn would_create_power_cycle(&self, source: NodeId, target: NodeId) -> bool {
-        // Walk upstream from `source`; if we reach `target`, adding `source -> target` forms a loop.
-        let mut cur = source;
+        // BFS upstream from `source` across all incoming power feeds (including dual-input ATS);
+        // if we reach `target`, adding `source -> target` forms a loop.
+        let mut queue = VecDeque::new();
         let mut visited = BTreeSet::new();
-        while visited.insert(cur) {
+        queue.push_back(source);
+        while let Some(cur) = queue.pop_front() {
+            if !visited.insert(cur) {
+                continue;
+            }
             if cur == target {
                 return true;
             }
-            if let Some(in_link) = self.power_input_link(cur) {
-                cur = in_link.source_node;
-            } else {
-                break;
+            for pl in self.power_links.values() {
+                if pl.target_node == cur {
+                    queue.push_back(pl.source_node);
+                }
             }
         }
         false
@@ -517,25 +539,33 @@ impl Simulation {
             .map(|(&id, d)| (id, d.power.is_powered))
             .collect();
 
-        // Build adjacency: source -> Vec<target>
+        // Build adjacency: source -> Vec<target>, and target -> Vec<source> (in deterministic PowerLinkId order)
         let mut children: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+        let mut parents: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
         for pl in self.power_links.values() {
             children
                 .entry(pl.source_node)
                 .or_default()
                 .push(pl.target_node);
+            parents
+                .entry(pl.target_node)
+                .or_default()
+                .push(pl.source_node);
         }
 
-        // Run up to 2 passes if an overload breaker trips on pass 1
+        // Run multiple passes if an overload breaker trips (e.g. ATS failover onto secondary source)
         let mut tripped_events: Vec<(NodeId, String)> = Vec::new();
         let mut battery_empty_events: Vec<(NodeId, String)> = Vec::new();
 
-        for pass in 0..2 {
-            // Pass A: Find all nodes reachable from active Mains (`PowerSource`)
+        for pass in 0..4 {
+            // Pass A: Find all nodes reachable from active Mains (`PowerSource`) or Backup `DieselGenerator`
             let mut has_mains: BTreeSet<NodeId> = BTreeSet::new();
             let mut queue: VecDeque<NodeId> = VecDeque::new();
             for (&id, d) in &self.devices {
-                if d.kind == NodeKind::PowerSource && d.power.power_switch && !d.power.tripped {
+                if matches!(d.kind, NodeKind::PowerSource | NodeKind::DieselGenerator)
+                    && d.power.power_switch
+                    && !d.power.tripped
+                {
                     has_mains.insert(id);
                     queue.push_back(id);
                 }
@@ -555,12 +585,12 @@ impl Simulation {
                 }
             }
 
-            // Pass B: Propagate power including UPS units operating on battery backup
+            // Pass B: Propagate power including UPS units operating on battery backup, Cloud, and passive hardware
             let mut energized: BTreeSet<NodeId> = has_mains.clone();
             let mut ups_on_battery: BTreeSet<NodeId> = BTreeSet::new();
             let mut bqueue: VecDeque<NodeId> = VecDeque::new();
             for (&id, d) in &self.devices {
-                if d.kind == NodeKind::Cloud {
+                if d.kind == NodeKind::Cloud || d.kind.is_passive() {
                     energized.insert(id);
                 } else if d.kind == NodeKind::Ups
                     && !has_mains.contains(&id)
@@ -645,11 +675,37 @@ impl Simulation {
                         continue;
                     }
                     let draw = pd.power_draw_watts();
+                    let health = self.link_health(lid);
+                    if !health.is_ok() {
+                        if let Some(reason) = health.reason() {
+                            poe_over_budget.push((
+                                other_nid,
+                                format!("PoE blocked on {}: {reason}", pd.name),
+                            ));
+                        }
+                        continue;
+                    }
+                    let spec = link.color.spec();
+                    if spec.poe_max_watts < draw {
+                        let reason = if spec.poe_max_watts == 0 {
+                            format!(
+                                "{} cannot carry PoE power to {} (0W max — use Cat6 or Cat6A copper)",
+                                spec.standard, pd.name
+                            )
+                        } else {
+                            format!(
+                                "{} PoE limit exceeded for {} ({}W needed, {}W cable max — use Cat6 or Cat6A)",
+                                spec.standard, pd.name, draw, spec.poe_max_watts
+                            )
+                        };
+                        poe_over_budget.push((other_nid, reason));
+                        continue;
+                    }
                     if used_poe.saturating_add(draw) <= budget {
                         used_poe = used_poe.saturating_add(draw);
                         energized.insert(other_nid);
                         poe_powered_by.insert(other_nid, pse_id);
-                    } else if pass == 0 {
+                    } else {
                         poe_over_budget.push((
                             other_nid,
                             format!(
@@ -662,13 +718,33 @@ impl Simulation {
                 pse_poe_loads.insert(pse_id, used_poe);
             }
 
-            // Pass C: Compute total downstream wattage for every energized node (AC + PoE!)
+            // Pass C: Attribute each energized node to a single active upstream power feed
+            // (so dual-input ATS draws from its first energized upstream source without double-counting).
+            let mut active_parent: BTreeMap<NodeId, NodeId> = BTreeMap::new();
+            for (&nid, srcs) in &parents {
+                if !energized.contains(&nid) || ups_on_battery.contains(&nid) {
+                    continue;
+                }
+                // Prefer the first upstream feed backed by mains/generator; otherwise first energized feed.
+                let chosen = srcs
+                    .iter()
+                    .copied()
+                    .find(|p| has_mains.contains(p))
+                    .or_else(|| srcs.iter().copied().find(|p| energized.contains(p)));
+                if let Some(parent_id) = chosen {
+                    active_parent.insert(nid, parent_id);
+                }
+            }
+
+            // Compute total downstream wattage for every energized node (AC + PoE!)
             let mut loads: BTreeMap<NodeId, u32> = BTreeMap::new();
+            #[allow(clippy::too_many_arguments)]
             fn calc_load(
                 node: NodeId,
                 devices: &BTreeMap<NodeId, Device>,
                 children: &BTreeMap<NodeId, Vec<NodeId>>,
                 energized: &BTreeSet<NodeId>,
+                active_parent: &BTreeMap<NodeId, NodeId>,
                 pse_poe_loads: &BTreeMap<NodeId, u32>,
                 memo: &mut BTreeMap<NodeId, u32>,
                 visiting: &mut BTreeSet<NodeId>,
@@ -684,13 +760,13 @@ impl Simulation {
                 let mut total = own.saturating_add(poe_extra);
                 if let Some(kids) = children.get(&node) {
                     for &k in kids {
-                        // A UPS running on its own battery doesn't pull from an unpowered upstream
-                        if energized.contains(&k) {
+                        if energized.contains(&k) && active_parent.get(&k) == Some(&node) {
                             total = total.saturating_add(calc_load(
                                 k,
                                 devices,
                                 children,
                                 energized,
+                                active_parent,
                                 pse_poe_loads,
                                 memo,
                                 visiting,
@@ -711,13 +787,14 @@ impl Simulation {
                     &self.devices,
                     &children,
                     &energized,
+                    &active_parent,
                     &pse_poe_loads,
                     &mut loads,
                     &mut visiting,
                 );
             }
 
-            // Pass D: Check breaker overloads on PowerSource / UPS / PDU
+            // Pass D: Check breaker overloads on power distribution / supply devices
             let mut any_tripped = false;
             for (&id, d) in self.devices.iter_mut() {
                 let is_on = energized.contains(&id);
@@ -732,7 +809,7 @@ impl Simulation {
                 d.power.on_battery = on_bat;
                 d.power.current_load_watts = load;
 
-                if pass == 0
+                if pass < 3
                     && is_on
                     && d.kind.can_supply_power()
                     && d.power.max_watts > 0
@@ -752,7 +829,7 @@ impl Simulation {
             }
 
             if !any_tripped {
-                // Only emit PoE budget drop events if no breaker tripped
+                // Only emit PoE budget drop events once the AC power grid has settled
                 for (nid, reason) in poe_over_budget {
                     if prev_powered.get(&nid).copied().unwrap_or(false) {
                         tripped_events.push((nid, reason));
@@ -854,7 +931,7 @@ impl Simulation {
             port_a,
             node_b,
             port_b,
-            latency_ticks: DEFAULT_LINK_LATENCY_TICKS,
+            latency_ticks: color.default_latency_ticks(),
             up: true,
             color,
             waypoints: Vec::new(),
@@ -870,6 +947,168 @@ impl Simulation {
 
         self.recompute_power_grid(false);
         Ok(link_id)
+    }
+
+    /// Change a patch cable's physical type, updating its default wire latency and recomputing PoE.
+    pub fn set_link_color(&mut self, link_id: LinkId, color: CableColor) {
+        if let Some(link) = self.links.get_mut(&link_id) {
+            link.color = color;
+            link.latency_ticks = color.default_latency_ticks();
+        }
+        self.recompute_power_grid(false);
+    }
+
+    /// Approximate world-space center of a device (accounting for rack U-slot coordinates).
+    pub fn device_world_pos(&self, node_id: NodeId) -> Vec2 {
+        let Some(dev) = self.devices.get(&node_id) else {
+            return Vec2::new(0.0, 0.0);
+        };
+        if let Some(rm) = dev.rack_mount {
+            if let Some(rack) = self.racks.get(&rm.rack_id) {
+                let slot_h = 52.0_f32;
+                let rack_top = rack.position.y - (rack.u_slots as f32 * slot_h) * 0.5;
+                let h_u = dev.rack_units().unwrap_or(1) as f32;
+                let y = rack_top + ((rm.slot_u.saturating_sub(1) as f32) + h_u * 0.5) * slot_h;
+                return Vec2::new(rack.position.x, y);
+            }
+        }
+        dev.position
+    }
+
+    /// Total world-space run length of a cable (including any user waypoints).
+    pub fn link_length_px(&self, link_id: LinkId) -> f32 {
+        let Some(link) = self.links.get(&link_id) else {
+            return 0.0;
+        };
+        let start = self.device_world_pos(link.node_a);
+        let end = self.device_world_pos(link.node_b);
+        let mut prev = start;
+        let mut total = 0.0_f32;
+        for &wp in &link.waypoints {
+            total += ((wp.x - prev.x).powi(2) + (wp.y - prev.y).powi(2)).sqrt();
+            prev = wp;
+        }
+        total += ((end.x - prev.x).powi(2) + (end.y - prev.y).powi(2)).sqrt();
+        total
+    }
+
+    /// Evaluate physical-layer health of a link: carrier, optical port media match, and max cable reach.
+    pub fn link_health(&self, link_id: LinkId) -> LinkHealth {
+        let Some(link) = self.links.get(&link_id) else {
+            return LinkHealth::AdminDown;
+        };
+        if !link.up {
+            return LinkHealth::AdminDown;
+        }
+        let spec = link.color.spec();
+
+        // Check Fibre Channel optical port compatibility (`fc0` requires Optical Fiber)
+        let port_a_name = self
+            .devices
+            .get(&link.node_a)
+            .and_then(|d| d.port(link.port_a))
+            .map(|p| p.name.as_str())
+            .unwrap_or("");
+        let port_b_name = self
+            .devices
+            .get(&link.node_b)
+            .and_then(|d| d.port(link.port_b))
+            .map(|p| p.name.as_str())
+            .unwrap_or("");
+        let needs_optical =
+            port_a_name.starts_with("fc") || port_b_name.starts_with("fc");
+        if needs_optical && !spec.is_optical {
+            let fc_port = if port_a_name.starts_with("fc") {
+                port_a_name
+            } else {
+                port_b_name
+            };
+            return LinkHealth::MediaMismatch {
+                reason: format!(
+                    "Media mismatch: {fc_port} is an optical Fibre Channel port — use Orange Fiber (not {})",
+                    spec.standard
+                ),
+            };
+        }
+
+        // Check InfiniBand high-speed fabric port compatibility (`ib*` requires Orange Fiber or Violet DAC)
+        let needs_ib_fabric =
+            port_a_name.starts_with("ib") || port_b_name.starts_with("ib");
+        if needs_ib_fabric && !matches!(link.color, CableColor::Orange | CableColor::Violet) {
+            let ib_port = if port_a_name.starts_with("ib") {
+                port_a_name
+            } else {
+                port_b_name
+            };
+            return LinkHealth::MediaMismatch {
+                reason: format!(
+                    "Media mismatch: {ib_port} is an InfiniBand OSFP/QSFP port — use Orange Fiber or Violet DAC (not {})",
+                    spec.standard
+                ),
+            };
+        }
+
+        // Check maximum physical cable reach / signal attenuation
+        if let Some(max_px) = spec.max_reach_px {
+            let len_px = self.link_length_px(link_id);
+            if len_px > max_px {
+                let run_m = link.color.format_run_meters(len_px);
+                return LinkHealth::ExceedsMaxReach {
+                    length_px: len_px,
+                    max_px,
+                    reason: format!(
+                        "Signal lost: {} run ({run_m}) exceeded {} max reach — switch to Cat6A or Fiber",
+                        spec.standard, spec.max_reach_label
+                    ),
+                };
+            }
+        }
+
+        LinkHealth::Ok
+    }
+
+    /// If a link connects an energized PoE PSE port to a PoE PD but the wire type blocks PoE delivery,
+    /// returns a concise explanation for the canvas / Inspector.
+    pub fn link_poe_issue(&self, link_id: LinkId) -> Option<String> {
+        let link = self.links.get(&link_id)?;
+        if !link.up {
+            return None;
+        }
+        let da = self.devices.get(&link.node_a)?;
+        let db = self.devices.get(&link.node_b)?;
+        let pa = da.port(link.port_a)?;
+        let pb = db.port(link.port_b)?;
+
+        let (pse, pse_port, pd) =
+            if da.kind.is_poe_pse() && da.kind.port_supplies_poe(&pa.name) && db.kind.is_poe_pd() {
+                (da, pa, db)
+            } else if db.kind.is_poe_pse()
+                && db.kind.port_supplies_poe(&pb.name)
+                && da.kind.is_poe_pd()
+            {
+                (db, pb, da)
+            } else {
+                return None;
+            };
+
+        if !pse.is_powered() || !pse_port.admin_up || !pd.power.power_switch {
+            return None;
+        }
+        let draw = pd.power_draw_watts();
+        let spec = link.color.spec();
+        if spec.poe_max_watts < draw {
+            if spec.poe_max_watts == 0 {
+                return Some(format!(
+                    "{} carries no PoE power (0W) — switch to Cat6/Cat6A for {} ({draw}W)",
+                    spec.standard, pd.name
+                ));
+            }
+            return Some(format!(
+                "{} PoE limit ({}W) < {} draw ({draw}W) — upgrade to Cat6/Cat6A",
+                spec.standard, spec.poe_max_watts, pd.name
+            ));
+        }
+        None
     }
 
     pub fn disconnect_link(&mut self, link_id: LinkId) {
@@ -1781,26 +2020,22 @@ impl Simulation {
                 return;
             }
             let out_name = self.port_name(node_id, out_port);
-            if self.enqueue_frame_on_port(node_id, out_port, frame.clone()) {
-                self.emit_event(
-                    &src_ip,
-                    &dst_ip,
-                    proto,
-                    node_id,
-                    &out_name,
-                    SimAction::Forwarded,
-                    &format!("Switched unicast {} -> {}", frame.dst_mac, out_name),
-                    visual,
-                );
-            } else {
-                self.record_drop_at_node(
-                    node_id,
-                    &src_ip,
-                    &dst_ip,
-                    &out_name,
-                    proto,
-                    "Cable disconnected on egress port",
-                );
+            match self.enqueue_frame_on_port(node_id, out_port, frame.clone()) {
+                Ok(()) => {
+                    self.emit_event(
+                        &src_ip,
+                        &dst_ip,
+                        proto,
+                        node_id,
+                        &out_name,
+                        SimAction::Forwarded,
+                        &format!("Switched unicast {} -> {}", frame.dst_mac, out_name),
+                        visual,
+                    );
+                }
+                Err(reason) => {
+                    self.record_drop_at_node(node_id, &src_ip, &dst_ip, &out_name, proto, &reason);
+                }
             }
             return;
         }
@@ -1840,9 +2075,18 @@ impl Simulation {
             )
         };
         let mut sent_any = false;
-        for (pid, _) in &flood_ports {
-            if self.enqueue_frame_on_port(node_id, *pid, frame.clone()) {
-                sent_any = true;
+        let mut last_err: Option<(String, String)> = None;
+        for (pid, pname) in &flood_ports {
+            match self.enqueue_frame_on_port(node_id, *pid, frame.clone()) {
+                Ok(()) => sent_any = true,
+                Err(reason) => last_err = Some((pname.clone(), reason)),
+            }
+        }
+        if !sent_any {
+            if let Some((pname, reason)) = last_err {
+                if !reason.contains("disconnected") {
+                    self.record_drop_at_node(node_id, &src_ip, &dst_ip, &pname, proto, &reason);
+                }
             }
         }
         if sent_any {
@@ -1930,7 +2174,10 @@ impl Simulation {
                             target_ip: arp.sender_ip,
                         }),
                     };
-                    if self.enqueue_frame_on_port(node_id, in_port, reply_frame) {
+                    if self
+                        .enqueue_frame_on_port(node_id, in_port, reply_frame)
+                        .is_ok()
+                    {
                         self.emit_event(
                             &arp.target_ip.to_string(),
                             &arp.sender_ip.to_string(),
@@ -1995,26 +2242,29 @@ impl Simulation {
             };
             let proto = frame.protocol_label();
             let visual = frame.visual_kind();
-            if self.enqueue_frame_on_port(node_id, pending.out_port_id, frame) {
-                self.emit_event(
-                    &src_ip,
-                    &dst_ip,
-                    proto,
-                    node_id,
-                    &port_name,
-                    SimAction::Forwarded,
-                    &format!("Dispatched queued packet to {resolved_ip} ({resolved_mac})"),
-                    visual,
-                );
-            } else {
-                self.record_drop_at_node(
-                    node_id,
-                    &src_ip,
-                    &dst_ip,
-                    &port_name,
-                    proto,
-                    "Cable disconnected after ARP resolution",
-                );
+            match self.enqueue_frame_on_port(node_id, pending.out_port_id, frame) {
+                Ok(()) => {
+                    self.emit_event(
+                        &src_ip,
+                        &dst_ip,
+                        proto,
+                        node_id,
+                        &port_name,
+                        SimAction::Forwarded,
+                        &format!("Dispatched queued packet to {resolved_ip} ({resolved_mac})"),
+                        visual,
+                    );
+                }
+                Err(reason) => {
+                    self.record_drop_at_node(
+                        node_id,
+                        &src_ip,
+                        &dst_ip,
+                        &port_name,
+                        proto,
+                        &reason,
+                    );
+                }
             }
         }
     }
@@ -2030,7 +2280,7 @@ impl Simulation {
             let Some(dev) = self.devices.get(&node_id) else {
                 return;
             };
-            let verdict = if dev.kind == NodeKind::Firewall {
+            let verdict = if dev.kind.has_firewall_acl() {
                 Some(dev.firewall.evaluate(
                     ip_pkt.src_ip,
                     ip_pkt.dst_ip,
@@ -2458,33 +2708,35 @@ impl Simulation {
                 ethertype: EtherType::Ipv4,
                 payload: L2Payload::Ipv4(ip_pkt),
             };
-            if self.enqueue_frame_on_port(node_id, out_port, frame) {
-                self.emit_event(
-                    &src_ip_str,
-                    &dst_ip_str,
-                    proto_label,
-                    node_id,
-                    &port_name,
-                    if is_generated {
-                        SimAction::Generated
-                    } else {
-                        SimAction::Forwarded
-                    },
-                    &format!("Sent to next-hop {next_hop} ({dst_mac}) via {port_name}"),
-                    visual,
-                );
-                Ok(())
-            } else {
-                let reason = format!("Cable disconnected on {port_name}");
-                self.record_drop_at_node(
-                    node_id,
-                    &src_ip_str,
-                    &dst_ip_str,
-                    &port_name,
-                    proto_label,
-                    &reason,
-                );
-                Err(reason)
+            match self.enqueue_frame_on_port(node_id, out_port, frame) {
+                Ok(()) => {
+                    self.emit_event(
+                        &src_ip_str,
+                        &dst_ip_str,
+                        proto_label,
+                        node_id,
+                        &port_name,
+                        if is_generated {
+                            SimAction::Generated
+                        } else {
+                            SimAction::Forwarded
+                        },
+                        &format!("Sent to next-hop {next_hop} ({dst_mac}) via {port_name}"),
+                        visual,
+                    );
+                    Ok(())
+                }
+                Err(reason) => {
+                    self.record_drop_at_node(
+                        node_id,
+                        &src_ip_str,
+                        &dst_ip_str,
+                        &port_name,
+                        proto_label,
+                        &reason,
+                    );
+                    Err(reason)
+                }
             }
         } else {
             // ARP miss: queue the IPv4 packet and broadcast an ARP Request
@@ -2521,17 +2773,33 @@ impl Simulation {
                         target_ip: next_hop,
                     }),
                 };
-                if self.enqueue_frame_on_port(node_id, out_port, arp_frame) {
-                    self.emit_event(
-                        &sender_ip.to_string(),
-                        &next_hop.to_string(),
-                        "ARP-REQ",
-                        node_id,
-                        &port_name,
-                        SimAction::Generated,
-                        &format!("Who has {next_hop}? Queued packet pending ARP"),
-                        PacketVisualKind::Arp,
-                    );
+                match self.enqueue_frame_on_port(node_id, out_port, arp_frame) {
+                    Ok(()) => {
+                        self.emit_event(
+                            &sender_ip.to_string(),
+                            &next_hop.to_string(),
+                            "ARP-REQ",
+                            node_id,
+                            &port_name,
+                            SimAction::Generated,
+                            &format!("Who has {next_hop}? Queued packet pending ARP"),
+                            PacketVisualKind::Arp,
+                        );
+                    }
+                    Err(reason) => {
+                        if let Some(dev) = self.devices.get_mut(&node_id) {
+                            dev.pending_arp.retain(|p| p.next_hop_ip != next_hop);
+                        }
+                        self.record_drop_at_node(
+                            node_id,
+                            &sender_ip.to_string(),
+                            &next_hop.to_string(),
+                            &port_name,
+                            "ARP-REQ",
+                            &reason,
+                        );
+                        return Err(reason);
+                    }
                 }
             }
             Ok(())
@@ -2543,8 +2811,9 @@ impl Simulation {
         from_node: NodeId,
         from_port: PortId,
         frame: EthernetFrame,
-    ) -> bool {
+    ) -> Result<(), String> {
         let now = self.current_tick;
+        let port_name = self.port_name(from_node, from_port);
         let Some(link_id) = self
             .devices
             .get(&from_node)
@@ -2552,15 +2821,43 @@ impl Simulation {
             .filter(|p| p.admin_up)
             .and_then(|p| p.link_id)
         else {
-            return false;
+            return Err(format!("Cable disconnected on {port_name}"));
         };
 
-        let Some(link) = self.links.get(&link_id).filter(|l| l.up).cloned() else {
-            return false;
+        let Some(link) = self.links.get(&link_id).cloned() else {
+            return Err(format!("Cable disconnected on {port_name}"));
         };
+
+        // Enforce physical-layer link health (carrier up, optical port media match, max cable reach)
+        match self.link_health(link_id) {
+            LinkHealth::Ok => {}
+            LinkHealth::AdminDown => {
+                return Err(format!("Cable disconnected (carrier down) on {port_name}"));
+            }
+            LinkHealth::MediaMismatch { reason } => {
+                return Err(reason);
+            }
+            LinkHealth::ExceedsMaxReach { reason, .. } => {
+                return Err(reason);
+            }
+        }
+
+        // Enforce per-cable bandwidth / congestion cap
+        let spec = link.color.spec();
+        let active_dir = self
+            .in_flight
+            .iter()
+            .filter(|f| f.link_id == link_id && f.from_node == from_node)
+            .count();
+        if active_dir >= spec.max_in_flight {
+            return Err(format!(
+                "Link congested on {port_name}: {} ({}) saturated ({}/{} frames in flight)",
+                spec.standard, spec.speed_label, active_dir, spec.max_in_flight
+            ));
+        }
 
         let Some((to_node, to_port)) = link.other_end(from_node, from_port) else {
-            return false;
+            return Err(format!("Invalid link endpoint on {port_name}"));
         };
 
         if let Some(p) = self
@@ -2587,7 +2884,7 @@ impl Simulation {
             frame,
             visual,
         });
-        true
+        Ok(())
     }
 
     fn record_drop_at_node(

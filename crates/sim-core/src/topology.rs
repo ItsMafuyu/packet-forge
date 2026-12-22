@@ -6,7 +6,64 @@ use std::fmt;
 
 pub const DEFAULT_LINK_LATENCY_TICKS: u64 = 12;
 
-/// Color / jacket type for physical patch cables.
+/// Physical-layer capabilities and constraints for a patch cable type.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CableSpec {
+    pub standard: &'static str,
+    pub speed_label: &'static str,
+    pub default_latency_ticks: u64,
+    /// Maximum Power over Ethernet wattage this cable can conduct (`0` = no PoE, e.g. Fiber/DAC/WAN).
+    pub poe_max_watts: u32,
+    /// Maximum signal reach in canvas world units (`None` = unlimited optical/carrier reach).
+    pub max_reach_px: Option<f32>,
+    /// Human-readable maximum reach label (e.g. `"100m"`, `"5m"`, `"10 km"`).
+    pub max_reach_label: &'static str,
+    /// Maximum concurrent in-flight frames per direction before link congestion drops packets.
+    pub max_in_flight: usize,
+    /// True for optical fiber links (required by Fibre Channel `fc0` optical ports).
+    pub is_optical: bool,
+}
+
+/// Live physical-layer health of a connected patch cable.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LinkHealth {
+    Ok,
+    AdminDown,
+    MediaMismatch {
+        reason: String,
+    },
+    ExceedsMaxReach {
+        length_px: f32,
+        max_px: f32,
+        reason: String,
+    },
+}
+
+impl LinkHealth {
+    pub fn is_ok(&self) -> bool {
+        matches!(self, LinkHealth::Ok)
+    }
+
+    pub fn short_badge(&self) -> Option<&'static str> {
+        match self {
+            LinkHealth::Ok => None,
+            LinkHealth::AdminDown => Some("LINK DOWN"),
+            LinkHealth::MediaMismatch { .. } => Some("MEDIA MISMATCH"),
+            LinkHealth::ExceedsMaxReach { .. } => Some("MAX REACH"),
+        }
+    }
+
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            LinkHealth::Ok => None,
+            LinkHealth::AdminDown => Some("Cable disconnected (carrier down)"),
+            LinkHealth::MediaMismatch { reason } => Some(reason.as_str()),
+            LinkHealth::ExceedsMaxReach { reason, .. } => Some(reason.as_str()),
+        }
+    }
+}
+
+/// Color / physical medium type for patch cables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum CableColor {
     #[default]
@@ -28,12 +85,81 @@ impl CableColor {
         CableColor::Red,
     ];
 
+    pub const fn spec(self) -> CableSpec {
+        match self {
+            CableColor::Cyan => CableSpec {
+                standard: "Cat6 Copper",
+                speed_label: "1 Gbps",
+                default_latency_ticks: 12,
+                poe_max_watts: 60,
+                max_reach_px: Some(1200.0),
+                max_reach_label: "100m",
+                max_in_flight: 4,
+                is_optical: false,
+            },
+            CableColor::Yellow => CableSpec {
+                standard: "Cat6A Shielded",
+                speed_label: "10 Gbps",
+                default_latency_ticks: 7,
+                poe_max_watts: 90,
+                max_reach_px: Some(1400.0),
+                max_reach_label: "100m",
+                max_in_flight: 8,
+                is_optical: false,
+            },
+            CableColor::Green => CableSpec {
+                standard: "Cat5e Mgmt",
+                speed_label: "100 Mbps",
+                default_latency_ticks: 18,
+                poe_max_watts: 15,
+                max_reach_px: Some(1100.0),
+                max_reach_label: "100m",
+                max_in_flight: 2,
+                is_optical: false,
+            },
+            CableColor::Violet => CableSpec {
+                standard: "SFP28 DAC Twinax",
+                speed_label: "25 Gbps",
+                default_latency_ticks: 4,
+                poe_max_watts: 0,
+                max_reach_px: Some(550.0),
+                max_reach_label: "5m",
+                max_in_flight: 16,
+                is_optical: false,
+            },
+            CableColor::Orange => CableSpec {
+                standard: "OM4/OS2 Optical Fiber",
+                speed_label: "100 Gbps",
+                default_latency_ticks: 3,
+                poe_max_watts: 0,
+                max_reach_px: None,
+                max_reach_label: "10 km",
+                max_in_flight: 32,
+                is_optical: true,
+            },
+            CableColor::Red => CableSpec {
+                standard: "Carrier WAN / DMZ",
+                speed_label: "10 Gbps",
+                default_latency_ticks: 16,
+                poe_max_watts: 0,
+                max_reach_px: None,
+                max_reach_label: "Unlimited",
+                max_in_flight: 8,
+                is_optical: false,
+            },
+        }
+    }
+
+    pub const fn default_latency_ticks(self) -> u64 {
+        self.spec().default_latency_ticks
+    }
+
     pub fn short_type(self) -> &'static str {
         match self {
             CableColor::Cyan => "LAN",
             CableColor::Yellow => "Uplink",
             CableColor::Green => "Mgmt",
-            CableColor::Violet => "Server",
+            CableColor::Violet => "DAC",
             CableColor::Orange => "Fiber",
             CableColor::Red => "WAN",
         }
@@ -41,12 +167,28 @@ impl CableColor {
 
     pub fn label(self) -> &'static str {
         match self {
-            CableColor::Cyan => "LAN (Cat6 Cyan)",
-            CableColor::Yellow => "Uplink (Cat6 Yellow)",
-            CableColor::Green => "Mgmt (Cat6 Green)",
-            CableColor::Violet => "Server (Cat6 Violet)",
-            CableColor::Orange => "Fiber / Trunk (Orange)",
-            CableColor::Red => "WAN / DMZ (Cat6 Red)",
+            CableColor::Cyan => "LAN — Cat6 1G (12t • PoE 60W • 100m)",
+            CableColor::Yellow => "Uplink — Cat6A 10G (7t • PoE++ 90W • 100m)",
+            CableColor::Green => "Mgmt — Cat5e 100M (18t • PoE 15W • 100m)",
+            CableColor::Violet => "Server — 25G DAC (4t • No PoE • 5m max)",
+            CableColor::Orange => "Fiber — 100G Optical (3t • No PoE • 10 km)",
+            CableColor::Red => "WAN — 10G Carrier (16t • No PoE • ∞)",
+        }
+    }
+
+    /// Convert a canvas world-space cable length (px) to a readable simulated physical distance in meters.
+    pub fn format_run_meters(self, length_px: f32) -> String {
+        let meters = match self {
+            CableColor::Violet => (length_px / 110.0).max(0.5),
+            CableColor::Cyan => (length_px / 12.0).max(0.5),
+            CableColor::Yellow => (length_px / 14.0).max(0.5),
+            CableColor::Green => (length_px / 11.0).max(0.5),
+            CableColor::Orange | CableColor::Red => (length_px / 10.0).max(1.0),
+        };
+        if meters < 10.0 {
+            format!("{meters:.1}m")
+        } else {
+            format!("{meters:.0}m")
         }
     }
 }

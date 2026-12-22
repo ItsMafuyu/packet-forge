@@ -1,6 +1,7 @@
 mod app;
 mod canvas;
 mod event_log;
+mod file_dialog;
 mod inspector;
 mod palette;
 mod theme;

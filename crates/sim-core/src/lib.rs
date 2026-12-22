@@ -26,6 +26,7 @@ pub use tables::{
     MacTable, RouteEntry, RoutingTable,
 };
 pub use topology::{
-    CableColor, ClipboardData, Link, PasteResult, PowerLink, Rack, TopologyFile, TopologySnapshot,
+    CableColor, CableSpec, ClipboardData, Link, LinkHealth, PasteResult, PowerLink, Rack,
+    TopologyFile, TopologySnapshot,
 };
 pub use types::{Ipv4Addr, LinkId, MacAddr, NodeId, PacketId, PortId, PowerLinkId, RackId, Vec2};
