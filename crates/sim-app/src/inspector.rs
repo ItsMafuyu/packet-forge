@@ -1120,7 +1120,9 @@ impl InspectorState {
                                     .fill(bar_col),
                             );
                             if let Some(d) = sim.device_mut(node_id) {
-                                let range = if kind == NodeKind::PoeSwitch {
+                                let range = if kind == NodeKind::PoeCoreSwitch {
+                                    60..=1480
+                                } else if kind == NodeKind::PoeSwitch {
                                     30..=740
                                 } else {
                                     15..=90

@@ -957,8 +957,9 @@ impl Simulation {
     }
 
     pub fn import_json(&mut self, json: &str) -> Result<(), String> {
-        let topo: TopologyFile =
-            serde_json::from_str(json).map_err(|e| format!("Failed to parse topology JSON: {e}"))?;
+        let cleaned = json.trim_start_matches('\u{feff}').trim();
+        let topo: TopologyFile = serde_json::from_str(cleaned)
+            .map_err(|e| format!("Failed to parse topology JSON: {e}"))?;
 
         self.clear_all();
 
@@ -975,6 +976,11 @@ impl Simulation {
 
         for mut dev in topo.devices {
             max_node = max_node.max(dev.id.0);
+            if let Some(m) = dev.rack_mount {
+                if !self.racks.contains_key(&m.rack_id) {
+                    dev.rack_mount = None;
+                }
+            }
             for p in &mut dev.ports {
                 max_port = max_port.max(p.id.0);
                 p.link_id = None;
@@ -982,6 +988,9 @@ impl Simulation {
             }
             if dev.kind.can_supply_power() && dev.power.max_watts == 0 {
                 dev.power = PowerState::default_for(dev.kind);
+            }
+            if dev.kind.is_poe_pse() && dev.power.poe_budget_watts == 0 {
+                dev.power.poe_budget_watts = PowerState::default_for(dev.kind).poe_budget_watts;
             }
             dev.pending_arp.clear();
             dev.next_icmp_seq = 1;

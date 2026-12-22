@@ -21,8 +21,18 @@ fn load_window_icon() -> Option<Arc<egui::IconData>> {
 }
 
 fn main() -> eframe::Result<()> {
+    let initial_file = std::env::args_os().nth(1).map(std::path::PathBuf::from);
+    let initial_title = match initial_file
+        .as_deref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+    {
+        Some(fname) => format!("{fname} — Packet Forge"),
+        None => "Packet Forge — Starter Rack".to_string(),
+    };
+
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Packet Forge — Pure Network & Server Simulator")
+        .with_title(initial_title)
         .with_inner_size([1420.0, 860.0])
         .with_min_inner_size([1000.0, 620.0]);
 
@@ -38,6 +48,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Packet Forge",
         options,
-        Box::new(|cc| Ok(Box::new(PacketForgeApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(PacketForgeApp::new(cc, initial_file)))),
     )
 }

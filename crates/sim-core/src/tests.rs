@@ -507,4 +507,25 @@ fn test_poe_switch_injector_budget_and_ping() {
             && e.protocol == "ICMP-REP"
             && e.reason.contains("Echo Reply")
     }));
+
+    // Verify full Save/Load JSON round-trip preserves PoE switch budget, power links, and PoE state
+    let json = sim.export_json("poe-lab").unwrap();
+    let mut reloaded = Simulation::new();
+    reloaded.import_json(&format!("\u{feff}{json}")).unwrap();
+    assert_eq!(reloaded.racks.len(), sim.racks.len());
+    assert_eq!(reloaded.devices.len(), sim.devices.len());
+    assert_eq!(reloaded.links.len(), sim.links.len());
+    assert_eq!(reloaded.power_links.len(), sim.power_links.len());
+    assert!(reloaded.device(cam).unwrap().is_powered());
+    assert!(reloaded.device(ptz).unwrap().is_powered());
+    assert_eq!(reloaded.device(poe_sw).unwrap().power.poe_budget_watts, 180);
+
+    // Verify 2U 24-port high-capacity switches (standard & PoE++)
+    let r2 = sim.add_rack(Some("CORE-SW-RACK".into()), Vec2::new(400.0, 0.0), 6);
+    let csw = sim.add_device_in_rack(NodeKind::CoreSwitch, r2, 1).unwrap();
+    let poe24 = sim.add_device_in_rack(NodeKind::PoeCoreSwitch, r2, 3).unwrap();
+    assert_eq!(sim.device(csw).unwrap().ports.len(), 24);
+    assert_eq!(sim.device(csw).unwrap().rack_units(), Some(2));
+    assert_eq!(sim.device(poe24).unwrap().ports.len(), 24);
+    assert_eq!(sim.device(poe24).unwrap().power.poe_budget_watts, 740);
 }

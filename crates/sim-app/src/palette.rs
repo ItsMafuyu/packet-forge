@@ -58,9 +58,15 @@ const RACK_CABINETS: &[PaletteEntry] = &[PaletteEntry {
 const NETWORK_RACK_HARDWARE: &[PaletteEntry] = &[
     PaletteEntry {
         item: PaletteItemKind::Device(NodeKind::Switch),
-        title: "Switch (1U • L2)",
+        title: "Switch (1U • 6P L2)",
         subtitle: "6x RJ45 • MAC learning",
         accent: theme::ACCENT_EMERALD,
+    },
+    PaletteEntry {
+        item: PaletteItemKind::Device(NodeKind::CoreSwitch),
+        title: "Switch 24P (2U • L2)",
+        subtitle: "24x Gi RJ45 • High-Density",
+        accent: Color32::from_rgb(34, 197, 94),
     },
     PaletteEntry {
         item: PaletteItemKind::Device(NodeKind::Router),
@@ -166,9 +172,15 @@ const POWER_HARDWARE: &[PaletteEntry] = &[
 const POE_SOURCING: &[PaletteEntry] = &[
     PaletteEntry {
         item: PaletteItemKind::Device(NodeKind::PoeSwitch),
-        title: "PoE+ Switch (1U)",
+        title: "PoE+ Switch (1U • 6P)",
         subtitle: "6x PoE RJ45 • 180W Budget",
         accent: Color32::from_rgb(16, 185, 129),
+    },
+    PaletteEntry {
+        item: PaletteItemKind::Device(NodeKind::PoeCoreSwitch),
+        title: "PoE++ Switch 24P (2U)",
+        subtitle: "24x PoE++ • 740W Budget",
+        accent: Color32::from_rgb(20, 184, 166),
     },
     PaletteEntry {
         item: PaletteItemKind::Device(NodeKind::PoeInjector),
@@ -294,7 +306,7 @@ pub fn show_palette(ui: &mut egui::Ui) -> PaletteAction {
         render_group(
             ui,
             "NETWORK GEAR",
-            Some("Rack 1U"),
+            Some("Rack 1U–2U"),
             NETWORK_RACK_HARDWARE,
             &mut action,
         );
@@ -634,6 +646,20 @@ pub fn draw_mini_device_icon(painter: &egui::Painter, c: Pos2, kind: NodeKind, a
             painter.line_segment([c + Vec2::new(-6.0, -2.5), c + Vec2::new(6.0, -2.5)], s);
             painter.line_segment([c + Vec2::new(-6.0, 2.5), c + Vec2::new(6.0, 2.5)], s);
         }
+        NodeKind::CoreSwitch => {
+            // 2U high-density 24-port switch matrix icon
+            let r = Rect::from_center_size(c, Vec2::new(22.0, 16.0));
+            painter.rect_stroke(r, CornerRadius::same(2), s, egui::StrokeKind::Middle);
+            for dy in [-4.0, 0.0, 4.0] {
+                for dx in [-7.0, -3.5, 0.0, 3.5, 7.0] {
+                    painter.rect_filled(
+                        Rect::from_center_size(c + Vec2::new(dx, dy), Vec2::new(2.0, 2.0)),
+                        CornerRadius::ZERO,
+                        accent,
+                    );
+                }
+            }
+        }
         NodeKind::Router => {
             painter.circle_stroke(c, 9.0, s);
             painter.line_segment([c + Vec2::new(-5.0, 0.0), c + Vec2::new(5.0, 0.0)], s);
@@ -694,6 +720,24 @@ pub fn draw_mini_device_icon(painter: &egui::Painter, c: Pos2, kind: NodeKind, a
             painter.line_segment([c + Vec2::new(7.5, -4.0), c + Vec2::new(5.5, 0.2)], bolt);
             painter.line_segment([c + Vec2::new(5.5, 0.2), c + Vec2::new(8.0, 0.2)], bolt);
             painter.line_segment([c + Vec2::new(8.0, 0.2), c + Vec2::new(6.0, 4.2)], bolt);
+        }
+        NodeKind::PoeCoreSwitch => {
+            // 2U 24-port PoE++ switch with high-density port grid + golden bolt
+            let r = Rect::from_center_size(c, Vec2::new(22.0, 16.0));
+            painter.rect_stroke(r, CornerRadius::same(2), s, egui::StrokeKind::Middle);
+            for dy in [-4.0, 0.0, 4.0] {
+                for dx in [-7.0, -3.5, 0.0] {
+                    painter.rect_filled(
+                        Rect::from_center_size(c + Vec2::new(dx, dy), Vec2::new(2.0, 2.0)),
+                        CornerRadius::ZERO,
+                        accent,
+                    );
+                }
+            }
+            let bolt = Stroke::new(1.5_f32, theme::ACCENT_POWER_LIVE);
+            painter.line_segment([c + Vec2::new(6.5, -5.0), c + Vec2::new(4.0, 0.2)], bolt);
+            painter.line_segment([c + Vec2::new(4.0, 0.2), c + Vec2::new(7.5, 0.2)], bolt);
+            painter.line_segment([c + Vec2::new(7.5, 0.2), c + Vec2::new(5.0, 5.2)], bolt);
         }
         NodeKind::PoeInjector => {
             // Compact midspan brick with data->poe bolt

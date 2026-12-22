@@ -9,7 +9,8 @@ use crate::theme;
 use egui::{Color32, CornerRadius, Key, KeyboardShortcut, Modifiers, RichText, Stroke};
 use sim_core::{CableColor, ClipboardData, NodeId, RackId, Simulation, TopologySnapshot};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Instant;
@@ -31,6 +32,8 @@ const SHORTCUT_PASTE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAN
 const SHORTCUT_DUPLICATE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::D);
 const SHORTCUT_SELECT_ALL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::A);
 const SHORTCUT_SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
+const SHORTCUT_SAVE_AS: KeyboardShortcut =
+    KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::S);
 const SHORTCUT_LOAD: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
 const SHORTCUT_NEW: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
 const SHORTCUT_RESET_VIEW: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Num0);
@@ -60,11 +63,16 @@ pub struct PacketForgeApp {
     dialog_tx: Sender<FileDialogResult>,
     dialog_rx: Receiver<FileDialogResult>,
     dialog_open: bool,
+    current_file: Option<PathBuf>,
+    untitled_label: &'static str,
+    last_dialog_dir: Option<PathBuf>,
+    last_window_title: String,
     app_icon: Option<egui::TextureHandle>,
 
     undo_stack: Vec<TopologySnapshot>,
     redo_stack: Vec<TopologySnapshot>,
     committed_snapshot: TopologySnapshot,
+    saved_snapshot: TopologySnapshot,
     clipboard: Option<ClipboardData>,
     paste_cascade: u32,
     last_paste_world: Option<sim_core::Vec2>,
@@ -72,11 +80,12 @@ pub struct PacketForgeApp {
 }
 
 impl PacketForgeApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, initial_file: Option<PathBuf>) -> Self {
         theme::apply_dark_theme(&cc.egui_ctx);
         let sim = Simulation::with_starter_topology();
         let initial_rack = sim.racks.keys().next().copied();
         let committed_snapshot = sim.snapshot();
+        let saved_snapshot = committed_snapshot.clone();
 
         let mut canvas = CanvasState::default();
         if let Some(rid) = initial_rack {
@@ -94,7 +103,7 @@ impl PacketForgeApp {
             )
         });
 
-        Self {
+        let mut app = Self {
             sim,
             playing: false,
             speed_multiplier: 1.0,
@@ -110,14 +119,129 @@ impl PacketForgeApp {
             dialog_tx,
             dialog_rx,
             dialog_open: false,
+            current_file: None,
+            untitled_label: "Starter Rack",
+            last_dialog_dir: default_dialog_dir(),
+            last_window_title: String::new(),
             app_icon,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             committed_snapshot,
+            saved_snapshot,
             clipboard: None,
             paste_cascade: 0,
             last_paste_world: None,
             show_shortcuts_modal: false,
+        };
+
+        if let Some(path) = initial_file {
+            match fs::read_to_string(&path) {
+                Ok(content) => {
+                    app.load_topology_from_content(&cc.egui_ctx, path, &content, 0.0);
+                }
+                Err(e) => {
+                    app.canvas
+                        .set_toast(format!("Failed to open file: {e}"), theme::ACCENT_RED, 0.0);
+                }
+            }
+        }
+        app.sync_window_title(&cc.egui_ctx);
+        app
+    }
+
+    fn compute_window_title(&self) -> String {
+        let is_dirty = !self.committed_snapshot.topology_eq(&self.saved_snapshot);
+        let star = if is_dirty { "*" } else { "" };
+        if let Some(path) = &self.current_file {
+            let fname = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("topology.json");
+            format!("{star}{fname} — Packet Forge")
+        } else {
+            format!("Packet Forge — {star}{}", self.untitled_label)
+        }
+    }
+
+    fn sync_window_title(&mut self, ctx: &egui::Context) {
+        let title = self.compute_window_title();
+        if title != self.last_window_title {
+            self.last_window_title = title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
+    }
+
+    fn load_topology_from_content(
+        &mut self,
+        ctx: &egui::Context,
+        path: PathBuf,
+        content: &str,
+        now_secs: f64,
+    ) {
+        match self.sim.import_json(content) {
+            Ok(()) => {
+                self.playing = false;
+                self.tick_accumulator = 0.0;
+                self.canvas.clear_selection();
+                if let Some(rid) = self.sim.racks.keys().next().copied() {
+                    self.canvas.select_single_rack(rid);
+                }
+                self.canvas.cable_from = None;
+                self.canvas.power_from = None;
+                self.canvas.ping_source = None;
+                self.canvas.context_menu = None;
+                self.canvas.port_picker = None;
+                self.canvas.fit_to_topology(&self.sim);
+                self.inspector.invalidate_buffers();
+
+                if let Some(parent) = path.parent() {
+                    if parent.is_dir() {
+                        self.last_dialog_dir = Some(parent.to_path_buf());
+                    }
+                }
+                let fname = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("topology.json")
+                    .to_string();
+                self.current_file = Some(path);
+                let snap = self.sim.snapshot();
+                self.undo_stack.clear();
+                self.redo_stack.clear();
+                self.committed_snapshot = snap.clone();
+                self.saved_snapshot = snap;
+                self.sync_window_title(ctx);
+                self.canvas.set_toast(
+                    format!("Loaded {fname}"),
+                    theme::ACCENT_GREEN,
+                    now_secs,
+                );
+            }
+            Err(e) => self.canvas.set_toast(e, theme::ACCENT_RED, now_secs),
+        }
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context, now_secs: f64) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        for file in dropped {
+            if let Some(path) = file.path {
+                if path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+                {
+                    match fs::read_to_string(&path) {
+                        Ok(content) => {
+                            self.load_topology_from_content(ctx, path, &content, now_secs);
+                        }
+                        Err(e) => {
+                            self.canvas
+                                .set_toast(format!("Load failed: {e}"), theme::ACCENT_RED, now_secs);
+                        }
+                    }
+                    break;
+                }
+            }
         }
     }
 
@@ -482,16 +606,23 @@ impl PacketForgeApp {
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
         let now_secs = ctx.input(|i| i.time);
 
-        // Save & Load work globally even if an inspector field is focused
-        let (want_save, want_load, want_f1) = ctx.input_mut(|i| {
+        // Save, Save As & Load work globally even if an inspector field is focused
+        let (want_save_as, want_save, want_load, want_f1) = ctx.input_mut(|i| {
+            let save_as = i.consume_shortcut(&SHORTCUT_SAVE_AS);
+            let save = !save_as && i.consume_shortcut(&SHORTCUT_SAVE);
             (
-                i.consume_shortcut(&SHORTCUT_SAVE),
+                save_as,
+                save,
                 i.consume_shortcut(&SHORTCUT_LOAD),
                 i.key_pressed(Key::F1),
             )
         });
+        if want_save_as {
+            self.save_as_topology_dialog(ctx, now_secs);
+            return;
+        }
         if want_save {
-            self.save_topology_dialog(ctx, now_secs);
+            self.save_current_or_prompt(ctx, now_secs);
             return;
         }
         if want_load {
@@ -658,6 +789,8 @@ impl PacketForgeApp {
         if clear_new {
             self.canvas.context_menu = None;
             self.sim.clear_all();
+            self.current_file = None;
+            self.untitled_label = "Untitled";
             self.canvas.clear_selection();
             self.canvas.cable_from = None;
             self.canvas.power_from = None;
@@ -784,13 +917,27 @@ impl PacketForgeApp {
         });
     }
 
-    fn poll_file_dialog_results(&mut self, now_secs: f64) {
+    fn poll_file_dialog_results(&mut self, ctx: &egui::Context, now_secs: f64) {
         while let Ok(res) = self.dialog_rx.try_recv() {
             self.dialog_open = false;
             match res {
                 FileDialogResult::Saved(Ok(path)) => {
+                    if let Some(parent) = path.parent() {
+                        if parent.is_dir() {
+                            self.last_dialog_dir = Some(parent.to_path_buf());
+                        }
+                    }
+                    let fname = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("topology.json")
+                        .to_string();
+                    self.current_file = Some(path);
+                    self.saved_snapshot = self.sim.snapshot();
+                    self.committed_snapshot = self.saved_snapshot.clone();
+                    self.sync_window_title(ctx);
                     self.canvas.set_toast(
-                        format!("Saved topology to {}", path.display()),
+                        format!("Saved {fname}"),
                         theme::ACCENT_GREEN,
                         now_secs,
                     );
@@ -798,25 +945,9 @@ impl PacketForgeApp {
                 FileDialogResult::Saved(Err(e)) => {
                     self.canvas.set_toast(e, theme::ACCENT_RED, now_secs);
                 }
-                FileDialogResult::Loaded(Ok((path, content))) => match self.sim.import_json(&content)
-                {
-                    Ok(()) => {
-                        self.canvas.clear_selection();
-                        if let Some(rid) = self.sim.racks.keys().next().copied() {
-                            self.canvas.select_single_rack(rid);
-                        }
-                        self.canvas.cable_from = None;
-                        self.canvas.power_from = None;
-                        self.canvas.ping_source = None;
-                        self.inspector.invalidate_buffers();
-                        self.canvas.set_toast(
-                            format!("Loaded topology from {}", path.display()),
-                            theme::ACCENT_GREEN,
-                            now_secs,
-                        );
-                    }
-                    Err(e) => self.canvas.set_toast(e, theme::ACCENT_RED, now_secs),
-                },
+                FileDialogResult::Loaded(Ok((path, content))) => {
+                    self.load_topology_from_content(ctx, path, &content, now_secs);
+                }
                 FileDialogResult::Loaded(Err(e)) => {
                     self.canvas.set_toast(e, theme::ACCENT_RED, now_secs);
                 }
@@ -825,46 +956,95 @@ impl PacketForgeApp {
         }
     }
 
-    fn save_topology_dialog(&mut self, ctx: &egui::Context, now_secs: f64) {
+    /// Save immediately to the currently open `.json` file (if any), otherwise open Save As dialog.
+    fn save_current_or_prompt(&mut self, ctx: &egui::Context, now_secs: f64) {
+        if let Some(path) = self.current_file.clone() {
+            let topo_name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Packet Forge Topology");
+            match self.sim.export_json(topo_name) {
+                Ok(json) => match fs::write(&path, json) {
+                    Ok(()) => {
+                        let fname = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("topology.json")
+                            .to_string();
+                        self.saved_snapshot = self.sim.snapshot();
+                        self.committed_snapshot = self.saved_snapshot.clone();
+                        self.sync_window_title(ctx);
+                        self.canvas.set_toast(
+                            format!("Saved {fname}"),
+                            theme::ACCENT_GREEN,
+                            now_secs,
+                        );
+                    }
+                    Err(e) => {
+                        self.canvas
+                            .set_toast(format!("Save failed: {e}"), theme::ACCENT_RED, now_secs);
+                    }
+                },
+                Err(e) => self.canvas.set_toast(e, theme::ACCENT_RED, now_secs),
+            }
+        } else {
+            self.save_as_topology_dialog(ctx, now_secs);
+        }
+    }
+
+    fn save_as_topology_dialog(&mut self, ctx: &egui::Context, now_secs: f64) {
         if self.dialog_open {
             return;
         }
-        let json = match self.sim.export_json("Packet Forge Topology") {
-            Ok(j) => j,
-            Err(e) => {
-                self.canvas.set_toast(e, theme::ACCENT_RED, now_secs);
-                return;
-            }
-        };
+        let default_name = self
+            .current_file
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("topology.json")
+            .to_string();
+        let start_dir = self
+            .current_file
+            .as_deref()
+            .and_then(|p| p.parent())
+            .filter(|p| p.is_dir())
+            .map(Path::to_path_buf)
+            .or_else(|| self.last_dialog_dir.clone())
+            .or_else(default_dialog_dir);
+
+        // Snapshot current sim so we can stamp the chosen filename stem into `TopologyFile.name`
+        let sim_clone = self.sim.clone();
 
         self.dialog_open = true;
         let tx = self.dialog_tx.clone();
         let ctx_clone = ctx.clone();
+        let _ = now_secs;
 
         thread::spawn(move || {
-            let outcome = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt.block_on(async move {
-                    let handle = rfd::AsyncFileDialog::new()
-                        .set_title("Save Packet Forge Topology")
-                        .set_file_name("topology.json")
-                        .add_filter("JSON Topology", &["json"])
-                        .save_file()
-                        .await;
-                    match handle {
-                        Some(file) => {
-                            let path = file.path().to_path_buf();
-                            match fs::write(&path, json) {
+            let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                match run_save_file_dialog(start_dir.as_deref(), &default_name) {
+                    Ok(Some(mut path)) => {
+                        if path.extension().is_none() {
+                            path.set_extension("json");
+                        }
+                        let topo_name = path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Packet Forge Topology");
+                        match sim_clone.export_json(topo_name) {
+                            Ok(json) => match fs::write(&path, json) {
                                 Ok(()) => FileDialogResult::Saved(Ok(path)),
                                 Err(e) => FileDialogResult::Saved(Err(format!("Save failed: {e}"))),
-                            }
+                            },
+                            Err(e) => FileDialogResult::Saved(Err(e)),
                         }
-                        None => FileDialogResult::Cancelled,
                     }
-                }),
-                Err(e) => FileDialogResult::Saved(Err(format!("Dialog runtime error: {e}"))),
+                    Ok(None) => FileDialogResult::Cancelled,
+                    Err(e) => FileDialogResult::Saved(Err(format!("Save dialog error: {e}"))),
+                }
+            })) {
+                Ok(res) => res,
+                Err(_) => FileDialogResult::Saved(Err("Save dialog crashed unexpectedly".into())),
             };
             let _ = tx.send(outcome);
             ctx_clone.request_repaint();
@@ -876,35 +1056,32 @@ impl PacketForgeApp {
             return;
         }
         let _ = now_secs;
+        let start_dir = self
+            .current_file
+            .as_deref()
+            .and_then(|p| p.parent())
+            .filter(|p| p.is_dir())
+            .map(Path::to_path_buf)
+            .or_else(|| self.last_dialog_dir.clone())
+            .or_else(default_dialog_dir);
+
         self.dialog_open = true;
         let tx = self.dialog_tx.clone();
         let ctx_clone = ctx.clone();
 
         thread::spawn(move || {
-            let outcome = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt.block_on(async move {
-                    let handle = rfd::AsyncFileDialog::new()
-                        .set_title("Load Packet Forge Topology")
-                        .add_filter("JSON Topology", &["json"])
-                        .pick_file()
-                        .await;
-                    match handle {
-                        Some(file) => {
-                            let path = file.path().to_path_buf();
-                            match fs::read_to_string(&path) {
-                                Ok(content) => FileDialogResult::Loaded(Ok((path, content))),
-                                Err(e) => {
-                                    FileDialogResult::Loaded(Err(format!("Load failed: {e}")))
-                                }
-                            }
-                        }
-                        None => FileDialogResult::Cancelled,
-                    }
-                }),
-                Err(e) => FileDialogResult::Loaded(Err(format!("Dialog runtime error: {e}"))),
+            let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                match run_open_file_dialog(start_dir.as_deref()) {
+                    Ok(Some(path)) => match fs::read_to_string(&path) {
+                        Ok(content) => FileDialogResult::Loaded(Ok((path, content))),
+                        Err(e) => FileDialogResult::Loaded(Err(format!("Load failed: {e}"))),
+                    },
+                    Ok(None) => FileDialogResult::Cancelled,
+                    Err(e) => FileDialogResult::Loaded(Err(format!("Open dialog error: {e}"))),
+                }
+            })) {
+                Ok(res) => res,
+                Err(_) => FileDialogResult::Loaded(Err("Open dialog crashed unexpectedly".into())),
             };
             let _ = tx.send(outcome);
             ctx_clone.request_repaint();
@@ -1022,6 +1199,36 @@ impl PacketForgeApp {
                             .size(14.0)
                             .color(theme::ACCENT_CYAN),
                     );
+                    if let Some(path) = &self.current_file {
+                        let is_dirty = !self.committed_snapshot.topology_eq(&self.saved_snapshot);
+                        let fname = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("topology.json");
+                        let pill_txt = if is_dirty {
+                            format!("*{fname}")
+                        } else {
+                            fname.to_string()
+                        };
+                        egui::Frame::new()
+                            .fill(theme::BG_INPUT)
+                            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(5))
+                            .inner_margin(egui::Margin::symmetric(7, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(pill_txt)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(if is_dirty {
+                                            theme::ACCENT_AMBER
+                                        } else {
+                                            theme::TEXT_SECONDARY
+                                        }),
+                                )
+                                .on_hover_text(path.display().to_string());
+                            });
+                    }
                     ui.separator();
 
                     let play_label = if self.playing { "⏸ Pause" } else { "▶ Play" };
@@ -1194,17 +1401,28 @@ impl PacketForgeApp {
                         }
                         if ui
                             .add_enabled(!self.dialog_open, egui::Button::new("Load"))
-                            .on_hover_text("Load topology .json (Ctrl+O)")
+                            .on_hover_text("Load topology .json (Ctrl+O, or drag & drop .json)")
                             .clicked()
                         {
                             self.load_topology_dialog(ctx, now_secs);
                         }
                         if ui
-                            .add_enabled(!self.dialog_open, egui::Button::new("Save"))
-                            .on_hover_text("Save topology .json (Ctrl+S)")
+                            .add_enabled(!self.dialog_open, egui::Button::new("Save As"))
+                            .on_hover_text("Save topology to a new .json file (Ctrl+Shift+S)")
                             .clicked()
                         {
-                            self.save_topology_dialog(ctx, now_secs);
+                            self.save_as_topology_dialog(ctx, now_secs);
+                        }
+                        let save_tip = match &self.current_file {
+                            Some(p) => format!("Save to {} (Ctrl+S)", p.display()),
+                            None => "Save topology .json (Ctrl+S)".to_string(),
+                        };
+                        if ui
+                            .add_enabled(!self.dialog_open, egui::Button::new("Save"))
+                            .on_hover_text(save_tip)
+                            .clicked()
+                        {
+                            self.save_current_or_prompt(ctx, now_secs);
                         }
                         if ui
                             .button("Clear")
@@ -1212,6 +1430,8 @@ impl PacketForgeApp {
                             .clicked()
                         {
                             self.sim.clear_all();
+                            self.current_file = None;
+                            self.untitled_label = "Untitled";
                             self.canvas.clear_selection();
                             self.canvas.cable_from = None;
                             self.canvas.power_from = None;
@@ -1224,6 +1444,9 @@ impl PacketForgeApp {
                             .clicked()
                         {
                             self.sim = Simulation::with_starter_topology();
+                            self.current_file = None;
+                            self.untitled_label = "Starter Rack";
+                            self.saved_snapshot = self.sim.snapshot();
                             self.canvas.clear_selection();
                             if let Some(rid) = self.sim.racks.keys().next().copied() {
                                 self.canvas.select_single_rack(rid);
@@ -1265,7 +1488,8 @@ impl eframe::App for PacketForgeApp {
         self.advance_simulation_clock(ctx);
         self.handle_global_shortcuts(ctx);
         let now_secs = ctx.input(|i| i.time);
-        self.poll_file_dialog_results(now_secs);
+        self.poll_file_dialog_results(ctx, now_secs);
+        self.handle_dropped_files(ctx, now_secs);
 
         // 1. Top Toolbar
         self.show_top_toolbar(ctx);
@@ -1493,6 +1717,9 @@ impl eframe::App for PacketForgeApp {
 
         // 7. Auto-commit any completed topology mutation to the Undo/Redo history stack
         self.commit_history_if_changed(ctx);
+
+        // 8. Keep OS window title synced with active `.json` filename & unsaved indicator
+        self.sync_window_title(ctx);
     }
 }
 
@@ -1560,8 +1787,9 @@ impl PacketForgeApp {
                         ui,
                         "FILE & VIEWPORT",
                         &[
-                            ("Ctrl+S", "Save topology (.json)"),
-                            ("Ctrl+O", "Load topology (.json)"),
+                            ("Ctrl+S", "Save topology (or Save As if untitled)"),
+                            ("Ctrl+Shift+S", "Save topology as a new .json file"),
+                            ("Ctrl+O", "Load topology (.json) — or drag & drop file"),
                             ("Ctrl+N", "Clear canvas (undoable)"),
                             ("F or Ctrl+1", "Fit topology to screen"),
                             ("Ctrl+0 or Home", "Reset zoom (100%) & center view"),
@@ -1631,4 +1859,123 @@ fn format_clipboard_summary(verb: &str, racks: usize, devices: usize, links: usi
     } else {
         format!("{verb} {}", parts.join(", "))
     }
+}
+
+fn default_dialog_dir() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let docs = home.join("Documents");
+        if docs.is_dir() {
+            return Some(docs);
+        }
+        if home.is_dir() {
+            return Some(home);
+        }
+    }
+    std::env::current_dir().ok()
+}
+
+fn is_kde_desktop() -> bool {
+    std::env::var("XDG_CURRENT_DESKTOP")
+        .map(|v| v.to_ascii_uppercase().contains("KDE"))
+        .unwrap_or(false)
+}
+
+fn try_kdialog_save(start_dir: Option<&Path>, default_name: &str) -> Option<Result<Option<PathBuf>, String>> {
+    if !is_kde_desktop() {
+        return None;
+    }
+    let start_arg = match start_dir {
+        Some(dir) => dir.join(default_name),
+        None => PathBuf::from(default_name),
+    };
+    let output = Command::new("kdialog")
+        .arg("--title")
+        .arg("Save Packet Forge Topology")
+        .arg("--getsavefilename")
+        .arg(start_arg)
+        .arg("JSON Topology (*.json);;All Files (*)")
+        .output()
+        .ok()?;
+
+    if output.status.success() {
+        let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if chosen.is_empty() {
+            Some(Ok(None))
+        } else {
+            Some(Ok(Some(PathBuf::from(chosen))))
+        }
+    } else {
+        // Exit code 1 means user clicked Cancel in kdialog
+        Some(Ok(None))
+    }
+}
+
+fn try_kdialog_open(start_dir: Option<&Path>) -> Option<Result<Option<PathBuf>, String>> {
+    if !is_kde_desktop() {
+        return None;
+    }
+    let start_arg = start_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let output = Command::new("kdialog")
+        .arg("--title")
+        .arg("Load Packet Forge Topology")
+        .arg("--getopenfilename")
+        .arg(start_arg)
+        .arg("JSON Topology (*.json);;All Files (*)")
+        .output()
+        .ok()?;
+
+    if output.status.success() {
+        let chosen = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if chosen.is_empty() {
+            Some(Ok(None))
+        } else {
+            Some(Ok(Some(PathBuf::from(chosen))))
+        }
+    } else {
+        Some(Ok(None))
+    }
+}
+
+fn run_save_file_dialog(
+    start_dir: Option<&Path>,
+    default_name: &str,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(res) = try_kdialog_save(start_dir, default_name) {
+        return res;
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("Dialog runtime error: {e}"))?;
+    let mut dialog = rfd::AsyncFileDialog::new()
+        .set_title("Save Packet Forge Topology")
+        .set_file_name(default_name)
+        .add_filter("JSON Topology", &["json"])
+        .add_filter("All Files", &["*"]);
+    if let Some(dir) = start_dir {
+        dialog = dialog.set_directory(dir);
+    }
+    let handle = rt.block_on(dialog.save_file());
+    Ok(handle.map(|f| f.path().to_path_buf()))
+}
+
+fn run_open_file_dialog(start_dir: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    if let Some(res) = try_kdialog_open(start_dir) {
+        return res;
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("Dialog runtime error: {e}"))?;
+    let mut dialog = rfd::AsyncFileDialog::new()
+        .set_title("Load Packet Forge Topology")
+        .add_filter("JSON Topology", &["json"])
+        .add_filter("All Files", &["*"]);
+    if let Some(dir) = start_dir {
+        dialog = dialog.set_directory(dir);
+    }
+    let handle = rt.block_on(dialog.pick_file());
+    Ok(handle.map(|f| f.path().to_path_buf()))
 }

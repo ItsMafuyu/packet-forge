@@ -989,15 +989,22 @@ pub fn show_canvas(
         }
     }
 
-    // Hit testing
+    // Hit testing (nearest port wins so dense 24-port switches pick the exact jack under cursor)
     let hovered_port: Option<(NodeId, PortId, Pos2)> = pointer_pos.and_then(|mp| {
-        let hit_radius = (10.5 * state.zoom).clamp(7.0, 14.5);
+        let mut best: Option<(NodeId, PortId, Pos2, f32)> = None;
         for (&(nid, pid), &anchor) in &port_anchors {
-            if anchor.distance(mp) <= hit_radius {
-                return Some((nid, pid, anchor));
+            let dense = sim.device(nid).is_some_and(|d| d.ports.len() > 8);
+            let hit_radius = if dense {
+                (7.8 * state.zoom).clamp(5.0, 11.5)
+            } else {
+                (10.5 * state.zoom).clamp(7.0, 14.5)
+            };
+            let d = anchor.distance(mp);
+            if d <= hit_radius && best.is_none_or(|(_, _, _, bd)| d < bd) {
+                best = Some((nid, pid, anchor, d));
             }
         }
-        None
+        best.map(|(nid, pid, anchor, _)| (nid, pid, anchor))
     });
 
     let hovered_power_socket: Option<(NodeId, Pos2)> = pointer_pos.and_then(|mp| {
@@ -2219,24 +2226,26 @@ pub fn show_canvas(
                                 }
                             });
                             ui.separator();
-                            for p in &dev.ports {
-                                let connected = p.link_id.is_some();
-                                let label = if connected {
-                                    format!("{} (patched)", p.name)
-                                } else if let Some(ip) = p.ip {
-                                    format!("{} ({})", p.name, ip)
-                                } else {
-                                    format!("{} (open)", p.name)
-                                };
-                                let btn = ui.add_enabled(
-                                    !connected,
-                                    egui::Button::new(RichText::new(label).monospace().size(11.5)),
-                                );
-                                if btn.clicked() {
-                                    picked_port = Some((picker.node_id, p.id));
-                                    close_picker = true;
+                            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                                for p in &dev.ports {
+                                    let connected = p.link_id.is_some();
+                                    let label = if connected {
+                                        format!("{} (patched)", p.name)
+                                    } else if let Some(ip) = p.ip {
+                                        format!("{} ({})", p.name, ip)
+                                    } else {
+                                        format!("{} (open)", p.name)
+                                    };
+                                    let btn = ui.add_enabled(
+                                        !connected,
+                                        egui::Button::new(RichText::new(label).monospace().size(11.5)),
+                                    );
+                                    if btn.clicked() {
+                                        picked_port = Some((picker.node_id, p.id));
+                                        close_picker = true;
+                                    }
                                 }
-                            }
+                            });
                         });
                 });
         } else {
@@ -2651,7 +2660,25 @@ fn device_screen_rect(
 }
 
 /// Front-panel RJ45 port positions on the right half of a rack-mounted chassis.
+/// Supports single-row banks (up to 8 ports) and multi-row high-density switch grids (e.g. 24 ports = 3x8).
 fn rack_port_screen_pos(chassis_rect: Rect, index: usize, total: usize) -> Pos2 {
+    if total > 8 {
+        let cols = 8usize;
+        let rows = total.div_ceil(cols);
+        let row = index / cols;
+        let col = index % cols;
+        let bank_left = chassis_rect.left() + chassis_rect.width() * 0.435;
+        let bank_right = chassis_rect.right() - chassis_rect.width() * 0.035;
+        let bank_w = (bank_right - bank_left).max(1.0);
+        let x = bank_left + bank_w * ((col as f32 + 0.5) / cols as f32);
+
+        let top_pad = chassis_rect.height() * 0.14;
+        let bot_pad = chassis_rect.height() * 0.10;
+        let usable_h = (chassis_rect.height() - top_pad - bot_pad).max(1.0);
+        let y = chassis_rect.top() + top_pad + usable_h * ((row as f32 + 0.5) / rows as f32);
+        return Pos2::new(x, y);
+    }
+
     let bank_left = chassis_rect.left() + chassis_rect.width() * 0.44;
     let bank_right = chassis_rect.right() - chassis_rect.width() * 0.05;
     let bank_w = (bank_right - bank_left).max(1.0);
@@ -3539,19 +3566,27 @@ fn draw_rack_cabinet(
         theme::ACCENT_EMERALD,
     );
     if zoom >= 0.45 {
-        painter.text(
-            Pos2::new(header_rect.left() + 25.0 * zoom, header_rect.center().y),
+        let u_label = format!("{}U • 19\"", rack.u_slots);
+        let right_x = header_rect.right() - 10.0 * zoom;
+        let left_x = header_rect.left() + 25.0 * zoom;
+        let total_w = (right_x - left_x).max(8.0);
+        let u_w = draw_fitted_text(
+            painter,
+            Pos2::new(right_x, header_rect.center().y),
+            Align2::RIGHT_CENTER,
+            &u_label,
+            FontId::monospace((9.5 * zoom).clamp(4.8, 13.0)),
+            theme::TEXT_MUTED,
+            total_w * 0.42,
+        );
+        draw_fitted_text(
+            painter,
+            Pos2::new(left_x, header_rect.center().y),
             Align2::LEFT_CENTER,
             &rack.name,
-            FontId::monospace((11.5 * zoom).clamp(7.0, 16.0)),
+            FontId::monospace((11.5 * zoom).clamp(5.2, 16.0)),
             theme::TEXT_PRIMARY,
-        );
-        painter.text(
-            Pos2::new(header_rect.right() - 10.0 * zoom, header_rect.center().y),
-            Align2::RIGHT_CENTER,
-            format!("{}U • 19\"", rack.u_slots),
-            FontId::monospace((9.5 * zoom).clamp(6.0, 13.0)),
-            theme::TEXT_MUTED,
+            (total_w - u_w - 6.0 * zoom).max(8.0),
         );
     }
 
@@ -3801,7 +3836,9 @@ fn draw_rack_mounted_device(
                 }
             }
             NodeKind::Switch => "1U L2".into(),
+            NodeKind::CoreSwitch => "2U 24P".into(),
             NodeKind::PoeSwitch => "1U PoE+".into(),
+            NodeKind::PoeCoreSwitch => "2U PoE++".into(),
             NodeKind::Router => "1U L3".into(),
             NodeKind::Firewall => "1U FW".into(),
             NodeKind::Ups => {
@@ -3814,36 +3851,44 @@ fn draw_rack_mounted_device(
             NodeKind::Pdu => format!("1U PDU {}/8", outlets_used),
             _ => "1U".into(),
         };
-        painter.text(
-            Pos2::new(text_x, rect.top() + 13.0 * zoom),
+        let id_right = rect.left() + rect.width() * 0.415 - 4.0 * zoom;
+        let row_w = (id_right - text_x).max(8.0);
+        let badge_text = if !is_powered {
+            if dev.power.tripped {
+                "⚡ TRIPPED".to_string()
+            } else {
+                "⚡ NO PWR".to_string()
+            }
+        } else {
+            badge
+        };
+        let badge_w = draw_fitted_text(
+            painter,
+            Pos2::new(id_right, rect.top() + 12.5 * zoom),
+            Align2::RIGHT_CENTER,
+            &badge_text,
+            FontId::monospace((7.8 * zoom).clamp(4.4, 11.0)),
+            if !is_powered { theme::ACCENT_RED } else { accent },
+            row_w * 0.54,
+        );
+        let title_max_w = (row_w - badge_w - 5.0 * zoom).max(8.0);
+        draw_fitted_text(
+            painter,
+            Pos2::new(text_x, rect.top() + 12.5 * zoom),
             Align2::LEFT_CENTER,
             &dev.name,
-            FontId::proportional((12.0 * zoom).clamp(7.0, 16.5)),
+            FontId::proportional((11.8 * zoom).clamp(5.0, 16.5)),
             if is_powered {
                 theme::TEXT_PRIMARY
             } else {
                 theme::TEXT_MUTED
             },
-        );
-        painter.text(
-            Pos2::new(rect.left() + rect.width() * 0.40, rect.top() + 13.0 * zoom),
-            Align2::RIGHT_CENTER,
-            if !is_powered {
-                if dev.power.tripped {
-                    "⚡ TRIPPED".into()
-                } else {
-                    "⚡ NO PWR".into()
-                }
-            } else {
-                badge
-            },
-            FontId::monospace((8.0 * zoom).clamp(5.8, 11.2)),
-            if !is_powered { theme::ACCENT_RED } else { accent },
+            title_max_w,
         );
 
         let sub = if dev.kind == NodeKind::Ups {
             if dev.power.on_battery {
-                format!("ON BATTERY • {}W/{}W", dev.power.current_load_watts, dev.power.max_watts)
+                format!("BAT • {}W/{}W", dev.power.current_load_watts, dev.power.max_watts)
             } else if is_powered {
                 format!("ONLINE • {}W/{}W", dev.power.current_load_watts, dev.power.max_watts)
             } else {
@@ -3851,7 +3896,7 @@ fn draw_rack_mounted_device(
             }
         } else if dev.kind == NodeKind::Pdu {
             format!("{}W / {}W", dev.power.current_load_watts, dev.power.max_watts)
-        } else if dev.kind == NodeKind::PoeSwitch {
+        } else if matches!(dev.kind, NodeKind::PoeSwitch | NodeKind::PoeCoreSwitch) {
             format!(
                 "⚡ PoE {}/{}W • {} MACs",
                 dev.power.poe_load_watts,
@@ -3874,38 +3919,53 @@ fn draw_rack_mounted_device(
         } else if dev.kind.is_storage() {
             dev.nas_config
                 .as_ref()
-                .map(|c| format!("{} • Unconfigured", c.raid_level))
+                .map(|c| c.raid_level.clone())
                 .unwrap_or_else(|| "Unconfigured".into())
         } else {
             "Unconfigured".into()
         };
 
-        painter.text(
-            Pos2::new(text_x, rect.top() + 29.0 * zoom),
+        let sub_y = if dev.rack_units().unwrap_or(1) == 1 {
+            rect.top() + 25.5 * zoom
+        } else {
+            rect.top() + 28.0 * zoom
+        };
+        draw_fitted_text(
+            painter,
+            Pos2::new(text_x, sub_y),
             Align2::LEFT_CENTER,
-            sub,
-            FontId::monospace((9.2 * zoom).clamp(6.2, 13.0)),
+            &sub,
+            FontId::monospace((8.8 * zoom).clamp(4.4, 12.5)),
             theme::TEXT_SECONDARY,
+            row_w,
         );
 
-        // Specialized 2U front-panel hardware graphics in the lower bay!
+        // Specialized front-panel hardware graphics in the lower bay (reflecting configured drive_bays!)
+        let panel_w = row_w.max(10.0);
         match dev.kind {
             NodeKind::Nas => {
-                // Vertical hot-swap drive caddies with latch handles & green/teal activity LEDs
+                // Exact configured drive_bays (2..=16) rendered as hot-swap HDD caddies with latch & LED
                 let bays = dev
                     .nas_config
                     .as_ref()
-                    .map(|c| c.drive_bays.clamp(2, 8))
+                    .map(|c| c.drive_bays.clamp(2, 16))
                     .unwrap_or(6) as usize;
+                let rows = if bays <= 8 { 1usize } else { 2usize };
+                let cols = bays.div_ceil(rows);
                 let bay_top = rect.top() + rect.height() * 0.44;
-                let bay_h = rect.height() * 0.46;
-                let total_w = rect.width() * 0.36;
-                let gap = 3.0 * zoom;
-                let caddy_w = ((total_w - gap * (bays.saturating_sub(1)) as f32) / bays as f32)
+                let total_h = rect.height() * 0.48;
+                let gap_x = (if cols > 6 { 2.0 } else { 3.0 }) * zoom;
+                let gap_y = 2.5 * zoom;
+                let caddy_w = ((panel_w - gap_x * (cols.saturating_sub(1)) as f32) / cols as f32)
+                    .max(3.5 * zoom);
+                let caddy_h = ((total_h - gap_y * (rows.saturating_sub(1)) as f32) / rows as f32)
                     .max(6.0 * zoom);
                 for i in 0..bays {
-                    let cx = text_x + i as f32 * (caddy_w + gap);
-                    let caddy = Rect::from_min_size(Pos2::new(cx, bay_top), Vec2::new(caddy_w, bay_h));
+                    let row = i / cols;
+                    let col = i % cols;
+                    let cx = text_x + col as f32 * (caddy_w + gap_x);
+                    let cy = bay_top + row as f32 * (caddy_h + gap_y);
+                    let caddy = Rect::from_min_size(Pos2::new(cx, cy), Vec2::new(caddy_w, caddy_h));
                     painter.rect(
                         caddy,
                         CornerRadius::same(2),
@@ -3913,107 +3973,172 @@ fn draw_rack_mounted_device(
                         Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
                         StrokeKind::Middle,
                     );
-                    // Metallic hot-swap latch bar
-                    painter.line_segment(
-                        [
-                            Pos2::new(caddy.left() + 2.5 * zoom, caddy.top() + 6.0 * zoom),
-                            Pos2::new(caddy.right() - 2.5 * zoom, caddy.top() + 6.0 * zoom),
-                        ],
-                        Stroke::new(1.4_f32, theme::BORDER_STRONG),
-                    );
-                    // Individual HDD activity LED
-                    let active = (current_tick / 6 + i as u64).is_multiple_of(3);
+                    if caddy_h >= 12.0 * zoom {
+                        painter.line_segment(
+                            [
+                                Pos2::new(caddy.left() + 2.0 * zoom, caddy.top() + 4.5 * zoom),
+                                Pos2::new(caddy.right() - 2.0 * zoom, caddy.top() + 4.5 * zoom),
+                            ],
+                            Stroke::new(1.2_f32, theme::BORDER_STRONG),
+                        );
+                    }
+                    let active = is_powered && (current_tick / 6 + i as u64).is_multiple_of(3);
                     painter.circle_filled(
-                        Pos2::new(caddy.center().x, caddy.bottom() - 5.0 * zoom),
-                        1.7 * zoom,
-                        if active { theme::ACCENT_GREEN } else { accent },
+                        Pos2::new(caddy.center().x, caddy.bottom() - (3.5 * zoom).min(caddy_h * 0.3)),
+                        (1.6 * zoom).min(caddy_w * 0.25),
+                        if !is_powered {
+                            Color32::from_rgb(35, 44, 58)
+                        } else if active {
+                            theme::ACCENT_GREEN
+                        } else {
+                            accent
+                        },
                     );
                 }
             }
             NodeKind::San => {
-                // Dual-row enterprise SAN block-storage NVMe sleds (2x5) + controller LED
-                let start_y = rect.top() + rect.height() * 0.48;
-                let total_w = rect.width() * 0.36;
-                let cols = 5usize;
-                let gap = 2.5 * zoom;
-                let cell_w = ((total_w - gap * (cols - 1) as f32) / cols as f32).max(6.0 * zoom);
-                let cell_h = 15.0 * zoom;
-                for row in 0..2 {
-                    for col in 0..cols {
-                        let cx = text_x + col as f32 * (cell_w + gap);
-                        let cy = start_y + row as f32 * (cell_h + 3.0 * zoom);
-                        let sled = Rect::from_min_size(Pos2::new(cx, cy), Vec2::new(cell_w, cell_h));
-                        painter.rect(
-                            sled,
-                            CornerRadius::same(2),
-                            Color32::from_rgb(10, 16, 26),
-                            Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
-                            StrokeKind::Middle,
-                        );
-                        let hot = (current_tick / 5 + (row * cols + col) as u64).is_multiple_of(4);
-                        painter.circle_filled(
-                            Pos2::new(sled.right() - 3.2 * zoom, sled.center().y),
-                            1.5 * zoom,
-                            if hot { theme::ACCENT_CYAN } else { theme::ACCENT_GREEN },
-                        );
-                    }
+                // Exact configured drive_bays (2..=16) rendered as enterprise SAN NVMe sleds
+                let bays = dev
+                    .nas_config
+                    .as_ref()
+                    .map(|c| c.drive_bays.clamp(2, 16))
+                    .unwrap_or(12) as usize;
+                let rows = if bays <= 4 {
+                    1usize
+                } else if bays <= 10 {
+                    2usize
+                } else {
+                    3usize
+                };
+                let cols = bays.div_ceil(rows);
+                let start_y = rect.top() + rect.height() * 0.44;
+                let total_h = rect.height() * 0.48;
+                let gap = 2.2 * zoom;
+                let cell_w = ((panel_w - gap * (cols.saturating_sub(1)) as f32) / cols as f32)
+                    .max(4.0 * zoom);
+                let cell_h = ((total_h - gap * (rows.saturating_sub(1)) as f32) / rows as f32)
+                    .max(5.5 * zoom);
+                for i in 0..bays {
+                    let row = i / cols;
+                    let col = i % cols;
+                    let cx = text_x + col as f32 * (cell_w + gap);
+                    let cy = start_y + row as f32 * (cell_h + gap);
+                    let sled = Rect::from_min_size(Pos2::new(cx, cy), Vec2::new(cell_w, cell_h));
+                    painter.rect(
+                        sled,
+                        CornerRadius::same(2),
+                        Color32::from_rgb(10, 16, 26),
+                        Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                        StrokeKind::Middle,
+                    );
+                    let hot = is_powered && (current_tick / 5 + i as u64).is_multiple_of(4);
+                    painter.circle_filled(
+                        Pos2::new(sled.right() - (2.8 * zoom).min(cell_w * 0.3), sled.center().y),
+                        (1.4 * zoom).min(cell_h * 0.28),
+                        if !is_powered {
+                            Color32::from_rgb(35, 44, 58)
+                        } else if hot {
+                            theme::ACCENT_CYAN
+                        } else {
+                            theme::ACCENT_GREEN
+                        },
+                    );
                 }
             }
             NodeKind::ObjectStorage => {
-                // 1U Object storage node: 4 compact front NVMe sleds along bottom edge
-                let y = rect.bottom() - 10.0 * zoom;
-                for i in 0..4 {
-                    let sx = text_x + i as f32 * 25.0 * zoom;
-                    let sled = Rect::from_min_size(Pos2::new(sx, y), Vec2::new(21.0 * zoom, 6.0 * zoom));
+                // 1U Object storage node: exact configured drive_bays (2..=16) as compact front NVMe sleds
+                let bays = dev
+                    .nas_config
+                    .as_ref()
+                    .map(|c| c.drive_bays.clamp(2, 16))
+                    .unwrap_or(4) as usize;
+                let rows = if bays <= 8 { 1usize } else { 2usize };
+                let cols = bays.div_ceil(rows);
+                let gap_x = (if cols > 6 { 1.8 } else { 2.5 }) * zoom;
+                let gap_y = 1.6 * zoom;
+                let total_h = if rows == 1 { 6.0 * zoom } else { 10.5 * zoom };
+                let start_y = rect.bottom() - total_h - 3.5 * zoom;
+                let sled_w = ((panel_w - gap_x * (cols.saturating_sub(1)) as f32) / cols as f32)
+                    .max(3.5 * zoom);
+                let sled_h = ((total_h - gap_y * (rows.saturating_sub(1)) as f32) / rows as f32)
+                    .max(3.5 * zoom);
+                for i in 0..bays {
+                    let row = i / cols;
+                    let col = i % cols;
+                    let sx = text_x + col as f32 * (sled_w + gap_x);
+                    let sy = start_y + row as f32 * (sled_h + gap_y);
+                    let sled = Rect::from_min_size(Pos2::new(sx, sy), Vec2::new(sled_w, sled_h));
                     painter.rect(
                         sled,
                         CornerRadius::same(1),
                         Color32::from_rgb(10, 16, 26),
-                        Stroke::new(1.0_f32, accent),
+                        Stroke::new(1.0_f32, if is_powered { accent } else { theme::BORDER_SUBTLE }),
                         StrokeKind::Middle,
                     );
                 }
             }
             NodeKind::DiskShelf => {
-                // Ultra-dense 3x4 JBOD expansion drive matrix
+                // Exact configured drive_bays (2..=16) rendered in an auto-balanced JBOD drive matrix
+                let bays = dev
+                    .nas_config
+                    .as_ref()
+                    .map(|c| c.drive_bays.clamp(2, 16))
+                    .unwrap_or(12) as usize;
+                let rows = if bays <= 4 {
+                    1usize
+                } else if bays <= 8 {
+                    2usize
+                } else if bays <= 12 {
+                    3usize
+                } else {
+                    4usize
+                };
+                let cols = bays.div_ceil(rows);
                 let start_y = rect.top() + rect.height() * 0.44;
-                let total_w = rect.width() * 0.36;
-                let cols = 4usize;
-                let gap = 2.5 * zoom;
-                let cell_w = ((total_w - gap * (cols - 1) as f32) / cols as f32).max(6.0 * zoom);
-                let cell_h = 11.5 * zoom;
-                for row in 0..3 {
-                    for col in 0..cols {
-                        let cx = text_x + col as f32 * (cell_w + gap);
-                        let cy = start_y + row as f32 * (cell_h + 2.5 * zoom);
-                        let bay = Rect::from_min_size(Pos2::new(cx, cy), Vec2::new(cell_w, cell_h));
-                        painter.rect(
-                            bay,
-                            CornerRadius::same(1),
-                            Color32::from_rgb(10, 15, 24),
-                            Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
-                            StrokeKind::Middle,
-                        );
-                        let led = if (current_tick / 8 + (row * 4 + col) as u64).is_multiple_of(5) {
-                            theme::ACCENT_AMBER
-                        } else {
-                            theme::ACCENT_GREEN
-                        };
-                        painter.circle_filled(
-                            Pos2::new(bay.left() + 3.5 * zoom, bay.center().y),
-                            1.3 * zoom,
-                            led,
-                        );
-                    }
+                let total_h = rect.height() * 0.48;
+                let gap = 2.2 * zoom;
+                let cell_w = ((panel_w - gap * (cols.saturating_sub(1)) as f32) / cols as f32)
+                    .max(4.0 * zoom);
+                let cell_h = ((total_h - gap * (rows.saturating_sub(1)) as f32) / rows as f32)
+                    .max(5.0 * zoom);
+                for i in 0..bays {
+                    let row = i / cols;
+                    let col = i % cols;
+                    let cx = text_x + col as f32 * (cell_w + gap);
+                    let cy = start_y + row as f32 * (cell_h + gap);
+                    let bay = Rect::from_min_size(Pos2::new(cx, cy), Vec2::new(cell_w, cell_h));
+                    painter.rect(
+                        bay,
+                        CornerRadius::same(1),
+                        Color32::from_rgb(10, 15, 24),
+                        Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                        StrokeKind::Middle,
+                    );
+                    let led = if !is_powered {
+                        Color32::from_rgb(35, 44, 58)
+                    } else if (current_tick / 8 + i as u64).is_multiple_of(5) {
+                        theme::ACCENT_AMBER
+                    } else {
+                        theme::ACCENT_GREEN
+                    };
+                    painter.circle_filled(
+                        Pos2::new(bay.left() + (3.2 * zoom).min(cell_w * 0.3), bay.center().y),
+                        (1.3 * zoom).min(cell_h * 0.28),
+                        led,
+                    );
                 }
             }
             NodeKind::BackupAppliance => {
-                // 2U LTO Tape Library: magazine slot + dual spinning tape reels!
-                let bay_y = rect.top() + rect.height() * 0.48;
-                let mag = Rect::from_min_size(
-                    Pos2::new(text_x, bay_y),
-                    Vec2::new(44.0 * zoom, 32.0 * zoom),
-                );
+                // 2U LTO Tape Library: magazine showing exact configured tape cartridge slots + dual tape reels!
+                let bays = dev
+                    .nas_config
+                    .as_ref()
+                    .map(|c| c.drive_bays.clamp(2, 16))
+                    .unwrap_or(8) as usize;
+                let bay_y = rect.top() + rect.height() * 0.44;
+                let mag_h = rect.height() * 0.47;
+                let mag_w = (panel_w * 0.50).max(28.0 * zoom);
+                let mag = Rect::from_min_size(Pos2::new(text_x, bay_y), Vec2::new(mag_w, mag_h));
                 painter.rect(
                     mag,
                     CornerRadius::same(3),
@@ -4021,28 +4146,95 @@ fn draw_rack_mounted_device(
                     Stroke::new(1.1_f32, accent),
                     StrokeKind::Middle,
                 );
-                // Tape slot slit inside magazine
-                painter.line_segment(
-                    [
-                        Pos2::new(mag.left() + 6.0 * zoom, mag.center().y),
-                        Pos2::new(mag.right() - 6.0 * zoom, mag.center().y),
-                    ],
-                    Stroke::new(2.0 * zoom, theme::BORDER_STRONG),
-                );
+                // Render exact `bays` tape cartridge slots inside the magazine
+                let cols = if bays <= 8 { 1usize } else { 2usize };
+                let rows = bays.div_ceil(cols);
+                let pad = 3.0 * zoom;
+                let gap = 1.6 * zoom;
+                let inner_w = (mag_w - pad * 2.0).max(4.0);
+                let inner_h = (mag_h - pad * 2.0).max(4.0);
+                let slot_w = ((inner_w - gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(2.0);
+                let slot_h = ((inner_h - gap * (rows.saturating_sub(1)) as f32) / rows as f32).max(1.8);
+                for i in 0..bays {
+                    let row = i / cols;
+                    let col = i % cols;
+                    let sx = mag.left() + pad + col as f32 * (slot_w + gap);
+                    let sy = mag.top() + pad + row as f32 * (slot_h + gap);
+                    let cart = Rect::from_min_size(Pos2::new(sx, sy), Vec2::new(slot_w, slot_h));
+                    painter.rect_filled(
+                        cart,
+                        CornerRadius::same(1),
+                        if is_powered {
+                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 120)
+                        } else {
+                            Color32::from_rgb(35, 44, 58)
+                        },
+                    );
+                }
                 // Dual tape reels beside magazine
-                let reel_y = bay_y + 16.0 * zoom;
-                let reel_r = 10.0 * zoom;
-                let r1 = Pos2::new(text_x + 64.0 * zoom, reel_y);
-                let r2 = Pos2::new(text_x + 92.0 * zoom, reel_y);
-                let rs = Stroke::new(1.5 * zoom, accent);
+                let reels_left = mag.right() + 6.0 * zoom;
+                let reels_w = (text_x + panel_w - reels_left).max(16.0 * zoom);
+                let reel_y = bay_y + mag_h * 0.5;
+                let reel_r = (reels_w * 0.21).min(mag_h * 0.36).max(3.5 * zoom);
+                let r1 = Pos2::new(reels_left + reels_w * 0.26, reel_y);
+                let r2 = Pos2::new(reels_left + reels_w * 0.74, reel_y);
+                let rs = Stroke::new(1.4 * zoom, accent);
                 painter.circle(r1, reel_r, Color32::from_rgb(10, 15, 24), rs);
                 painter.circle(r2, reel_r, Color32::from_rgb(10, 15, 24), rs);
-                painter.circle_filled(r1, 2.5 * zoom, accent);
-                painter.circle_filled(r2, 2.5 * zoom, accent);
+                painter.circle_filled(r1, (2.2 * zoom).min(reel_r * 0.35), accent);
+                painter.circle_filled(r2, (2.2 * zoom).min(reel_r * 0.35), accent);
                 painter.line_segment(
                     [r1 + Vec2::new(0.0, -reel_r), r2 + Vec2::new(0.0, -reel_r)],
-                    Stroke::new(1.2 * zoom, theme::TEXT_SECONDARY),
+                    Stroke::new(1.1 * zoom, theme::TEXT_SECONDARY),
                 );
+            }
+            NodeKind::CoreSwitch | NodeKind::PoeCoreSwitch => {
+                // 2U 24-port switch identity panel: live 3x8 port link-status mini-map + PoE load bar
+                let start_y = rect.top() + rect.height() * 0.45;
+                let map_h = if dev.kind == NodeKind::PoeCoreSwitch {
+                    rect.height() * 0.30
+                } else {
+                    rect.height() * 0.42
+                };
+                let cols = 8usize;
+                let rows = 3usize;
+                let gap = 2.2 * zoom;
+                let cell_w = ((panel_w - gap * (cols - 1) as f32) / cols as f32).max(3.0 * zoom);
+                let cell_h = ((map_h - gap * (rows - 1) as f32) / rows as f32).max(3.0 * zoom);
+                for (i, p) in dev.ports.iter().take(24).enumerate() {
+                    let row = i / cols;
+                    let col = i % cols;
+                    let cx = text_x + col as f32 * (cell_w + gap);
+                    let cy = start_y + row as f32 * (cell_h + gap);
+                    let tile = Rect::from_min_size(Pos2::new(cx, cy), Vec2::new(cell_w, cell_h));
+                    let col_fill = if !is_powered {
+                        Color32::from_rgb(24, 30, 42)
+                    } else if p.last_activity_tick.is_some_and(|t| current_tick.saturating_sub(t) <= 10) {
+                        theme::ACCENT_CYAN
+                    } else if p.link_id.is_some() {
+                        theme::ACCENT_GREEN
+                    } else {
+                        Color32::from_rgb(28, 39, 58)
+                    };
+                    painter.rect_filled(tile, CornerRadius::same(1), col_fill);
+                }
+                if dev.kind == NodeKind::PoeCoreSwitch {
+                    let bar_y = rect.bottom() - 12.0 * zoom;
+                    let bar_bg = Rect::from_min_size(Pos2::new(text_x, bar_y), Vec2::new(panel_w, 6.0 * zoom));
+                    painter.rect_filled(bar_bg, CornerRadius::same(2), Color32::from_rgb(20, 28, 44));
+                    let frac = if dev.power.poe_budget_watts > 0 {
+                        (dev.power.poe_load_watts as f32 / dev.power.poe_budget_watts as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    if is_powered && frac > 0.0 {
+                        painter.rect_filled(
+                            Rect::from_min_size(bar_bg.min, Vec2::new(bar_bg.width() * frac, bar_bg.height())),
+                            CornerRadius::same(2),
+                            theme::ACCENT_POWER_LIVE,
+                        );
+                    }
+                }
             }
             NodeKind::Ups => {
                 // 2U Rack UPS: illuminated LCD battery charge & load meter
@@ -4191,9 +4383,22 @@ fn draw_rack_mounted_device(
         Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
     );
 
-    // Physical RJ45 Front-Panel Port Bank
-    let jack_w = (16.5 * zoom).clamp(9.0, 24.0);
-    let jack_h = (13.5 * zoom).clamp(8.0, 20.0);
+    // Physical RJ45 Front-Panel Port Bank (scales cleanly for 1-row standard gear & 3x8 24-port switches)
+    let is_dense = dev.ports.len() > 8;
+    let jack_w = if is_dense {
+        (12.2 * zoom).clamp(6.0, 18.0)
+    } else {
+        (16.5 * zoom).clamp(9.0, 24.0)
+    };
+    let jack_h = if is_dense {
+        (9.6 * zoom).clamp(5.0, 14.5)
+    } else {
+        (13.5 * zoom).clamp(8.0, 20.0)
+    };
+    let bank_cols = if is_dense { 8usize } else { dev.ports.len().max(1) };
+    let bank_w = (rect.width() * if is_dense { 0.53 } else { 0.51 }).max(1.0);
+    let slot_w = bank_w / bank_cols as f32;
+
     for (idx, p) in dev.ports.iter().enumerate() {
         let pos = rack_port_screen_pos(rect, idx, dev.ports.len());
         let is_port_hovered = hovered_port == Some(p.id);
@@ -4233,34 +4438,55 @@ fn draw_rack_mounted_device(
 
         // RJ45 top latch cutout hint
         let latch = Rect::from_center_size(
-            Pos2::new(pos.x, jack_rect.top() + 2.0 * zoom),
-            Vec2::new(jack_w * 0.42, 2.5 * zoom),
+            Pos2::new(pos.x, jack_rect.top() + (1.8 * zoom).min(jack_h * 0.25)),
+            Vec2::new(jack_w * 0.42, (2.2 * zoom).min(jack_h * 0.25)),
         );
         painter.rect_filled(latch, CornerRadius::ZERO, Color32::from_rgb(24, 34, 52));
 
         // Link/Activity LED directly above the RJ45 jack
-        let led_pos = Pos2::new(pos.x, jack_rect.top() - 4.8 * zoom);
+        let led_off = if is_dense { 3.0 * zoom } else { 4.8 * zoom };
+        let led_r = if is_dense {
+            (1.7 * zoom).clamp(1.1, 2.8)
+        } else {
+            (2.4 * zoom).clamp(1.6, 3.8)
+        };
+        let led_pos = Pos2::new(pos.x, jack_rect.top() - led_off);
         if recently_active {
             painter.circle_filled(
                 led_pos,
-                5.5 * zoom,
+                led_r * 2.1,
                 Color32::from_rgba_unmultiplied(led_color.r(), led_color.g(), led_color.b(), 85),
             );
         }
-        painter.circle_filled(led_pos, (2.4 * zoom).clamp(1.6, 3.8), led_color);
+        painter.circle_filled(led_pos, led_r, led_color);
 
-        // Port label directly beneath the RJ45 jack
-        if zoom >= 0.65 {
-            painter.text(
-                Pos2::new(pos.x, jack_rect.bottom() + 7.0 * zoom),
+        // Port label directly beneath the RJ45 jack (compact port # on 24P switches, full name on <=8P)
+        if zoom >= 0.58 && slot_w >= 11.0 {
+            let lbl_owned;
+            let lbl: &str = if is_dense {
+                lbl_owned = format!("{}", idx + 1);
+                &lbl_owned
+            } else {
+                &p.name
+            };
+            let lbl_y = jack_rect.bottom() + if is_dense { 4.5 * zoom } else { 6.5 * zoom };
+            let font_sz = if is_dense {
+                (6.6 * zoom).clamp(4.2, 9.2)
+            } else {
+                (7.2 * zoom).clamp(4.4, 10.5)
+            };
+            draw_fitted_text(
+                painter,
+                Pos2::new(pos.x, lbl_y),
                 Align2::CENTER_CENTER,
-                &p.name,
-                FontId::monospace((7.6 * zoom).clamp(5.8, 10.5)),
+                lbl,
+                FontId::monospace(font_sz),
                 if is_port_hovered {
                     Color32::WHITE
                 } else {
                     theme::TEXT_MUTED
                 },
+                (slot_w - 2.5 * zoom).max(5.0),
             );
         }
     }
@@ -4549,26 +4775,31 @@ fn draw_floor_device_card(
         } else {
             ("NO PoE".into(), theme::ACCENT_RED)
         };
-        painter.text(
+        draw_fitted_text(
+            painter,
             Pos2::new(rect.right() - 6.0 * zoom, rect.top() + 12.0 * zoom),
             Align2::RIGHT_CENTER,
-            tag,
-            FontId::monospace((8.0 * zoom).clamp(6.0, 11.0)),
+            &tag,
+            FontId::monospace((8.0 * zoom).clamp(4.6, 11.0)),
             col,
+            (rect.width() * 0.42).max(10.0),
         );
     }
 
     if zoom >= 0.45 {
-        painter.text(
+        let card_text_w = (rect.width() - 12.0 * zoom).max(10.0);
+        draw_fitted_text(
+            painter,
             Pos2::new(rect.center().x, rect.top() + rect.height() * 0.65),
             Align2::CENTER_CENTER,
             &dev.name,
-            FontId::proportional((12.5 * zoom).clamp(7.5, 18.0)),
+            FontId::proportional((12.2 * zoom).clamp(5.0, 18.0)),
             if is_powered {
                 theme::TEXT_PRIMARY
             } else {
                 theme::TEXT_MUTED
             },
+            card_text_w,
         );
         let subtitle = if dev.kind == NodeKind::PowerSource {
             if dev.power.tripped {
@@ -4600,16 +4831,18 @@ fn draw_floor_device_card(
                         .to_string()
                 })
         };
-        painter.text(
+        draw_fitted_text(
+            painter,
             Pos2::new(rect.center().x, rect.top() + rect.height() * 0.81),
             Align2::CENTER_CENTER,
-            subtitle,
-            FontId::monospace((9.5 * zoom).clamp(6.2, 13.5)),
+            &subtitle,
+            FontId::monospace((9.2 * zoom).clamp(4.4, 13.5)),
             if !is_powered {
                 theme::ACCENT_RED
             } else {
                 theme::TEXT_SECONDARY
             },
+            card_text_w,
         );
     }
 
@@ -4649,13 +4882,16 @@ fn draw_floor_device_card(
             painter.circle_stroke(pos, port_r + 2.5, Stroke::new(1.5_f32, Color32::WHITE));
         }
 
-        if zoom >= 0.8 {
-            painter.text(
+        let floor_slot_w = (rect.width() * 0.80) / dev.ports.len().max(1) as f32;
+        if zoom >= 0.72 && floor_slot_w >= 14.0 {
+            draw_fitted_text(
+                painter,
                 pos + Vec2::new(0.0, 11.0 * zoom),
                 Align2::CENTER_CENTER,
                 &p.name,
-                FontId::monospace((8.2 * zoom).clamp(6.5, 11.0)),
+                FontId::monospace((8.0 * zoom).clamp(4.6, 11.0)),
                 theme::TEXT_MUTED,
+                (floor_slot_w - 3.0 * zoom).max(8.0),
             );
         }
     }
@@ -4889,6 +5125,64 @@ fn draw_pill_label(painter: &egui::Painter, center: Pos2, text: &str, border_col
         StrokeKind::Middle,
     );
     painter.galley(r.center() - galley.size() * 0.5, galley, Color32::WHITE);
+}
+
+/// Draw single-line text strictly within `max_width` pixels by gently scaling font size down
+/// first and ellipsizing with `…` if still wider. Returns the rendered width in screen pixels.
+fn draw_fitted_text(
+    painter: &egui::Painter,
+    anchor: Pos2,
+    align: Align2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) -> f32 {
+    if text.is_empty() || max_width <= 2.0 {
+        return 0.0;
+    }
+
+    let mut chosen_font = font.clone();
+    let mut galley = painter.layout_no_wrap(text.to_string(), chosen_font.clone(), color);
+
+    if galley.size().x > max_width {
+        let ratio = (max_width / galley.size().x).clamp(0.76, 1.0);
+        let scaled_size = (font.size * ratio).max(4.2);
+        if (scaled_size - chosen_font.size).abs() > 0.05 {
+            chosen_font.size = scaled_size;
+            galley = painter.layout_no_wrap(text.to_string(), chosen_font.clone(), color);
+        }
+    }
+
+    if galley.size().x > max_width {
+        let chars: Vec<char> = text.chars().collect();
+        let mut lo = 0usize;
+        let mut hi = chars.len();
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            let mut cand: String = chars[..mid].iter().collect();
+            cand.push('…');
+            let g = painter.layout_no_wrap(cand, chosen_font.clone(), color);
+            if g.size().x <= max_width {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let truncated = if lo == 0 {
+            "…".to_string()
+        } else {
+            let mut s: String = chars[..lo].iter().collect();
+            s.push('…');
+            s
+        };
+        galley = painter.layout_no_wrap(truncated, chosen_font, color);
+    }
+
+    let size = galley.size();
+    let pos = align.anchor_size(anchor, size).min;
+    painter.galley(pos, galley, color);
+    size.x
 }
 
 fn point_to_segment_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {

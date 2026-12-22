@@ -68,6 +68,7 @@ pub fn device_accent(kind: NodeKind) -> Color32 {
         NodeKind::DiskShelf => Color32::from_rgb(56, 189, 248),
         NodeKind::BackupAppliance => Color32::from_rgb(251, 146, 60),
         NodeKind::Switch => ACCENT_EMERALD,
+        NodeKind::CoreSwitch => Color32::from_rgb(34, 197, 94),
         NodeKind::Router => ACCENT_AMBER,
         NodeKind::Firewall => ACCENT_ROSE,
         NodeKind::Cloud => Color32::from_rgb(96, 165, 250),
@@ -76,6 +77,7 @@ pub fn device_accent(kind: NodeKind) -> Color32 {
         NodeKind::Pdu => Color32::from_rgb(249, 115, 22),
         // PoE Sourcing (PSE)
         NodeKind::PoeSwitch => Color32::from_rgb(16, 185, 129),
+        NodeKind::PoeCoreSwitch => Color32::from_rgb(20, 184, 166),
         NodeKind::PoeInjector => Color32::from_rgb(245, 158, 11),
         // PoE Wireless
         NodeKind::WifiAp => Color32::from_rgb(56, 189, 248),

@@ -15,6 +15,7 @@ pub enum NodeKind {
     DiskShelf,
     BackupAppliance,
     Switch,
+    CoreSwitch,
     Router,
     Firewall,
     Cloud,
@@ -23,6 +24,7 @@ pub enum NodeKind {
     Pdu,
     // PoE Power Sourcing Equipment (PSE)
     PoeSwitch,
+    PoeCoreSwitch,
     PoeInjector,
     // PoE Wireless
     WifiAp,
@@ -52,6 +54,7 @@ impl NodeKind {
             NodeKind::DiskShelf => "JBOD Disk Shelf",
             NodeKind::BackupAppliance => "Backup / Tape Library",
             NodeKind::Switch => "Switch",
+            NodeKind::CoreSwitch => "24-Port Switch",
             NodeKind::Router => "Router",
             NodeKind::Firewall => "Firewall",
             NodeKind::Cloud => "Internet / Cloud",
@@ -59,6 +62,7 @@ impl NodeKind {
             NodeKind::Ups => "Rack UPS (Battery)",
             NodeKind::Pdu => "Rack PDU (8-Outlet)",
             NodeKind::PoeSwitch => "PoE+ Switch",
+            NodeKind::PoeCoreSwitch => "24-Port PoE++ Switch",
             NodeKind::PoeInjector => "PoE++ Injector",
             NodeKind::WifiAp => "Wi-Fi 6 Access Point",
             NodeKind::WirelessBridge => "PtP Wireless Bridge",
@@ -84,6 +88,7 @@ impl NodeKind {
             NodeKind::DiskShelf => "JBOD",
             NodeKind::BackupAppliance => "BKP",
             NodeKind::Switch => "SW",
+            NodeKind::CoreSwitch => "CSW",
             NodeKind::Router => "RTR",
             NodeKind::Firewall => "FW",
             NodeKind::Cloud => "CLOUD",
@@ -91,6 +96,7 @@ impl NodeKind {
             NodeKind::Ups => "UPS",
             NodeKind::Pdu => "PDU",
             NodeKind::PoeSwitch => "POE-SW",
+            NodeKind::PoeCoreSwitch => "POE24",
             NodeKind::PoeInjector => "POE-INJ",
             NodeKind::WifiAp => "AP",
             NodeKind::WirelessBridge => "BRIDGE",
@@ -108,12 +114,19 @@ impl NodeKind {
     pub fn is_layer2_switch(self) -> bool {
         matches!(
             self,
-            NodeKind::Switch | NodeKind::PoeSwitch | NodeKind::PoeInjector
+            NodeKind::Switch
+                | NodeKind::CoreSwitch
+                | NodeKind::PoeSwitch
+                | NodeKind::PoeCoreSwitch
+                | NodeKind::PoeInjector
         )
     }
 
     pub fn is_poe_pse(self) -> bool {
-        matches!(self, NodeKind::PoeSwitch | NodeKind::PoeInjector)
+        matches!(
+            self,
+            NodeKind::PoeSwitch | NodeKind::PoeCoreSwitch | NodeKind::PoeInjector
+        )
     }
 
     pub fn is_poe_pd(self) -> bool {
@@ -135,6 +148,7 @@ impl NodeKind {
     pub fn poe_standard_label(self) -> Option<&'static str> {
         match self {
             NodeKind::PoeSwitch => Some("802.3at/bt PSE"),
+            NodeKind::PoeCoreSwitch => Some("802.3bt High-Power PSE"),
             NodeKind::PoeInjector => Some("802.3bt PSE"),
             NodeKind::IpCamera
             | NodeKind::VoipPhone
@@ -152,7 +166,7 @@ impl NodeKind {
 
     pub fn port_supplies_poe(self, port_name: &str) -> bool {
         match self {
-            NodeKind::PoeSwitch => true,
+            NodeKind::PoeSwitch | NodeKind::PoeCoreSwitch => true,
             NodeKind::PoeInjector => port_name == "poe0",
             _ => false,
         }
@@ -211,6 +225,8 @@ impl NodeKind {
             | NodeKind::ObjectStorage
             | NodeKind::Pdu => Some(1),
             NodeKind::Server
+            | NodeKind::CoreSwitch
+            | NodeKind::PoeCoreSwitch
             | NodeKind::Nas
             | NodeKind::San
             | NodeKind::DiskShelf
@@ -250,6 +266,11 @@ impl NodeKind {
             NodeKind::Switch | NodeKind::PoeSwitch => {
                 &["fa0/1", "fa0/2", "fa0/3", "fa0/4", "fa0/5", "fa0/6"]
             }
+            NodeKind::CoreSwitch | NodeKind::PoeCoreSwitch => &[
+                "gi0/1", "gi0/2", "gi0/3", "gi0/4", "gi0/5", "gi0/6", "gi0/7", "gi0/8", "gi0/9",
+                "gi0/10", "gi0/11", "gi0/12", "gi0/13", "gi0/14", "gi0/15", "gi0/16", "gi0/17",
+                "gi0/18", "gi0/19", "gi0/20", "gi0/21", "gi0/22", "gi0/23", "gi0/24",
+            ],
             NodeKind::PoeInjector => &["data0", "poe0"],
             NodeKind::Router => &["eth0", "eth1", "eth2", "eth3"],
             NodeKind::Firewall => &["wan0", "lan0", "dmz0"],
@@ -496,6 +517,7 @@ impl PowerState {
         };
         let poe_budget_watts = match kind {
             NodeKind::PoeSwitch => 180,
+            NodeKind::PoeCoreSwitch => 740,
             NodeKind::PoeInjector => 60,
             _ => 0,
         };
@@ -580,7 +602,9 @@ impl Device {
             NodeKind::Pc => 150,
             NodeKind::Laptop => 65,
             NodeKind::Switch => 45,
+            NodeKind::CoreSwitch => 95,
             NodeKind::PoeSwitch => 55,
+            NodeKind::PoeCoreSwitch => 115,
             NodeKind::PoeInjector => 10,
             NodeKind::Router => 35,
             NodeKind::Firewall => 50,
