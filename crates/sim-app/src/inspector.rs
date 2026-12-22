@@ -602,8 +602,30 @@ impl InspectorState {
                 );
                 ui.add_space(8.0);
 
+                let poe_info = sim.link_poe_watts(link_id).map(|(pse, pd, w)| {
+                    let pse_name = sim.device(pse).map(|d| d.name.clone()).unwrap_or_default();
+                    let pd_name = sim.device(pd).map(|d| d.name.clone()).unwrap_or_default();
+                    (pse_name, pd_name, w)
+                });
+                if let Some((pse_name, pd_name, w)) = poe_info {
+                    ui.label(
+                        RichText::new(format!("⚡ Active PoE: {w}W ({pse_name} → {pd_name})"))
+                            .monospace()
+                            .strong()
+                            .size(11.0)
+                            .color(theme::ACCENT_POWER_LIVE),
+                    );
+                    ui.add_space(4.0);
+                }
+
+                let mut carrier_toggled = false;
                 if let Some(l) = sim.links.get_mut(&link_id) {
-                    ui.checkbox(&mut l.up, "Patch Cable Connected (Carrier Up)");
+                    if ui
+                        .checkbox(&mut l.up, "Patch Cable Connected (Carrier Up)")
+                        .changed()
+                    {
+                        carrier_toggled = true;
+                    }
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new("Cable Type (Color-Coded):")
@@ -662,6 +684,9 @@ impl InspectorState {
                     .clicked()
                 {
                     action = InspectorAction::DeleteLink(link_id);
+                }
+                if carrier_toggled {
+                    sim.recompute_power_grid(false);
                 }
             });
 
@@ -969,6 +994,10 @@ impl InspectorState {
                     section_frame(ui, "POWER & ELECTRICAL", |ui| {
                         let (
                             is_powered,
+                            powered_via_poe,
+                            poe_source_node,
+                            poe_load_w,
+                            poe_budget_w,
                             on_battery,
                             tripped,
                             load_w,
@@ -980,6 +1009,10 @@ impl InspectorState {
                             let d = &sim.devices[&node_id];
                             (
                                 d.is_powered(),
+                                d.power.powered_via_poe,
+                                d.power.poe_source_node,
+                                d.power.poe_load_watts,
+                                d.power.poe_budget_watts,
                                 d.power.on_battery,
                                 d.power.tripped,
                                 d.power.current_load_watts,
@@ -998,9 +1031,24 @@ impl InspectorState {
                                     format!("ON BATTERY ({bat_pct:.0}% • {load_w}W)"),
                                     theme::ACCENT_POWER_BATTERY,
                                 )
+                            } else if powered_via_poe {
+                                let std_lbl = kind.poe_standard_label().unwrap_or("PoE");
+                                (
+                                    format!("POWERED VIA {std_lbl} ({own_w}W)"),
+                                    theme::ACCENT_POWER_LIVE,
+                                )
                             } else if is_powered {
-                                let w = if kind.can_supply_power() { load_w } else { own_w };
-                                (format!("POWERED ({w}W)"), theme::ACCENT_GREEN)
+                                if kind.is_poe_pse() && poe_load_w > 0 {
+                                    (
+                                        format!("POWERED ({load_w}W = {own_w}W + {poe_load_w}W PoE)"),
+                                        theme::ACCENT_GREEN,
+                                    )
+                                } else {
+                                    let w = if kind.can_supply_power() { load_w } else { own_w };
+                                    (format!("POWERED ({w}W)"), theme::ACCENT_GREEN)
+                                }
+                            } else if kind.is_poe_pd() {
+                                ("NO PoE POWER (OFF)".into(), theme::ACCENT_RED)
                             } else {
                                 ("NO POWER (OFF)".into(), theme::ACCENT_RED)
                             };
@@ -1027,6 +1075,100 @@ impl InspectorState {
                                 recompute_power = true;
                             }
                         });
+
+                        // PoE Powered Device (PD) feed status
+                        if kind.is_poe_pd() {
+                            let std_lbl = kind.poe_standard_label().unwrap_or("PoE");
+                            if let Some(pse_id) = poe_source_node {
+                                let pse_name = sim
+                                    .device(pse_id)
+                                    .map(|d| d.name.clone())
+                                    .unwrap_or_else(|| "PSE".into());
+                                ui.label(
+                                    RichText::new(format!(
+                                        "PoE Feed: ⚡ {pse_name} ({std_lbl} • {own_w}W)"
+                                    ))
+                                    .size(11.0)
+                                    .color(theme::ACCENT_POWER_LIVE),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "PoE Feed: Unpowered ({std_lbl} • needs {own_w}W via Ethernet from a PoE+ Switch or PoE++ Injector)"
+                                    ))
+                                    .size(10.5)
+                                    .color(theme::ACCENT_AMBER),
+                                );
+                            }
+                        }
+
+                        // PoE Power Sourcing Equipment (PSE) budget & connected PDs
+                        if kind.is_poe_pse() {
+                            ui.add_space(4.0);
+                            let budget = poe_budget_w.max(1);
+                            let frac = (poe_load_w as f32 / budget as f32).clamp(0.0, 1.0);
+                            let bar_col = if frac > 0.92 {
+                                theme::ACCENT_RED
+                            } else if frac > 0.75 {
+                                theme::ACCENT_AMBER
+                            } else {
+                                theme::ACCENT_POWER_LIVE
+                            };
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .text(format!("PoE Output: {poe_load_w}W / {poe_budget_w}W"))
+                                    .fill(bar_col),
+                            );
+                            if let Some(d) = sim.device_mut(node_id) {
+                                let range = if kind == NodeKind::PoeSwitch {
+                                    30..=740
+                                } else {
+                                    15..=90
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("PoE Budget:").size(11.0));
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(&mut d.power.poe_budget_watts, range)
+                                                .suffix(" W"),
+                                        )
+                                        .changed()
+                                    {
+                                        recompute_power = true;
+                                    }
+                                });
+                            }
+                            let powered_pds: Vec<(String, u32)> = sim
+                                .devices
+                                .values()
+                                .filter(|d| d.power.poe_source_node == Some(node_id))
+                                .map(|d| (d.name.clone(), d.power_draw_watts()))
+                                .collect();
+                            if !powered_pds.is_empty() {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Active PoE Devices ({}):",
+                                        powered_pds.len()
+                                    ))
+                                    .size(10.5)
+                                    .color(theme::TEXT_MUTED),
+                                );
+                                for (pd_name, pd_w) in powered_pds {
+                                    ui.label(
+                                        RichText::new(format!("  ⚡ {pd_name} ({pd_w}W)"))
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(theme::ACCENT_POWER_LIVE),
+                                    );
+                                }
+                            } else if kind == NodeKind::PoeInjector {
+                                ui.label(
+                                    RichText::new("Tip: Patch Switch -> data0, and poe0 -> PoE Device")
+                                        .size(10.2)
+                                        .color(theme::TEXT_MUTED),
+                                );
+                            }
+                        }
 
                         // Upstream power feed info
                         if kind.requires_power_input() {

@@ -74,6 +74,23 @@ pub fn device_accent(kind: NodeKind) -> Color32 {
         NodeKind::PowerSource => Color32::from_rgb(250, 204, 21),
         NodeKind::Ups => Color32::from_rgb(234, 179, 8),
         NodeKind::Pdu => Color32::from_rgb(249, 115, 22),
+        // PoE Sourcing (PSE)
+        NodeKind::PoeSwitch => Color32::from_rgb(16, 185, 129),
+        NodeKind::PoeInjector => Color32::from_rgb(245, 158, 11),
+        // PoE Wireless
+        NodeKind::WifiAp => Color32::from_rgb(56, 189, 248),
+        NodeKind::WirelessBridge => Color32::from_rgb(14, 165, 233),
+        // PoE Security & Access
+        NodeKind::IpCamera => Color32::from_rgb(244, 63, 94),
+        NodeKind::PtzCamera => Color32::from_rgb(239, 68, 68),
+        NodeKind::AccessController => Color32::from_rgb(251, 113, 133),
+        // PoE Voice & Collab
+        NodeKind::VoipPhone => Color32::from_rgb(168, 85, 247),
+        NodeKind::IpIntercom => Color32::from_rgb(192, 132, 252),
+        // PoE IoT & Building
+        NodeKind::IotSensor => Color32::from_rgb(74, 222, 128),
+        NodeKind::PoeLighting => Color32::from_rgb(253, 224, 71),
+        NodeKind::DigitalSignage => Color32::from_rgb(99, 102, 241),
     }
 }
 

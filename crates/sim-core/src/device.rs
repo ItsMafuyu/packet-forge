@@ -21,6 +21,23 @@ pub enum NodeKind {
     PowerSource,
     Ups,
     Pdu,
+    // PoE Power Sourcing Equipment (PSE)
+    PoeSwitch,
+    PoeInjector,
+    // PoE Wireless
+    WifiAp,
+    WirelessBridge,
+    // PoE Security & Access
+    IpCamera,
+    PtzCamera,
+    AccessController,
+    // PoE Voice & Collaboration
+    VoipPhone,
+    IpIntercom,
+    // PoE IoT & Building Automation
+    IotSensor,
+    PoeLighting,
+    DigitalSignage,
 }
 
 impl NodeKind {
@@ -41,6 +58,18 @@ impl NodeKind {
             NodeKind::PowerSource => "Wall Outlet (Mains)",
             NodeKind::Ups => "Rack UPS (Battery)",
             NodeKind::Pdu => "Rack PDU (8-Outlet)",
+            NodeKind::PoeSwitch => "PoE+ Switch",
+            NodeKind::PoeInjector => "PoE++ Injector",
+            NodeKind::WifiAp => "Wi-Fi 6 Access Point",
+            NodeKind::WirelessBridge => "PtP Wireless Bridge",
+            NodeKind::IpCamera => "IP Security Camera",
+            NodeKind::PtzCamera => "PTZ Dome Camera",
+            NodeKind::AccessController => "Door Access Controller",
+            NodeKind::VoipPhone => "VoIP Desk Phone",
+            NodeKind::IpIntercom => "IP Intercom / Paging",
+            NodeKind::IotSensor => "IoT Sensor Hub",
+            NodeKind::PoeLighting => "PoE Smart LED Panel",
+            NodeKind::DigitalSignage => "Digital Signage Display",
         }
     }
 
@@ -61,11 +90,72 @@ impl NodeKind {
             NodeKind::PowerSource => "MAINS",
             NodeKind::Ups => "UPS",
             NodeKind::Pdu => "PDU",
+            NodeKind::PoeSwitch => "POE-SW",
+            NodeKind::PoeInjector => "POE-INJ",
+            NodeKind::WifiAp => "AP",
+            NodeKind::WirelessBridge => "BRIDGE",
+            NodeKind::IpCamera => "CAM",
+            NodeKind::PtzCamera => "PTZ",
+            NodeKind::AccessController => "DOOR",
+            NodeKind::VoipPhone => "VOIP",
+            NodeKind::IpIntercom => "PA",
+            NodeKind::IotSensor => "IOT",
+            NodeKind::PoeLighting => "LED",
+            NodeKind::DigitalSignage => "SIGN",
         }
     }
 
     pub fn is_layer2_switch(self) -> bool {
-        matches!(self, NodeKind::Switch)
+        matches!(
+            self,
+            NodeKind::Switch | NodeKind::PoeSwitch | NodeKind::PoeInjector
+        )
+    }
+
+    pub fn is_poe_pse(self) -> bool {
+        matches!(self, NodeKind::PoeSwitch | NodeKind::PoeInjector)
+    }
+
+    pub fn is_poe_pd(self) -> bool {
+        matches!(
+            self,
+            NodeKind::WifiAp
+                | NodeKind::WirelessBridge
+                | NodeKind::IpCamera
+                | NodeKind::PtzCamera
+                | NodeKind::AccessController
+                | NodeKind::VoipPhone
+                | NodeKind::IpIntercom
+                | NodeKind::IotSensor
+                | NodeKind::PoeLighting
+                | NodeKind::DigitalSignage
+        )
+    }
+
+    pub fn poe_standard_label(self) -> Option<&'static str> {
+        match self {
+            NodeKind::PoeSwitch => Some("802.3at/bt PSE"),
+            NodeKind::PoeInjector => Some("802.3bt PSE"),
+            NodeKind::IpCamera
+            | NodeKind::VoipPhone
+            | NodeKind::IpIntercom
+            | NodeKind::IotSensor => Some("802.3af PoE"),
+            NodeKind::WifiAp | NodeKind::WirelessBridge | NodeKind::AccessController => {
+                Some("802.3at PoE+")
+            }
+            NodeKind::PtzCamera | NodeKind::PoeLighting | NodeKind::DigitalSignage => {
+                Some("802.3bt PoE++")
+            }
+            _ => None,
+        }
+    }
+
+    pub fn port_supplies_poe(self, port_name: &str) -> bool {
+        match self {
+            NodeKind::PoeSwitch => true,
+            NodeKind::PoeInjector => port_name == "poe0",
+            _ => false,
+        }
     }
 
     pub fn is_router_like(self) -> bool {
@@ -92,7 +182,7 @@ impl NodeKind {
     }
 
     pub fn requires_power_input(self) -> bool {
-        !matches!(self, NodeKind::PowerSource | NodeKind::Cloud)
+        !matches!(self, NodeKind::PowerSource | NodeKind::Cloud) && !self.is_poe_pd()
     }
 
     pub fn max_power_outlets(self) -> usize {
@@ -105,14 +195,17 @@ impl NodeKind {
     }
 
     pub fn is_end_device(self) -> bool {
-        matches!(self, NodeKind::Pc | NodeKind::Laptop | NodeKind::Server) || self.is_storage()
+        matches!(self, NodeKind::Pc | NodeKind::Laptop | NodeKind::Server)
+            || self.is_storage()
+            || self.is_poe_pd()
     }
 
     /// Default rack unit height (`1U`, `2U`, ...) if this hardware must be mounted in a 19-inch rack.
-    /// Returns `None` for free-standing endpoints / external cloud / wall mains.
+    /// Returns `None` for free-standing endpoints / external cloud / wall mains / PoE endpoints.
     pub fn rack_units(self) -> Option<u8> {
         match self {
             NodeKind::Switch
+            | NodeKind::PoeSwitch
             | NodeKind::Router
             | NodeKind::Firewall
             | NodeKind::ObjectStorage
@@ -123,7 +216,21 @@ impl NodeKind {
             | NodeKind::DiskShelf
             | NodeKind::BackupAppliance
             | NodeKind::Ups => Some(2),
-            NodeKind::Pc | NodeKind::Laptop | NodeKind::Cloud | NodeKind::PowerSource => None,
+            NodeKind::Pc
+            | NodeKind::Laptop
+            | NodeKind::Cloud
+            | NodeKind::PowerSource
+            | NodeKind::PoeInjector
+            | NodeKind::WifiAp
+            | NodeKind::WirelessBridge
+            | NodeKind::IpCamera
+            | NodeKind::PtzCamera
+            | NodeKind::AccessController
+            | NodeKind::VoipPhone
+            | NodeKind::IpIntercom
+            | NodeKind::IotSensor
+            | NodeKind::PoeLighting
+            | NodeKind::DigitalSignage => None,
         }
     }
 
@@ -140,12 +247,25 @@ impl NodeKind {
             | NodeKind::BackupAppliance => &["eth0", "eth1"],
             NodeKind::San => &["iscsi0", "iscsi1", "fc0", "mgmt0"],
             NodeKind::DiskShelf => &["sas0", "sas1", "mgmt0"],
-            NodeKind::Switch => &["fa0/1", "fa0/2", "fa0/3", "fa0/4", "fa0/5", "fa0/6"],
+            NodeKind::Switch | NodeKind::PoeSwitch => {
+                &["fa0/1", "fa0/2", "fa0/3", "fa0/4", "fa0/5", "fa0/6"]
+            }
+            NodeKind::PoeInjector => &["data0", "poe0"],
             NodeKind::Router => &["eth0", "eth1", "eth2", "eth3"],
             NodeKind::Firewall => &["wan0", "lan0", "dmz0"],
             NodeKind::Cloud => &["wan0", "wan1"],
             NodeKind::PowerSource => &[],
             NodeKind::Ups | NodeKind::Pdu => &["mgmt0"],
+            NodeKind::WifiAp
+            | NodeKind::IpCamera
+            | NodeKind::PtzCamera
+            | NodeKind::AccessController
+            | NodeKind::IpIntercom
+            | NodeKind::IotSensor
+            | NodeKind::PoeLighting
+            | NodeKind::DigitalSignage => &["eth0"],
+            NodeKind::WirelessBridge => &["eth0", "rf0"],
+            NodeKind::VoipPhone => &["eth0", "pc0"],
         }
     }
 }
@@ -311,6 +431,9 @@ pub struct PowerState {
     /// Maximum load capacity in Watts (meaningful for `PowerSource`, `Ups`, `Pdu`).
     #[serde(default)]
     pub max_watts: u32,
+    /// Configurable PoE power sourcing budget in Watts (for `PoeSwitch` / `PoeInjector`).
+    #[serde(default)]
+    pub poe_budget_watts: u32,
     /// UPS battery state of charge in `[0.0, 100.0]`.
     #[serde(default = "default_battery")]
     pub battery_pct: f32,
@@ -320,6 +443,15 @@ pub struct PowerState {
     /// Computed: whether this device is currently energized and running.
     #[serde(skip)]
     pub is_powered: bool,
+    /// Computed: whether this device is currently receiving power over Ethernet (PoE).
+    #[serde(skip)]
+    pub powered_via_poe: bool,
+    /// Computed: upstream PoE PSE node ID supplying power over Ethernet, if any.
+    #[serde(skip)]
+    pub poe_source_node: Option<NodeId>,
+    /// Computed: active PoE wattage currently delivered to connected PoE PDs.
+    #[serde(skip)]
+    pub poe_load_watts: u32,
     /// Computed: whether a UPS is currently supplying power from its battery (no mains input).
     #[serde(skip)]
     pub on_battery: bool,
@@ -341,9 +473,13 @@ impl Default for PowerState {
         Self {
             power_switch: true,
             max_watts: 0,
+            poe_budget_watts: 0,
             battery_pct: 100.0,
             tripped: false,
             is_powered: false,
+            powered_via_poe: false,
+            poe_source_node: None,
+            poe_load_watts: 0,
             on_battery: false,
             current_load_watts: 0,
         }
@@ -358,12 +494,21 @@ impl PowerState {
             NodeKind::Pdu => 1800,
             _ => 0,
         };
+        let poe_budget_watts = match kind {
+            NodeKind::PoeSwitch => 180,
+            NodeKind::PoeInjector => 60,
+            _ => 0,
+        };
         Self {
             power_switch: true,
             max_watts,
+            poe_budget_watts,
             battery_pct: 100.0,
             tripped: false,
             is_powered: matches!(kind, NodeKind::PowerSource | NodeKind::Cloud),
+            powered_via_poe: false,
+            poe_source_node: None,
+            poe_load_watts: 0,
             on_battery: false,
             current_load_watts: 0,
         }
@@ -435,6 +580,8 @@ impl Device {
             NodeKind::Pc => 150,
             NodeKind::Laptop => 65,
             NodeKind::Switch => 45,
+            NodeKind::PoeSwitch => 55,
+            NodeKind::PoeInjector => 10,
             NodeKind::Router => 35,
             NodeKind::Firewall => 50,
             NodeKind::Server => match self.server_role.unwrap_or(ServerRole::Web) {
@@ -451,6 +598,17 @@ impl Device {
             NodeKind::Ups => 15,
             NodeKind::Pdu => 5,
             NodeKind::PowerSource | NodeKind::Cloud => 0,
+            // PoE Powered Devices (IEEE 802.3af / 802.3at / 802.3bt)
+            NodeKind::WifiAp => 15,
+            NodeKind::WirelessBridge => 22,
+            NodeKind::IpCamera => 12,
+            NodeKind::PtzCamera => 45,
+            NodeKind::AccessController => 18,
+            NodeKind::VoipPhone => 7,
+            NodeKind::IpIntercom => 10,
+            NodeKind::IotSensor => 4,
+            NodeKind::PoeLighting => 35,
+            NodeKind::DigitalSignage => 50,
         }
     }
 

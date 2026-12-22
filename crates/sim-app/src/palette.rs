@@ -163,6 +163,93 @@ const POWER_HARDWARE: &[PaletteEntry] = &[
     },
 ];
 
+const POE_SOURCING: &[PaletteEntry] = &[
+    PaletteEntry {
+        item: PaletteItemKind::Device(NodeKind::PoeSwitch),
+        title: "PoE+ Switch (1U)",
+        subtitle: "6x PoE RJ45 • 180W Budget",
+        accent: Color32::from_rgb(16, 185, 129),
+    },
+    PaletteEntry {
+        item: PaletteItemKind::Device(NodeKind::PoeInjector),
+        title: "PoE++ Injector",
+        subtitle: "data0→poe0 • 60W Midspan",
+        accent: Color32::from_rgb(245, 158, 11),
+    },
+];
+
+const POE_WIRELESS: &[PaletteEntry] = &[
+    PaletteEntry {
+        item: PaletteItemKind::Device(NodeKind::WifiAp),
+        title: "Wi-Fi 6 Access Point",
+        subtitle: "802.3at PoE+ • 15W",
+        accent: Color32::from_rgb(56, 189, 248),
+    },
+    PaletteEntry {
+        item: PaletteItemKind::Device(NodeKind::WirelessBridge),
+        title: "PtP Wireless Bridge",
+        subtitle: "802.3at PoE+ • 22W",
+        accent: Color32::from_rgb(14, 165, 233),
+    },
+];
+
+const POE_SECURITY: &[PaletteEntry] = &[
+    PaletteEntry {
+        item: PaletteItemKind::Device(NodeKind::IpCamera),
+        title: "IP Security Camera",
+        subtitle: "802.3af PoE • 12W",
+        accent: Color32::from_rgb(244, 63, 94),
+    },
+    PaletteEntry {
+        item: PaletteItemKind::Device(NodeKind::PtzCamera),
+        title: "PTZ Dome Camera",
+        subtitle: "802.3bt PoE++ • 45W",
+        accent: Color32::from_rgb(239, 68, 68),
+    },
+    PaletteEntry {
+        item: PaletteItemKind::Device(NodeKind::AccessController),
+        title: "Door Access Ctrl",
+        subtitle: "802.3at PoE+ • 18W",
+        accent: Color32::from_rgb(251, 113, 133),
+    },
+];
+
+const POE_VOICE: &[PaletteEntry] = &[
+    PaletteEntry {
+        item: PaletteItemKind::Device(NodeKind::VoipPhone),
+        title: "VoIP Desk Phone",
+        subtitle: "802.3af PoE • 7W",
+        accent: Color32::from_rgb(168, 85, 247),
+    },
+    PaletteEntry {
+        item: PaletteItemKind::Device(NodeKind::IpIntercom),
+        title: "IP Intercom / Paging",
+        subtitle: "802.3af PoE • 10W",
+        accent: Color32::from_rgb(192, 132, 252),
+    },
+];
+
+const POE_IOT_BUILDING: &[PaletteEntry] = &[
+    PaletteEntry {
+        item: PaletteItemKind::Device(NodeKind::IotSensor),
+        title: "IoT Sensor Hub",
+        subtitle: "802.3af PoE • 4W",
+        accent: Color32::from_rgb(74, 222, 128),
+    },
+    PaletteEntry {
+        item: PaletteItemKind::Device(NodeKind::PoeLighting),
+        title: "PoE Smart LED Panel",
+        subtitle: "802.3bt PoE++ • 35W",
+        accent: Color32::from_rgb(253, 224, 71),
+    },
+    PaletteEntry {
+        item: PaletteItemKind::Device(NodeKind::DigitalSignage),
+        title: "Digital Signage",
+        subtitle: "802.3bt PoE++ • 50W",
+        accent: Color32::from_rgb(99, 102, 241),
+    },
+];
+
 const FLOOR_ENDPOINTS: &[PaletteEntry] = &[
     PaletteEntry {
         item: PaletteItemKind::Device(NodeKind::Pc),
@@ -233,6 +320,46 @@ pub fn show_palette(ui: &mut egui::Ui) -> PaletteAction {
             "POWER",
             Some("Mains / UPS / PDU"),
             POWER_HARDWARE,
+            &mut action,
+        );
+        ui.add_space(8.0);
+        render_group(
+            ui,
+            "PoE SOURCING (PSE)",
+            Some("Feeds Ethernet"),
+            POE_SOURCING,
+            &mut action,
+        );
+        ui.add_space(8.0);
+        render_group(
+            ui,
+            "PoE WIRELESS",
+            Some("802.3at"),
+            POE_WIRELESS,
+            &mut action,
+        );
+        ui.add_space(8.0);
+        render_group(
+            ui,
+            "PoE SECURITY & ACCESS",
+            Some("Cameras / Doors"),
+            POE_SECURITY,
+            &mut action,
+        );
+        ui.add_space(8.0);
+        render_group(
+            ui,
+            "PoE VOICE & COLLAB",
+            Some("SIP / Paging"),
+            POE_VOICE,
+            &mut action,
+        );
+        ui.add_space(8.0);
+        render_group(
+            ui,
+            "PoE IoT & BUILDING",
+            Some("Sensors / LED / Sign"),
+            POE_IOT_BUILDING,
             &mut action,
         );
         ui.add_space(8.0);
@@ -551,6 +678,128 @@ pub fn draw_mini_device_icon(painter: &egui::Painter, c: Pos2, kind: NodeKind, a
                 let outlet = Rect::from_center_size(c + Vec2::new(dx, 0.0), Vec2::new(2.8, 3.8));
                 painter.rect_filled(outlet, CornerRadius::ZERO, accent);
             }
+        }
+        NodeKind::PoeSwitch => {
+            // 1U Switch chassis with golden PoE lightning indicator
+            let r = Rect::from_center_size(c, Vec2::new(21.0, 12.0));
+            painter.rect_stroke(r, CornerRadius::same(2), s, egui::StrokeKind::Middle);
+            for dx in [-5.5, -1.5, 2.5] {
+                painter.rect_filled(
+                    Rect::from_center_size(c + Vec2::new(dx, 1.5), Vec2::new(2.6, 3.2)),
+                    CornerRadius::ZERO,
+                    accent,
+                );
+            }
+            let bolt = Stroke::new(1.5_f32, theme::ACCENT_POWER_LIVE);
+            painter.line_segment([c + Vec2::new(7.5, -4.0), c + Vec2::new(5.5, 0.2)], bolt);
+            painter.line_segment([c + Vec2::new(5.5, 0.2), c + Vec2::new(8.0, 0.2)], bolt);
+            painter.line_segment([c + Vec2::new(8.0, 0.2), c + Vec2::new(6.0, 4.2)], bolt);
+        }
+        NodeKind::PoeInjector => {
+            // Compact midspan brick with data->poe bolt
+            let r = Rect::from_center_size(c, Vec2::new(18.0, 13.0));
+            painter.rect_stroke(r, CornerRadius::same(3), s, egui::StrokeKind::Middle);
+            let bolt = Stroke::new(1.6_f32, theme::ACCENT_POWER_LIVE);
+            painter.line_segment([c + Vec2::new(1.0, -4.5), c + Vec2::new(-2.0, 0.2)], bolt);
+            painter.line_segment([c + Vec2::new(-2.0, 0.2), c + Vec2::new(2.0, 0.2)], bolt);
+            painter.line_segment([c + Vec2::new(2.0, 0.2), c + Vec2::new(-1.0, 4.5)], bolt);
+        }
+        NodeKind::WifiAp => {
+            // Ceiling saucer AP + radiating Wi-Fi arcs
+            painter.circle_filled(c + Vec2::new(0.0, 4.5), 2.3, accent);
+            for r in [5.5_f32, 9.5_f32] {
+                let mut pts = Vec::new();
+                for step in 0..=8 {
+                    let a = -std::f32::consts::FRAC_PI_4 * 3.0
+                        + (step as f32 / 8.0) * std::f32::consts::FRAC_PI_2;
+                    pts.push(c + Vec2::new(a.cos() * r, 4.5 + a.sin() * r));
+                }
+                painter.add(egui::Shape::line(pts, s));
+            }
+        }
+        NodeKind::WirelessBridge => {
+            // Directional dish antenna + RF beam
+            painter.circle_stroke(c + Vec2::new(-3.0, 0.0), 6.5, s);
+            painter.line_segment([c + Vec2::new(-3.0, 0.0), c + Vec2::new(3.5, -5.0)], s);
+            painter.circle_filled(c + Vec2::new(4.0, -5.5), 2.0, accent);
+            painter.line_segment([c + Vec2::new(-6.0, 7.5), c + Vec2::new(0.0, 7.5)], s);
+        }
+        NodeKind::IpCamera => {
+            // Bullet CCTV camera + lens hood
+            let body = Rect::from_center_size(c + Vec2::new(-2.0, -1.0), Vec2::new(14.0, 9.0));
+            painter.rect_stroke(body, CornerRadius::same(2), s, egui::StrokeKind::Middle);
+            painter.line_segment([c + Vec2::new(5.0, -4.0), c + Vec2::new(9.5, -5.5)], s);
+            painter.line_segment([c + Vec2::new(5.0, 2.0), c + Vec2::new(9.5, 3.5)], s);
+            painter.line_segment([c + Vec2::new(9.5, -5.5), c + Vec2::new(9.5, 3.5)], s);
+            painter.circle_filled(c + Vec2::new(-5.5, -1.0), 1.4, theme::ACCENT_RED);
+        }
+        NodeKind::PtzCamera => {
+            // Dome PTZ housing + gimbal lens
+            let mount = Rect::from_center_size(c + Vec2::new(0.0, -5.5), Vec2::new(18.0, 4.0));
+            painter.rect_stroke(mount, CornerRadius::same(1), s, egui::StrokeKind::Middle);
+            painter.circle_stroke(c + Vec2::new(0.0, 1.5), 7.0, s);
+            painter.circle_filled(c + Vec2::new(1.5, 2.0), 2.6, accent);
+        }
+        NodeKind::AccessController => {
+            // RFID badge reader pad + lock indicator
+            let pad = Rect::from_center_size(c, Vec2::new(14.0, 19.0));
+            painter.rect_stroke(pad, CornerRadius::same(3), s, egui::StrokeKind::Middle);
+            painter.circle_filled(c + Vec2::new(0.0, -4.5), 2.0, theme::ACCENT_GREEN);
+            for dy in [1.0, 4.5] {
+                for dx in [-3.2, 0.0, 3.2] {
+                    painter.circle_filled(c + Vec2::new(dx, dy), 1.0, accent);
+                }
+            }
+        }
+        NodeKind::VoipPhone => {
+            // Desk IP phone base + handset
+            let base = Rect::from_center_size(c + Vec2::new(1.5, 1.0), Vec2::new(15.0, 13.0));
+            painter.rect_stroke(base, CornerRadius::same(2), s, egui::StrokeKind::Middle);
+            let handset = Rect::from_center_size(c + Vec2::new(-6.5, 0.5), Vec2::new(4.5, 16.0));
+            painter.rect_filled(handset, CornerRadius::same(2), accent);
+            let screen = Rect::from_center_size(c + Vec2::new(2.5, -2.0), Vec2::new(8.0, 4.5));
+            painter.rect_stroke(screen, CornerRadius::same(1), s, egui::StrokeKind::Middle);
+        }
+        NodeKind::IpIntercom => {
+            // Wall paging speaker grille + call button
+            let box_r = Rect::from_center_size(c, Vec2::new(16.0, 18.0));
+            painter.rect_stroke(box_r, CornerRadius::same(2), s, egui::StrokeKind::Middle);
+            for dy in [-5.0, -2.5, 0.0] {
+                painter.line_segment(
+                    [c + Vec2::new(-4.5, dy), c + Vec2::new(4.5, dy)],
+                    Stroke::new(1.2_f32, accent),
+                );
+            }
+            painter.circle_filled(c + Vec2::new(0.0, 4.8), 2.2, accent);
+        }
+        NodeKind::IotSensor => {
+            // Compact telemetry sensor node with pulse dot
+            painter.circle_stroke(c, 7.5, s);
+            painter.circle_filled(c, 2.8, accent);
+            for (dx, dy) in [(-10.0, 0.0), (10.0, 0.0), (0.0, -10.0), (0.0, 10.0)] {
+                painter.circle_filled(c + Vec2::new(dx, dy), 1.2, accent);
+            }
+        }
+        NodeKind::PoeLighting => {
+            // Ceiling smart LED panel + light rays
+            let panel = Rect::from_center_size(c + Vec2::new(0.0, -2.0), Vec2::new(18.0, 8.0));
+            painter.rect_stroke(panel, CornerRadius::same(2), s, egui::StrokeKind::Middle);
+            painter.rect_filled(
+                panel.shrink(2.0),
+                CornerRadius::same(1),
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 140),
+            );
+            for dx in [-5.0, 0.0, 5.0] {
+                painter.line_segment([c + Vec2::new(dx, 3.5), c + Vec2::new(dx, 7.5)], s);
+            }
+        }
+        NodeKind::DigitalSignage => {
+            // Widescreen PoE++ display kiosk
+            let screen = Rect::from_center_size(c + Vec2::new(0.0, -1.0), Vec2::new(20.0, 13.0));
+            painter.rect_stroke(screen, CornerRadius::same(2), s, egui::StrokeKind::Middle);
+            painter.line_segment([c + Vec2::new(-6.0, -3.5), c + Vec2::new(6.0, -3.5)], s);
+            painter.line_segment([c + Vec2::new(-6.0, 0.5), c + Vec2::new(2.0, 0.5)], s);
+            painter.line_segment([c + Vec2::new(-5.0, 7.5), c + Vec2::new(5.0, 7.5)], s);
         }
     }
 }

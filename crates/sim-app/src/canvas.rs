@@ -7,7 +7,8 @@ use sim_core::{
     CableColor, Device, Link, LinkId, NodeId, NodeKind, PacketVisualKind, PortId, PowerLink,
     PowerLinkId, Rack, RackId, ServerRole, Simulation,
 };
-use std::collections::{BTreeSet, HashMap};
+use std::cmp::Ordering;
+use std::collections::{BTreeSet, BinaryHeap, HashMap};
 
 // 19-inch Rack Cabinet dimensions in world coordinates
 const RACK_WIDTH: f32 = 348.0;
@@ -84,6 +85,16 @@ impl WireOpacity {
             && self.orange >= 0.99
             && self.red >= 0.99
             && self.power >= 0.99
+    }
+
+    pub fn is_all_hidden(&self) -> bool {
+        self.cyan <= 0.01
+            && self.yellow <= 0.01
+            && self.green <= 0.01
+            && self.violet <= 0.01
+            && self.orange <= 0.01
+            && self.red <= 0.01
+            && self.power <= 0.01
     }
 
     pub fn set_all(&mut self, v: f32) {
@@ -798,7 +809,7 @@ pub fn show_canvas(
         let dev_rect = device_screen_rect(rect, state, dev, &rack_rects);
         node_rects.push((nid, dev_rect));
 
-        if dev.kind != NodeKind::Cloud {
+        if dev.kind != NodeKind::Cloud && !dev.kind.is_poe_pd() {
             power_anchors.insert(nid, power_socket_screen_pos(dev, dev_rect, &rack_rects, state.zoom));
         }
 
@@ -815,8 +826,9 @@ pub fn show_canvas(
         }
     }
 
-    // Build fast lookup of device screen rects & deterministic non-overlapping cable lanes
+    // Build fast lookup of device screen rects, text-protection obstacles, and non-overlapping wire lanes
     let node_rect_map: HashMap<NodeId, Rect> = node_rects.iter().copied().collect();
+    let routing_scene = RoutingScene::build(sim, &rack_rects, &node_rect_map, state.zoom);
     let (data_lanes, device_gutter_slot) = assign_patch_cable_lanes(sim, &rack_rects, &node_rect_map);
     let power_lanes = assign_power_cord_lanes(sim);
 
@@ -843,6 +855,7 @@ pub fn show_canvas(
                 pb,
                 &rack_rects,
                 &node_rect_map,
+                &routing_scene,
                 lane,
                 sub_a,
                 sub_b,
@@ -870,6 +883,7 @@ pub fn show_canvas(
                     pb,
                     &rack_rects,
                     &node_rect_map,
+                    &routing_scene,
                     lane,
                     rect,
                     state,
@@ -1957,6 +1971,32 @@ pub fn show_canvas(
                 .unwrap_or_default();
             draw_pill_label(&painter, curve.eval(0.16), &p_a_name, jacket);
             draw_pill_label(&painter, curve.eval(0.84), &p_b_name, jacket);
+            if let Some((_, _, poe_w)) = sim.link_poe_watts(link.id) {
+                draw_pill_label(
+                    &painter,
+                    curve.eval(0.5),
+                    &format!("⚡ PoE {poe_w}W"),
+                    theme::ACCENT_POWER_LIVE,
+                );
+            }
+        } else if let Some((_, _, poe_w)) = sim.link_poe_watts(link.id) {
+            if state.zoom >= 0.72 && eff_alpha >= 0.4 {
+                let mid = curve.eval(0.5);
+                let pr = (5.0 * state.zoom).clamp(3.6, 6.5);
+                painter.circle_filled(
+                    mid,
+                    pr + 1.2,
+                    fade_color(theme::BG_CANVAS, eff_alpha),
+                );
+                painter.circle_filled(
+                    mid,
+                    pr,
+                    fade_color(theme::ACCENT_POWER_LIVE, eff_alpha),
+                );
+                if state.zoom >= 0.95 {
+                    let _ = poe_w;
+                }
+            }
         }
     }
 
@@ -2306,12 +2346,24 @@ fn show_wire_opacity_hud(ctx: &egui::Context, canvas_rect: Rect, wires: &mut Wir
                         {
                             wires.set_all(0.15);
                         }
+                        let all_hidden = wires.is_all_hidden();
+                        let (hide_label, hide_tip) = if all_hidden {
+                            (
+                                RichText::new("Show All").color(theme::ACCENT_CYAN).strong(),
+                                "Show all wires (100% opacity)",
+                            )
+                        } else {
+                            (
+                                RichText::new("Hide All"),
+                                "Hide all wires (0% opacity)",
+                            )
+                        };
                         if ui
-                            .small_button("Hide All")
-                            .on_hover_text("Hide all wires (0% opacity)")
+                            .small_button(hide_label)
+                            .on_hover_text(hide_tip)
                             .clicked()
                         {
-                            wires.set_all(0.0);
+                            wires.set_all(if all_hidden { 1.0 } else { 0.0 });
                         }
                     });
 
@@ -2456,6 +2508,17 @@ fn handle_power_click(
             state.set_toast(
                 "Cloud / Internet is externally powered",
                 theme::TEXT_SECONDARY,
+                now_secs,
+            );
+            return;
+        }
+        if sim.devices[&node_id].kind.is_poe_pd() {
+            state.set_toast(
+                format!(
+                    "{} is PoE-powered — connect an Ethernet patch cable from a PoE+ Switch or PoE++ Injector!",
+                    sim.devices[&node_id].name
+                ),
+                theme::ACCENT_POWER_LIVE,
                 now_secs,
             );
             return;
@@ -2752,6 +2815,438 @@ fn assign_power_cord_lanes(sim: &Simulation) -> HashMap<PowerLinkId, usize> {
     lanes
 }
 
+/// Precomputed text-protection obstacle geometry shared across all wires in a frame.
+struct RoutingScene {
+    /// Keep-out rects for floor-standing devices (artwork + name + IP/wattage).
+    floor_obstacles: Vec<Rect>,
+    /// Whole-cabinet keep-out rects for racks that neither wire endpoint belongs to.
+    rack_whole: HashMap<RackId, Rect>,
+    /// Per-rack interior keep-out bands (header, footer, occupied chassis faceplates,
+    /// and empty U-slot label bands), leaving the clean 6px inter-U seams open for wires.
+    rack_interior_bands: HashMap<RackId, Vec<Rect>>,
+}
+
+impl RoutingScene {
+    fn build(
+        sim: &Simulation,
+        rack_rects: &HashMap<RackId, Rect>,
+        node_rects: &HashMap<NodeId, Rect>,
+        zoom: f32,
+    ) -> Self {
+        let mut floor_obstacles = Vec::new();
+        for (&nid, &r) in node_rects {
+            if sim.device(nid).is_some_and(|d| d.rack_mount.is_none()) {
+                floor_obstacles.push(r.expand(4.5 * zoom));
+            }
+        }
+
+        let mut rack_whole = HashMap::with_capacity(rack_rects.len());
+        let mut rack_interior_bands = HashMap::with_capacity(rack_rects.len());
+
+        for (&rid, &r_rect) in rack_rects {
+            rack_whole.insert(rid, r_rect.expand(4.5 * zoom));
+
+            let mut bands = Vec::new();
+            // Rack header bar (protects rack name & U-count title)
+            bands.push(Rect::from_min_max(
+                Pos2::new(r_rect.left() - 1.0 * zoom, r_rect.top() - 3.0 * zoom),
+                Pos2::new(
+                    r_rect.right() + 1.0 * zoom,
+                    r_rect.top() + RACK_HEADER_H * zoom - 0.5 * zoom,
+                ),
+            ));
+            // Rack footer strip
+            bands.push(Rect::from_min_max(
+                Pos2::new(
+                    r_rect.left() - 1.0 * zoom,
+                    r_rect.bottom() - RACK_FOOTER_H * zoom + 1.5 * zoom,
+                ),
+                Pos2::new(r_rect.right() + 1.0 * zoom, r_rect.bottom() + 2.5 * zoom),
+            ));
+
+            // Track occupied U-slots so each mounted device gets one unified keep-out band
+            // (covering both its left rail U-number, faceplate identity text, and right port labels)
+            let mut occupied_u: BTreeSet<u8> = BTreeSet::new();
+            for dev in sim.devices.values() {
+                if let Some(m) = dev.rack_mount {
+                    if m.rack_id == rid {
+                        let h = dev.rack_units().unwrap_or(1);
+                        for u in m.slot_u..(m.slot_u.saturating_add(h)) {
+                            occupied_u.insert(u);
+                        }
+                        if let Some(&dev_rect) = node_rects.get(&dev.id) {
+                            bands.push(Rect::from_min_max(
+                                Pos2::new(r_rect.left() + 0.5 * zoom, dev_rect.top() + 0.5 * zoom),
+                                Pos2::new(
+                                    r_rect.right() - 0.5 * zoom,
+                                    dev_rect.bottom() - 0.5 * zoom,
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // Also protect unoccupied U-slots (their left rail "5U" & "EMPTY SLOT" labels)
+            // while leaving the 6px seam between slots completely clear!
+            if let Some(rack) = sim.rack(rid) {
+                for u in 1..=rack.u_slots {
+                    if !occupied_u.contains(&u) {
+                        let slot_r = rack_slot_screen_rect(r_rect, zoom, u, 1);
+                        bands.push(Rect::from_min_max(
+                            Pos2::new(r_rect.left() + 0.5 * zoom, slot_r.top() + 0.5 * zoom),
+                            Pos2::new(r_rect.right() - 0.5 * zoom, slot_r.bottom() - 0.5 * zoom),
+                        ));
+                    }
+                }
+            }
+
+            rack_interior_bands.insert(rid, bands);
+        }
+
+        Self {
+            floor_obstacles,
+            rack_whole,
+            rack_interior_bands,
+        }
+    }
+
+    fn obstacles_for_wire(
+        &self,
+        rack_a: Option<RackId>,
+        rack_b: Option<RackId>,
+        exit_a: Pos2,
+        exit_b: Pos2,
+    ) -> Vec<Rect> {
+        let mut obs = Vec::with_capacity(self.floor_obstacles.len() + self.rack_whole.len() * 6);
+        for &r in &self.floor_obstacles {
+            if !rect_strictly_contains(r, exit_a) && !rect_strictly_contains(r, exit_b) {
+                obs.push(r);
+            }
+        }
+        for (&rid, &whole) in &self.rack_whole {
+            if rack_a == Some(rid) || rack_b == Some(rid) {
+                if let Some(bands) = self.rack_interior_bands.get(&rid) {
+                    for &b in bands {
+                        if !rect_strictly_contains(b, exit_a) && !rect_strictly_contains(b, exit_b)
+                        {
+                            obs.push(b);
+                        }
+                    }
+                }
+            } else if !rect_strictly_contains(whole, exit_a)
+                && !rect_strictly_contains(whole, exit_b)
+            {
+                obs.push(whole);
+            }
+        }
+        obs
+    }
+}
+
+fn rect_strictly_contains(r: Rect, p: Pos2) -> bool {
+    p.x > r.left() && p.x < r.right() && p.y > r.top() && p.y < r.bottom()
+}
+
+fn segment_clear(a: Pos2, b: Pos2, obstacles: &[Rect]) -> bool {
+    let eps = 0.25;
+    if (a.y - b.y).abs() <= eps {
+        let y = (a.y + b.y) * 0.5;
+        let lo = a.x.min(b.x);
+        let hi = a.x.max(b.x);
+        for r in obstacles {
+            if y > r.top() && y < r.bottom() && hi > r.left() && lo < r.right() {
+                return false;
+            }
+        }
+        true
+    } else if (a.x - b.x).abs() <= eps {
+        let x = (a.x + b.x) * 0.5;
+        let lo = a.y.min(b.y);
+        let hi = a.y.max(b.y);
+        for r in obstacles {
+            if x > r.left() && x < r.right() && hi > r.top() && lo < r.bottom() {
+                return false;
+            }
+        }
+        true
+    } else {
+        false
+    }
+}
+
+#[derive(Copy, Clone)]
+struct AStarNode {
+    f_cost: f32,
+    g_cost: f32,
+    ix: usize,
+    iy: usize,
+    dir: u8, // 0 = start, 1 = horiz, 2 = vert
+}
+
+impl PartialEq for AStarNode {
+    fn eq(&self, other: &Self) -> bool {
+        self.f_cost.to_bits() == other.f_cost.to_bits()
+            && self.ix == other.ix
+            && self.iy == other.iy
+            && self.dir == other.dir
+    }
+}
+impl Eq for AStarNode {}
+
+impl Ord for AStarNode {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Min-heap by f_cost, tie-break by g_cost
+        other
+            .f_cost
+            .total_cmp(&self.f_cost)
+            .then_with(|| other.g_cost.total_cmp(&self.g_cost))
+    }
+}
+
+impl PartialOrd for AStarNode {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn dedup_sorted_coords(coords: &mut Vec<f32>, must_keep_a: f32, must_keep_b: f32, tol: f32) {
+    coords.sort_by(|a, b| a.total_cmp(b));
+    let mut out: Vec<f32> = Vec::with_capacity(coords.len());
+    for &c in coords.iter() {
+        if !c.is_finite() {
+            continue;
+        }
+        let is_exact = (c - must_keep_a).abs() < 0.01 || (c - must_keep_b).abs() < 0.01;
+        if let Some(&last) = out.last() {
+            if (c - last).abs() < tol {
+                if is_exact && (last - must_keep_a).abs() >= 0.01 && (last - must_keep_b).abs() >= 0.01 {
+                    *out.last_mut().unwrap() = c;
+                }
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    // Guarantee exact start & goal coordinates are present
+    for exact in [must_keep_a, must_keep_b] {
+        if !out.iter().any(|&v| (v - exact).abs() < 0.05) {
+            out.push(exact);
+        }
+    }
+    out.sort_by(|a, b| a.total_cmp(b));
+    *coords = out;
+}
+
+/// Find the shortest orthogonal path between `start` and `goal` that avoids every
+/// text/device keep-out rectangle in `obstacles`, preferring minimal bends.
+fn route_orthogonal_shortest(
+    start: Pos2,
+    goal: Pos2,
+    obstacles: &[Rect],
+    extra_xs: &[f32],
+    lane: usize,
+    zoom: f32,
+) -> Vec<Pos2> {
+    // 1. Direct straight line fast-path (zero bends)
+    if ((start.x - goal.x).abs() <= 1.0 || (start.y - goal.y).abs() <= 1.0)
+        && segment_clear(start, goal, obstacles)
+    {
+        return vec![start, goal];
+    }
+
+    // 2. Single-elbow L-path fast-paths (minimum possible length & 1 bend!)
+    let elbow_hv = Pos2::new(goal.x, start.y);
+    let hv_ok = segment_clear(start, elbow_hv, obstacles) && segment_clear(elbow_hv, goal, obstacles);
+    let elbow_vh = Pos2::new(start.x, goal.y);
+    let vh_ok = segment_clear(start, elbow_vh, obstacles) && segment_clear(elbow_vh, goal, obstacles);
+
+    match (hv_ok, vh_ok) {
+        (true, false) => return vec![start, elbow_hv, goal],
+        (false, true) => return vec![start, elbow_vh, goal],
+        (true, true) => {
+            // Both 1-bend L-paths are completely unobstructed — pick whichever stays further from obstacles
+            let hv_dx = (goal.x - start.x).abs();
+            let hv_dy = (goal.y - start.y).abs();
+            return if hv_dx >= hv_dy {
+                vec![start, elbow_hv, goal]
+            } else {
+                vec![start, elbow_vh, goal]
+            };
+        }
+        (false, false) => {}
+    }
+
+    // 3. Sparse escape-grid A* around all text/device obstacles
+    let lane_pad = (7.0 + (lane % 5) as f32 * 5.0) * zoom;
+    let search_bounds = Rect::from_two_pos(start, goal).expand(180.0 * zoom);
+
+    let mut xs = Vec::with_capacity(obstacles.len() * 2 + 8);
+    let mut ys = Vec::with_capacity(obstacles.len() * 2 + 8);
+    xs.push(start.x);
+    xs.push(goal.x);
+    xs.push((start.x + goal.x) * 0.5);
+    ys.push(start.y);
+    ys.push(goal.y);
+    ys.push((start.y + goal.y) * 0.5);
+    for &ex in extra_xs {
+        xs.push(ex);
+    }
+
+    for r in obstacles {
+        if !r.intersects(search_bounds) {
+            continue;
+        }
+        xs.push(r.left() - lane_pad);
+        xs.push(r.right() + lane_pad);
+        ys.push(r.top() - lane_pad);
+        ys.push(r.bottom() + lane_pad);
+    }
+
+    let merge_tol = 2.0 * zoom;
+    dedup_sorted_coords(&mut xs, start.x, goal.x, merge_tol);
+    dedup_sorted_coords(&mut ys, start.y, goal.y, merge_tol);
+
+    // Cap grid density on very crowded boards so routing stays instant
+    if xs.len() > 36 {
+        let step = (xs.len() / 28).max(2);
+        xs = xs
+            .into_iter()
+            .enumerate()
+            .filter(|&(idx, v)| {
+                idx % step == 0 || (v - start.x).abs() < 0.1 || (v - goal.x).abs() < 0.1
+            })
+            .map(|(_, v)| v)
+            .collect();
+    }
+    if ys.len() > 36 {
+        let step = (ys.len() / 28).max(2);
+        ys = ys
+            .into_iter()
+            .enumerate()
+            .filter(|&(idx, v)| {
+                idx % step == 0 || (v - start.y).abs() < 0.1 || (v - goal.y).abs() < 0.1
+            })
+            .map(|(_, v)| v)
+            .collect();
+    }
+
+    let nx = xs.len();
+    let ny = ys.len();
+    let start_ix = xs
+        .iter()
+        .enumerate()
+        .min_by(|a, b| (a.1 - start.x).abs().total_cmp(&(b.1 - start.x).abs()))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let start_iy = ys
+        .iter()
+        .enumerate()
+        .min_by(|a, b| (a.1 - start.y).abs().total_cmp(&(b.1 - start.y).abs()))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let goal_ix = xs
+        .iter()
+        .enumerate()
+        .min_by(|a, b| (a.1 - goal.x).abs().total_cmp(&(b.1 - goal.x).abs()))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let goal_iy = ys
+        .iter()
+        .enumerate()
+        .min_by(|a, b| (a.1 - goal.y).abs().total_cmp(&(b.1 - goal.y).abs()))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+
+    let state_count = nx * ny * 3;
+    let state_idx = |ix: usize, iy: usize, dir: u8| -> usize { (iy * nx + ix) * 3 + dir as usize };
+
+    let mut best_g = vec![f32::INFINITY; state_count];
+    let mut parent: Vec<Option<usize>> = vec![None; state_count];
+    let mut heap = BinaryHeap::new();
+
+    let bend_penalty = 16.0 * zoom;
+    let s_idx = state_idx(start_ix, start_iy, 0);
+    best_g[s_idx] = 0.0;
+    heap.push(AStarNode {
+        f_cost: (goal.x - start.x).abs() + (goal.y - start.y).abs(),
+        g_cost: 0.0,
+        ix: start_ix,
+        iy: start_iy,
+        dir: 0,
+    });
+
+    let mut goal_state: Option<usize> = None;
+
+    while let Some(cur) = heap.pop() {
+        let cur_idx = state_idx(cur.ix, cur.iy, cur.dir);
+        if cur.g_cost > best_g[cur_idx] + 1e-3 {
+            continue;
+        }
+        if cur.ix == goal_ix && cur.iy == goal_iy {
+            goal_state = Some(cur_idx);
+            break;
+        }
+
+        let cur_pos = Pos2::new(xs[cur.ix], ys[cur.iy]);
+        let neighbors: [(Option<usize>, Option<usize>, u8); 4] = [
+            (cur.ix.checked_sub(1), Some(cur.iy), 1),
+            (if cur.ix + 1 < nx { Some(cur.ix + 1) } else { None }, Some(cur.iy), 1),
+            (Some(cur.ix), cur.iy.checked_sub(1), 2),
+            (Some(cur.ix), if cur.iy + 1 < ny { Some(cur.iy + 1) } else { None }, 2),
+        ];
+
+        for (next_ix_opt, next_iy_opt, next_dir) in neighbors {
+            let (Some(nix), Some(niy)) = (next_ix_opt, next_iy_opt) else {
+                continue;
+            };
+            let next_pos = Pos2::new(xs[nix], ys[niy]);
+            if !segment_clear(cur_pos, next_pos, obstacles) {
+                continue;
+            }
+            let seg_len = (next_pos.x - cur_pos.x).abs() + (next_pos.y - cur_pos.y).abs();
+            let turn = if cur.dir != 0 && cur.dir != next_dir {
+                bend_penalty
+            } else {
+                0.0
+            };
+            let ng = cur.g_cost + seg_len + turn;
+            let n_idx = state_idx(nix, niy, next_dir);
+            if ng + 1e-3 < best_g[n_idx] {
+                best_g[n_idx] = ng;
+                parent[n_idx] = Some(cur_idx);
+                let h = (xs[goal_ix] - next_pos.x).abs() + (ys[goal_iy] - next_pos.y).abs();
+                heap.push(AStarNode {
+                    f_cost: ng + h,
+                    g_cost: ng,
+                    ix: nix,
+                    iy: niy,
+                    dir: next_dir,
+                });
+            }
+        }
+    }
+
+    if let Some(mut idx) = goal_state {
+        let mut rev_pts = Vec::new();
+        loop {
+            let cell = idx / 3;
+            let ix = cell % nx;
+            let iy = cell / nx;
+            rev_pts.push(Pos2::new(xs[ix], ys[iy]));
+            match parent[idx] {
+                Some(p) => idx = p,
+                None => break,
+            }
+        }
+        rev_pts.reverse();
+        return rev_pts;
+    }
+
+    // Fallback if endpoints are completely boxed in by overlapping user placements
+    vec![start, elbow_hv, goal]
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_power_cord_path(
     sim: &Simulation,
@@ -2760,6 +3255,7 @@ fn compute_power_cord_path(
     pb: Pos2,
     rack_rects: &HashMap<RackId, Rect>,
     node_rects: &HashMap<NodeId, Rect>,
+    scene: &RoutingScene,
     lane: usize,
     canvas_rect: Rect,
     state: &CanvasState,
@@ -2775,61 +3271,75 @@ fn compute_power_cord_path(
     }
 
     let zoom = state.zoom;
-    let radius = 8.0 * zoom;
-    let mount_a = sim.device(pl.source_node).and_then(|d| d.rack_mount);
-    let mount_b = sim.device(pl.target_node).and_then(|d| d.rack_mount);
+    let radius = 7.5 * zoom;
+    let dev_a = sim.device(pl.source_node);
+    let dev_b = sim.device(pl.target_node);
+    let mount_a = dev_a.and_then(|d| d.rack_mount);
+    let mount_b = dev_b.and_then(|d| d.rack_mount);
+    let lane_off = (lane % 5) as f32 * 5.5 * zoom;
 
-    // Same-rack power cord: neat orthogonal bus down the rack's LEFT AC power raceway
-    if let (Some(ma), Some(mb)) = (mount_a, mount_b) {
-        if ma.rack_id == mb.rack_id {
-            if let Some(&r_rect) = rack_rects.get(&ma.rack_id) {
-                let bus_x = r_rect.left() - (16.0 + lane as f32 * 8.0) * zoom;
-                return CablePath::from_orthogonal_rounded(
-                    &[pa, Pos2::new(bus_x, pa.y), Pos2::new(bus_x, pb.y), pb],
-                    radius,
-                );
+    let power_exit = |nid: NodeId, p: Pos2, mount: Option<sim_core::RackMount>, kind: Option<NodeKind>| -> Pos2 {
+        if let Some(m) = mount {
+            if let Some(&r_rect) = rack_rects.get(&m.rack_id) {
+                return Pos2::new(r_rect.left() - (11.0 + lane_off) * zoom, p.y);
             }
         }
-    }
+        if kind == Some(NodeKind::PowerSource) {
+            if let Some(&d_rect) = node_rects.get(&nid) {
+                return Pos2::new(d_rect.right() + (9.0 + lane_off) * zoom, p.y);
+            }
+        }
+        if let Some(&d_rect) = node_rects.get(&nid) {
+            return Pos2::new(p.x, d_rect.bottom() + (9.0 + lane_off) * zoom);
+        }
+        p
+    };
 
-    // Floor Wall Outlet -> Rack UPS/PDU: run cleanly into the rack's left AC power bus
-    if let (None, Some(mb)) = (mount_a, mount_b) {
-        if let Some(&r_rect) = rack_rects.get(&mb.rack_id) {
-            let bus_x = r_rect.left() - (16.0 + lane as f32 * 8.0) * zoom;
-            let mid_x = if pa.x < bus_x {
-                bus_x
-            } else {
-                r_rect.left() - 22.0 * zoom
-            };
+    let exit_a = power_exit(pl.source_node, pa, mount_a, dev_a.map(|d| d.kind));
+    let exit_b = power_exit(pl.target_node, pb, mount_b, dev_b.map(|d| d.kind));
+
+    // Same-rack power cords share the rack's dedicated left AC bus straight between sockets
+    if let (Some(ma), Some(mb)) = (mount_a, mount_b) {
+        if ma.rack_id == mb.rack_id {
+            let bus_x = exit_a.x.min(exit_b.x);
             return CablePath::from_orthogonal_rounded(
-                &[pa, Pos2::new(mid_x, pa.y), Pos2::new(mid_x, pb.y), pb],
+                &[pa, Pos2::new(bus_x, pa.y), Pos2::new(bus_x, pb.y), pb],
                 radius,
             );
         }
     }
 
-    // Floor Wall Outlet -> Floor PC/Laptop: clean orthogonal elbow below the target card
-    let drop_y = node_rects
-        .get(&pl.target_node)
-        .map(|r| r.bottom() + (16.0 + lane as f32 * 7.0) * zoom)
-        .unwrap_or(pb.y + 18.0 * zoom);
-    let stub_x = pa.x + (18.0 + lane as f32 * 8.0) * zoom;
-    CablePath::from_orthogonal_rounded(
-        &[
-            pa,
-            Pos2::new(stub_x, pa.y),
-            Pos2::new(stub_x, drop_y),
-            Pos2::new(pb.x, drop_y),
-            pb,
-        ],
-        radius,
-    )
+    let obstacles = scene.obstacles_for_wire(
+        mount_a.map(|m| m.rack_id),
+        mount_b.map(|m| m.rack_id),
+        exit_a,
+        exit_b,
+    );
+    let mut extra_xs = Vec::new();
+    if let Some(m) = mount_a {
+        if let Some(&r_rect) = rack_rects.get(&m.rack_id) {
+            extra_xs.push(r_rect.left() - (11.0 + lane_off) * zoom);
+        }
+    }
+    if let Some(m) = mount_b {
+        if let Some(&r_rect) = rack_rects.get(&m.rack_id) {
+            extra_xs.push(r_rect.left() - (11.0 + lane_off) * zoom);
+        }
+    }
+
+    let mid_pts = route_orthogonal_shortest(exit_a, exit_b, &obstacles, &extra_xs, lane, zoom);
+    let mut full = Vec::with_capacity(mid_pts.len() + 2);
+    full.push(pa);
+    full.extend(mid_pts);
+    full.push(pb);
+    CablePath::from_orthogonal_rounded(&full, radius)
 }
 
-/// Build a structured, readable routed path for a patch cable:
+/// Build the most direct obstacle-avoiding orthogonal path for a patch cable without crossing
+/// device names, IP labels, rack headers, or port banks:
 /// - Custom user `waypoints`: smooth Catmull-Rom spline through every handle.
-/// - Default automatic routing: crisp rounded-90° datacenter comb routing along U-slot seams
-///   and side cable-management raceways so cables never slash diagonally across faceplates or text.
+/// - Default automatic routing: shortest orthogonal path using clean inter-U rack seams and
+///   unobstructed corridors around every text-bearing card & chassis.
 #[allow(clippy::too_many_arguments)]
 fn compute_patch_cable_path(
     sim: &Simulation,
@@ -2838,6 +3348,7 @@ fn compute_patch_cable_path(
     pb: Pos2,
     rack_rects: &HashMap<RackId, Rect>,
     node_rects: &HashMap<NodeId, Rect>,
+    scene: &RoutingScene,
     lane: usize,
     sub_a: usize,
     sub_b: usize,
@@ -2855,128 +3366,74 @@ fn compute_patch_cable_path(
     }
 
     let zoom = state.zoom;
-    let radius = 7.0 * zoom;
+    let radius = 6.5 * zoom;
     let mount_a = sim.device(link.node_a).and_then(|d| d.rack_mount);
     let mount_b = sim.device(link.node_b).and_then(|d| d.rack_mount);
 
-    let gutter_y_for = |nid: NodeId, port_pos: Pos2, sub: usize| -> f32 {
-        let offset = (sub as f32 % 3.0 - 1.0) * 1.8 * zoom;
-        node_rects
-            .get(&nid)
-            .map(|r| r.bottom() + 2.5 * zoom + offset)
-            .unwrap_or(port_pos.y + 18.0 * zoom)
+    let port_exit = |nid: NodeId,
+                     p: Pos2,
+                     other_p: Pos2,
+                     mount: Option<sim_core::RackMount>,
+                     sub: usize|
+     -> Pos2 {
+        let Some(&d_rect) = node_rects.get(&nid) else {
+            return p;
+        };
+        if let Some(m) = mount {
+            let seam_jitter = ((sub % 3) as f32 - 1.0) * 1.2 * zoom;
+            // Exit toward whichever horizontal U-slot seam (top vs bottom) is closer to the target!
+            if other_p.y < d_rect.top() - 1.0 * zoom {
+                let top_off = if m.slot_u == 1 {
+                    2.0 * zoom
+                } else {
+                    3.0 * zoom + seam_jitter
+                };
+                Pos2::new(p.x, d_rect.top() - top_off)
+            } else {
+                Pos2::new(p.x, d_rect.bottom() + 3.0 * zoom + seam_jitter)
+            }
+        } else {
+            let drop = (8.5 + (lane % 4) as f32 * 5.0) * zoom;
+            Pos2::new(p.x, d_rect.bottom() + drop)
+        }
     };
 
-    match (mount_a, mount_b) {
-        // 1. Same-Rack Patch Cable: drop to U-slot seam -> right cable-management raceway -> target U-slot seam
-        (Some(ma), Some(mb)) if ma.rack_id == mb.rack_id => {
-            if let Some(&r_rect) = rack_rects.get(&ma.rack_id) {
-                let ga = gutter_y_for(link.node_a, pa, sub_a);
-                let gb = gutter_y_for(link.node_b, pb, sub_b);
-                let channel_x = r_rect.right() + (18.0 + lane as f32 * 9.5) * zoom;
-                return CablePath::from_orthogonal_rounded(
-                    &[
-                        pa,
-                        Pos2::new(pa.x, ga),
-                        Pos2::new(channel_x, ga),
-                        Pos2::new(channel_x, gb),
-                        Pos2::new(pb.x, gb),
-                        pb,
-                    ],
-                    radius,
-                );
-            }
+    let exit_a = port_exit(link.node_a, pa, pb, mount_a, sub_a);
+    let exit_b = port_exit(link.node_b, pb, pa, mount_b, sub_b);
+
+    // Adjacent same-rack devices (e.g. 1U Router <-> 2U Switch) share the exact same U-slot seam:
+    // snap both exit points to the shared seam Y for a direct, single-seam patch jumper!
+    let (exit_a, exit_b) = match (mount_a, mount_b) {
+        (Some(ma), Some(mb)) if ma.rack_id == mb.rack_id && (exit_a.y - exit_b.y).abs() <= 7.0 * zoom => {
+            let shared_y = (exit_a.y + exit_b.y) * 0.5;
+            (Pos2::new(exit_a.x, shared_y), Pos2::new(exit_b.x, shared_y))
         }
+        _ => (exit_a, exit_b),
+    };
 
-        // 2. Cross-Rack Patch Cable: Rack A raceway -> clean inter-rack aisle -> Rack B raceway
-        (Some(ma), Some(mb)) => {
-            if let (Some(&ra), Some(&rb)) = (rack_rects.get(&ma.rack_id), rack_rects.get(&mb.rack_id))
-            {
-                let ga = gutter_y_for(link.node_a, pa, sub_a);
-                let gb = gutter_y_for(link.node_b, pb, sub_b);
-                let exit_a = if rb.center().x >= ra.center().x {
-                    ra.right() + (18.0 + lane as f32 * 9.5) * zoom
-                } else {
-                    ra.left() - (32.0 + lane as f32 * 9.5) * zoom
-                };
-                let exit_b = if ra.center().x >= rb.center().x {
-                    rb.right() + (18.0 + lane as f32 * 9.5) * zoom
-                } else {
-                    rb.left() - (32.0 + lane as f32 * 9.5) * zoom
-                };
-                let mid_x = (exit_a + exit_b) * 0.5;
-                return CablePath::from_orthogonal_rounded(
-                    &[
-                        pa,
-                        Pos2::new(pa.x, ga),
-                        Pos2::new(exit_a, ga),
-                        Pos2::new(mid_x, ga),
-                        Pos2::new(mid_x, gb),
-                        Pos2::new(exit_b, gb),
-                        Pos2::new(pb.x, gb),
-                        pb,
-                    ],
-                    radius,
-                );
-            }
+    let obstacles = scene.obstacles_for_wire(
+        mount_a.map(|m| m.rack_id),
+        mount_b.map(|m| m.rack_id),
+        exit_a,
+        exit_b,
+    );
+
+    // Provide crisp vertical escape corridors just outside any endpoint rack's right/left rails
+    let mut extra_xs = Vec::new();
+    let lane_off = (lane % 6) as f32 * 6.5 * zoom;
+    for m in [mount_a, mount_b].into_iter().flatten() {
+        if let Some(&r_rect) = rack_rects.get(&m.rack_id) {
+            extra_xs.push(r_rect.right() + (12.0 + lane_off) * zoom);
+            extra_xs.push(r_rect.left() - (16.0 + lane_off) * zoom);
         }
-
-        // 3. Rack <-> Floor Endpoint (PC / Laptop / Cloud):
-        //    Route cleanly through a side corridor into the exact U-slot seam so no device labels are crossed!
-        (Some(mr), None) | (None, Some(mr)) => {
-            if let Some(&r_rect) = rack_rects.get(&mr.rack_id) {
-                let rack_is_a = mount_a.is_some();
-                let (r_nid, r_pos, r_sub, f_pos) = if rack_is_a {
-                    (link.node_a, pa, sub_a, pb)
-                } else {
-                    (link.node_b, pb, sub_b, pa)
-                };
-                let r_gutter = gutter_y_for(r_nid, r_pos, r_sub);
-                let f_stub_y = f_pos.y + (16.0 + lane as f32 * 7.5) * zoom;
-
-                let mut pts = if f_pos.x < r_rect.center().x {
-                    // Floor node is to the LEFT of the rack:
-                    // Drop from PC -> vertical riser between PC and rack -> glide neatly along U-slot seam -> pop into RJ45!
-                    let corridor_x = (r_rect.left() - (48.0 + lane as f32 * 9.5) * zoom)
-                        .max(f_pos.x + 28.0 * zoom);
-                    vec![
-                        f_pos,
-                        Pos2::new(f_pos.x, f_stub_y),
-                        Pos2::new(corridor_x, f_stub_y),
-                        Pos2::new(corridor_x, r_gutter),
-                        Pos2::new(r_pos.x, r_gutter),
-                        r_pos,
-                    ]
-                } else {
-                    // Floor node is to the RIGHT of the rack:
-                    // Drop from floor node -> rack's right cable-management raceway -> U-slot seam -> RJ45!
-                    let channel_x = r_rect.right() + (18.0 + lane as f32 * 9.5) * zoom;
-                    vec![
-                        f_pos,
-                        Pos2::new(f_pos.x, f_stub_y),
-                        Pos2::new(channel_x, f_stub_y),
-                        Pos2::new(channel_x, r_gutter),
-                        Pos2::new(r_pos.x, r_gutter),
-                        r_pos,
-                    ]
-                };
-
-                if rack_is_a {
-                    pts.reverse();
-                }
-                return CablePath::from_orthogonal_rounded(&pts, radius);
-            }
-        }
-
-        // 4. Floor <-> Floor Endpoint
-        (None, None) => {}
     }
 
-    let bus_y = pa.y.max(pb.y) + (20.0 + lane as f32 * 9.0) * zoom;
-    CablePath::from_orthogonal_rounded(
-        &[pa, Pos2::new(pa.x, bus_y), Pos2::new(pb.x, bus_y), pb],
-        radius,
-    )
+    let mid_pts = route_orthogonal_shortest(exit_a, exit_b, &obstacles, &extra_xs, lane, zoom);
+    let mut full = Vec::with_capacity(mid_pts.len() + 2);
+    full.push(pa);
+    full.extend(mid_pts);
+    full.push(pb);
+    CablePath::from_orthogonal_rounded(&full, radius)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3344,6 +3801,7 @@ fn draw_rack_mounted_device(
                 }
             }
             NodeKind::Switch => "1U L2".into(),
+            NodeKind::PoeSwitch => "1U PoE+".into(),
             NodeKind::Router => "1U L3".into(),
             NodeKind::Firewall => "1U FW".into(),
             NodeKind::Ups => {
@@ -3393,6 +3851,13 @@ fn draw_rack_mounted_device(
             }
         } else if dev.kind == NodeKind::Pdu {
             format!("{}W / {}W", dev.power.current_load_watts, dev.power.max_watts)
+        } else if dev.kind == NodeKind::PoeSwitch {
+            format!(
+                "⚡ PoE {}/{}W • {} MACs",
+                dev.power.poe_load_watts,
+                dev.power.poe_budget_watts,
+                dev.mac_table.entries.len(),
+            )
         } else if dev.kind.is_layer2_switch() {
             format!(
                 "{} MACs • {}W",
@@ -3938,7 +4403,159 @@ fn draw_floor_device_card(
             painter.line_segment([c + Vec2::new(-4.0 * zoom, 1.0 * zoom), c + Vec2::new(4.0 * zoom, 1.0 * zoom)], bolt);
             painter.line_segment([c + Vec2::new(4.0 * zoom, 1.0 * zoom), c + Vec2::new(-2.5 * zoom, 9.0 * zoom)], bolt);
         }
+        NodeKind::PoeInjector => {
+            let brick = Rect::from_center_size(c, Vec2::new(36.0, 20.0) * zoom);
+            painter.rect(brick, CornerRadius::same(4), fill_dark, s, StrokeKind::Middle);
+            let bolt = Stroke::new(2.0 * zoom, if is_powered { theme::ACCENT_POWER_LIVE } else { accent });
+            painter.line_segment([c + Vec2::new(2.0 * zoom, -7.0 * zoom), c + Vec2::new(-3.0 * zoom, 0.5 * zoom)], bolt);
+            painter.line_segment([c + Vec2::new(-3.0 * zoom, 0.5 * zoom), c + Vec2::new(3.0 * zoom, 0.5 * zoom)], bolt);
+            painter.line_segment([c + Vec2::new(3.0 * zoom, 0.5 * zoom), c + Vec2::new(-2.0 * zoom, 7.0 * zoom)], bolt);
+        }
+        NodeKind::WifiAp => {
+            // Ceiling Wi-Fi 6 AP disc + radiating arcs
+            painter.circle_filled(c + Vec2::new(0.0, 7.0 * zoom), 3.6 * zoom, accent);
+            for r in [8.5_f32, 14.5_f32, 20.5_f32] {
+                let mut pts = Vec::new();
+                for step in 0..=10 {
+                    let a = -std::f32::consts::FRAC_PI_4 * 3.0
+                        + (step as f32 / 10.0) * std::f32::consts::FRAC_PI_2;
+                    pts.push(c + Vec2::new(a.cos() * r * zoom, 7.0 * zoom + a.sin() * r * zoom));
+                }
+                painter.add(egui::Shape::line(pts, s));
+            }
+        }
+        NodeKind::WirelessBridge => {
+            // Directional dish + feed horn + mast
+            painter.circle(c + Vec2::new(-5.0 * zoom, -1.0 * zoom), 11.5 * zoom, fill_dark, s);
+            painter.line_segment(
+                [c + Vec2::new(-5.0 * zoom, -1.0 * zoom), c + Vec2::new(7.5 * zoom, -8.5 * zoom)],
+                s,
+            );
+            painter.circle_filled(c + Vec2::new(8.5 * zoom, -9.0 * zoom), 3.0 * zoom, accent);
+            painter.line_segment(
+                [c + Vec2::new(-5.0 * zoom, 10.5 * zoom), c + Vec2::new(-5.0 * zoom, 15.0 * zoom)],
+                s,
+            );
+            painter.line_segment(
+                [c + Vec2::new(-12.0 * zoom, 15.0 * zoom), c + Vec2::new(2.0 * zoom, 15.0 * zoom)],
+                s,
+            );
+        }
+        NodeKind::IpCamera => {
+            // Bullet security camera + lens + REC LED
+            let body = Rect::from_center_size(c + Vec2::new(-4.0 * zoom, -1.0 * zoom), Vec2::new(24.0, 14.0) * zoom);
+            painter.rect(body, CornerRadius::same(3), fill_dark, s, StrokeKind::Middle);
+            painter.line_segment([body.right_top() + Vec2::new(0.0, 2.0 * zoom), c + Vec2::new(16.0 * zoom, -9.0 * zoom)], s);
+            painter.line_segment([body.right_bottom() - Vec2::new(0.0, 2.0 * zoom), c + Vec2::new(16.0 * zoom, 7.0 * zoom)], s);
+            painter.line_segment([c + Vec2::new(16.0 * zoom, -9.0 * zoom), c + Vec2::new(16.0 * zoom, 7.0 * zoom)], s);
+            painter.circle_filled(
+                c + Vec2::new(-11.0 * zoom, -1.0 * zoom),
+                2.2 * zoom,
+                if is_powered { theme::ACCENT_RED } else { theme::TEXT_MUTED },
+            );
+        }
+        NodeKind::PtzCamera => {
+            // Dome PTZ housing + dark optical sphere + lens
+            let mount = Rect::from_center_size(c + Vec2::new(0.0, -10.0 * zoom), Vec2::new(30.0, 6.0) * zoom);
+            painter.rect(mount, CornerRadius::same(2), fill_dark, s, StrokeKind::Middle);
+            painter.circle(c + Vec2::new(0.0, 2.0 * zoom), 12.0 * zoom, fill_dark, s);
+            painter.circle_filled(c + Vec2::new(3.0 * zoom, 3.0 * zoom), 4.5 * zoom, accent);
+            painter.circle_filled(c + Vec2::new(4.2 * zoom, 1.8 * zoom), 1.4 * zoom, Color32::WHITE);
+        }
+        NodeKind::AccessController => {
+            // Wall RFID keypad / badge reader
+            let pad = Rect::from_center_size(c, Vec2::new(22.0, 29.0) * zoom);
+            painter.rect(pad, CornerRadius::same(4), fill_dark, s, StrokeKind::Middle);
+            painter.circle_filled(
+                c + Vec2::new(0.0, -7.5 * zoom),
+                3.0 * zoom,
+                if is_powered { theme::ACCENT_GREEN } else { theme::TEXT_MUTED },
+            );
+            for dy in [1.0, 6.5] {
+                for dx in [-5.0, 0.0, 5.0] {
+                    painter.circle_filled(c + Vec2::new(dx * zoom, dy * zoom), 1.6 * zoom, accent);
+                }
+            }
+        }
+        NodeKind::VoipPhone => {
+            // Desk VoIP phone + LCD screen + handset
+            let base = Rect::from_center_size(c + Vec2::new(3.0 * zoom, 1.0 * zoom), Vec2::new(26.0, 22.0) * zoom);
+            painter.rect(base, CornerRadius::same(3), fill_dark, s, StrokeKind::Middle);
+            let handset = Rect::from_center_size(c + Vec2::new(-11.5 * zoom, 0.5 * zoom), Vec2::new(7.5, 25.0) * zoom);
+            painter.rect_filled(handset, CornerRadius::same(3), accent);
+            let lcd = Rect::from_center_size(c + Vec2::new(4.0 * zoom, -4.0 * zoom), Vec2::new(14.0, 7.5) * zoom);
+            painter.rect(lcd, CornerRadius::same(1), Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 45), s, StrokeKind::Middle);
+            for dy in [3.5, 7.5] {
+                for dx in [-1.5, 3.5, 8.5] {
+                    painter.circle_filled(c + Vec2::new(dx * zoom, dy * zoom), 1.3 * zoom, theme::TEXT_SECONDARY);
+                }
+            }
+        }
+        NodeKind::IpIntercom => {
+            // Wall paging intercom speaker + call button
+            let box_r = Rect::from_center_size(c, Vec2::new(24.0, 28.0) * zoom);
+            painter.rect(box_r, CornerRadius::same(4), fill_dark, s, StrokeKind::Middle);
+            for dy in [-8.0, -4.0, 0.0] {
+                painter.line_segment(
+                    [c + Vec2::new(-7.0 * zoom, dy * zoom), c + Vec2::new(7.0 * zoom, dy * zoom)],
+                    s,
+                );
+            }
+            painter.circle_filled(c + Vec2::new(0.0, 7.5 * zoom), 3.6 * zoom, accent);
+        }
+        NodeKind::IotSensor => {
+            // Environmental IoT sensor pod with telemetry ring
+            painter.circle(c, 12.0 * zoom, fill_dark, s);
+            painter.circle_filled(c, 4.5 * zoom, accent);
+            for (dx, dy) in [(-16.0, 0.0), (16.0, 0.0), (0.0, -16.0), (0.0, 16.0)] {
+                painter.circle_filled(c + Vec2::new(dx * zoom, dy * zoom), 2.0 * zoom, accent);
+            }
+        }
+        NodeKind::PoeLighting => {
+            // Ceiling PoE smart LED fixture + glowing diffuser + rays
+            let panel = Rect::from_center_size(c + Vec2::new(0.0, -4.0 * zoom), Vec2::new(34.0, 11.0) * zoom);
+            painter.rect(panel, CornerRadius::same(3), fill_dark, s, StrokeKind::Middle);
+            if is_powered {
+                painter.rect_filled(
+                    panel.shrink(2.5 * zoom),
+                    CornerRadius::same(1),
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 165),
+                );
+            }
+            for dx in [-10.0, 0.0, 10.0] {
+                painter.line_segment([c + Vec2::new(dx * zoom, 4.5 * zoom), c + Vec2::new(dx * zoom, 12.0 * zoom)], s);
+            }
+        }
+        NodeKind::DigitalSignage => {
+            // Widescreen PoE++ display monitor + content bars
+            let screen = Rect::from_center_size(c + Vec2::new(0.0, -2.0 * zoom), Vec2::new(36.0, 22.0) * zoom);
+            painter.rect(screen, CornerRadius::same(3), fill_dark, s, StrokeKind::Middle);
+            painter.rect_filled(
+                screen.shrink(3.0 * zoom),
+                CornerRadius::same(1),
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), if is_powered { 45 } else { 10 }),
+            );
+            painter.line_segment([c + Vec2::new(-11.0 * zoom, -6.0 * zoom), c + Vec2::new(11.0 * zoom, -6.0 * zoom)], s);
+            painter.line_segment([c + Vec2::new(-11.0 * zoom, -0.5 * zoom), c + Vec2::new(4.0 * zoom, -0.5 * zoom)], s);
+            painter.line_segment([c + Vec2::new(-8.0 * zoom, 12.5 * zoom), c + Vec2::new(8.0 * zoom, 12.5 * zoom)], s);
+        }
         _ => {}
+    }
+
+    // Subtle top-right PoE status pill on PoE Powered Devices
+    if dev.kind.is_poe_pd() && zoom >= 0.55 {
+        let (tag, col) = if is_powered {
+            (format!("⚡{}W", dev.power_draw_watts()), theme::ACCENT_POWER_LIVE)
+        } else {
+            ("NO PoE".into(), theme::ACCENT_RED)
+        };
+        painter.text(
+            Pos2::new(rect.right() - 6.0 * zoom, rect.top() + 12.0 * zoom),
+            Align2::RIGHT_CENTER,
+            tag,
+            FontId::monospace((8.0 * zoom).clamp(6.0, 11.0)),
+            col,
+        );
     }
 
     if zoom >= 0.45 {
@@ -3961,12 +4578,27 @@ fn draw_floor_device_card(
             } else {
                 "BREAKER OFF".into()
             }
+        } else if dev.kind == NodeKind::PoeInjector {
+            if is_powered {
+                format!("⚡ PoE {}/{}W", dev.power.poe_load_watts, dev.power.poe_budget_watts)
+            } else {
+                "⚡ NO AC POWER".into()
+            }
         } else if !is_powered {
-            "⚡ NO POWER".into()
+            if dev.kind.is_poe_pd() {
+                "⚡ NEEDS PoE".into()
+            } else {
+                "⚡ NO POWER".into()
+            }
         } else {
             dev.primary_ip()
                 .map(|ip| ip.to_string())
-                .unwrap_or_else(|| "Unconfigured".into())
+                .unwrap_or_else(|| {
+                    dev.kind
+                        .poe_standard_label()
+                        .unwrap_or("Unconfigured")
+                        .to_string()
+                })
         };
         painter.text(
             Pos2::new(rect.center().x, rect.top() + rect.height() * 0.81),

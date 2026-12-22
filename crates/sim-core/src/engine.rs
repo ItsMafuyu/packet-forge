@@ -444,6 +444,13 @@ impl Simulation {
             ));
         }
         if !dst.kind.requires_power_input() {
+            if dst.kind.is_poe_pd() {
+                return Err(format!(
+                    "{} is PoE-powered ({}) — plug an Ethernet patch cable from a PoE Switch or PoE Injector instead!",
+                    dst.name,
+                    dst.kind.poe_standard_label().unwrap_or("PoE")
+                ));
+            }
             return Err(format!("{} does not take a power input cord", dst.name));
         }
         let max_out = src.kind.max_power_outlets();
@@ -581,13 +588,88 @@ impl Simulation {
                 }
             }
 
-            // Pass C: Compute total downstream wattage for every energized node
+            // Pass B.5: Propagate Power over Ethernet (PoE 802.3af/at/bt) from energized PSEs
+            // (`PoeSwitch` / `PoeInjector`) over active Ethernet patch cables to connected PoE PDs!
+            let mut poe_powered_by: BTreeMap<NodeId, NodeId> = BTreeMap::new();
+            let mut pse_poe_loads: BTreeMap<NodeId, u32> = BTreeMap::new();
+            let mut poe_over_budget: Vec<(NodeId, String)> = Vec::new();
+
+            let pse_ids: Vec<NodeId> = self
+                .devices
+                .values()
+                .filter(|d| d.kind.is_poe_pse() && energized.contains(&d.id))
+                .map(|d| d.id)
+                .collect();
+
+            for pse_id in pse_ids {
+                let Some(pse) = self.devices.get(&pse_id) else {
+                    continue;
+                };
+                let budget = pse.power.poe_budget_watts;
+                let pse_name = pse.name.clone();
+                let mut used_poe: u32 = 0;
+
+                // Evaluate ports in front-panel order so budget allocation is deterministic
+                let pse_ports: Vec<(PortId, String, bool, Option<LinkId>)> = pse
+                    .ports
+                    .iter()
+                    .map(|p| (p.id, p.name.clone(), p.admin_up, p.link_id))
+                    .collect();
+
+                for (pid, pname, admin_up, link_opt) in pse_ports {
+                    if !admin_up || !pse.kind.port_supplies_poe(&pname) {
+                        continue;
+                    }
+                    let Some(lid) = link_opt else {
+                        continue;
+                    };
+                    let Some(link) = self.links.get(&lid) else {
+                        continue;
+                    };
+                    if !link.up {
+                        continue;
+                    }
+                    let Some((other_nid, other_pid)) = link.other_end(pse_id, pid) else {
+                        continue;
+                    };
+                    let Some(pd) = self.devices.get(&other_nid) else {
+                        continue;
+                    };
+                    if !pd.kind.is_poe_pd() || !pd.power.power_switch || pd.power.tripped {
+                        continue;
+                    }
+                    if !pd.port(other_pid).is_some_and(|p| p.admin_up) {
+                        continue;
+                    }
+                    if energized.contains(&other_nid) {
+                        continue;
+                    }
+                    let draw = pd.power_draw_watts();
+                    if used_poe.saturating_add(draw) <= budget {
+                        used_poe = used_poe.saturating_add(draw);
+                        energized.insert(other_nid);
+                        poe_powered_by.insert(other_nid, pse_id);
+                    } else if pass == 0 {
+                        poe_over_budget.push((
+                            other_nid,
+                            format!(
+                                "PoE budget exceeded on {pse_name} ({}W needed, {}W/{}W used)",
+                                draw, used_poe, budget
+                            ),
+                        ));
+                    }
+                }
+                pse_poe_loads.insert(pse_id, used_poe);
+            }
+
+            // Pass C: Compute total downstream wattage for every energized node (AC + PoE!)
             let mut loads: BTreeMap<NodeId, u32> = BTreeMap::new();
             fn calc_load(
                 node: NodeId,
                 devices: &BTreeMap<NodeId, Device>,
                 children: &BTreeMap<NodeId, Vec<NodeId>>,
                 energized: &BTreeSet<NodeId>,
+                pse_poe_loads: &BTreeMap<NodeId, u32>,
                 memo: &mut BTreeMap<NodeId, u32>,
                 visiting: &mut BTreeSet<NodeId>,
             ) -> u32 {
@@ -598,13 +680,20 @@ impl Simulation {
                     return 0;
                 }
                 let own = devices.get(&node).map(|d| d.power_draw_watts()).unwrap_or(0);
-                let mut total = own;
+                let poe_extra = pse_poe_loads.get(&node).copied().unwrap_or(0);
+                let mut total = own.saturating_add(poe_extra);
                 if let Some(kids) = children.get(&node) {
                     for &k in kids {
                         // A UPS running on its own battery doesn't pull from an unpowered upstream
                         if energized.contains(&k) {
                             total = total.saturating_add(calc_load(
-                                k, devices, children, energized, memo, visiting,
+                                k,
+                                devices,
+                                children,
+                                energized,
+                                pse_poe_loads,
+                                memo,
+                                visiting,
                             ));
                         }
                     }
@@ -622,6 +711,7 @@ impl Simulation {
                     &self.devices,
                     &children,
                     &energized,
+                    &pse_poe_loads,
                     &mut loads,
                     &mut visiting,
                 );
@@ -633,7 +723,12 @@ impl Simulation {
                 let is_on = energized.contains(&id);
                 let on_bat = ups_on_battery.contains(&id);
                 let load = loads.get(&id).copied().unwrap_or(0);
+                let poe_src = poe_powered_by.get(&id).copied();
+                let poe_load = pse_poe_loads.get(&id).copied().unwrap_or(0);
                 d.power.is_powered = is_on;
+                d.power.powered_via_poe = is_on && poe_src.is_some();
+                d.power.poe_source_node = if is_on { poe_src } else { None };
+                d.power.poe_load_watts = if is_on { poe_load } else { 0 };
                 d.power.on_battery = on_bat;
                 d.power.current_load_watts = load;
 
@@ -657,6 +752,12 @@ impl Simulation {
             }
 
             if !any_tripped {
+                // Only emit PoE budget drop events if no breaker tripped
+                for (nid, reason) in poe_over_budget {
+                    if prev_powered.get(&nid).copied().unwrap_or(false) {
+                        tripped_events.push((nid, reason));
+                    }
+                }
                 break;
             }
         }
@@ -767,6 +868,7 @@ impl Simulation {
             pb.link_id = Some(link_id);
         }
 
+        self.recompute_power_grid(false);
         Ok(link_id)
     }
 
@@ -785,6 +887,25 @@ impl Simulation {
                 db.mac_table.remove_port(link.port_b);
             }
             self.in_flight.retain(|f| f.link_id != link_id);
+            self.recompute_power_grid(false);
+        }
+    }
+
+    /// If `link_id` is actively delivering Power over Ethernet from an energized PSE to a PD,
+    /// returns `Some((pse_node_id, pd_node_id, watts))`.
+    pub fn link_poe_watts(&self, link_id: LinkId) -> Option<(NodeId, NodeId, u32)> {
+        let link = self.links.get(&link_id)?;
+        if !link.up {
+            return None;
+        }
+        let da = self.devices.get(&link.node_a)?;
+        let db = self.devices.get(&link.node_b)?;
+        if da.power.powered_via_poe && da.power.poe_source_node == Some(db.id) {
+            Some((db.id, da.id, da.power_draw_watts()))
+        } else if db.power.powered_via_poe && db.power.poe_source_node == Some(da.id) {
+            Some((da.id, db.id, db.power_draw_watts()))
+        } else {
+            None
         }
     }
 

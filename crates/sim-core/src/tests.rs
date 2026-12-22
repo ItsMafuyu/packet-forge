@@ -433,3 +433,78 @@ fn test_clipboard_copy_paste_rack_and_internal_cables() {
     assert!(pasted_bare.links.is_empty());
     assert!(pasted_bare.power_links.is_empty());
 }
+
+#[test]
+fn test_poe_switch_injector_budget_and_ping() {
+    let mut sim = Simulation::new();
+    let mains = sim.add_device(NodeKind::PowerSource, Vec2::new(-300.0, 0.0));
+    let rack = sim.add_rack(Some("POE-RACK".into()), Vec2::new(0.0, 0.0), 4);
+    let poe_sw = sim.add_device_in_rack(NodeKind::PoeSwitch, rack, 1).unwrap();
+    let plain_sw = sim.add_device_in_rack(NodeKind::Switch, rack, 2).unwrap();
+    let inj = sim.add_device(NodeKind::PoeInjector, Vec2::new(260.0, 0.0));
+
+    let cam = sim.add_device(NodeKind::IpCamera, Vec2::new(-120.0, 180.0));
+    let ap = sim.add_device(NodeKind::WifiAp, Vec2::new(60.0, 180.0));
+    let ptz = sim.add_device(NodeKind::PtzCamera, Vec2::new(260.0, 180.0));
+
+    // Power AC infrastructure
+    sim.connect_power(mains, poe_sw).unwrap();
+    sim.connect_power(mains, plain_sw).unwrap();
+    sim.connect_power(mains, inj).unwrap();
+
+    // PoE PD cannot take a direct AC cord
+    assert!(sim.connect_power(mains, cam).is_err());
+
+    // Plugging IP Camera into a non-PoE Switch leaves it unpowered
+    let plain_p0 = sim.device(plain_sw).unwrap().ports[0].id;
+    let cam_eth0 = sim.device(cam).unwrap().ports[0].id;
+    let non_poe_link = sim.connect_ports(plain_sw, plain_p0, cam, cam_eth0).unwrap();
+    assert!(!sim.device(cam).unwrap().is_powered());
+    sim.disconnect_link(non_poe_link);
+
+    // Plug IP Camera (12W) and Wi-Fi AP (15W) into PoE+ Switch -> both power up over Ethernet!
+    let poe_p0 = sim.device(poe_sw).unwrap().ports[0].id;
+    let poe_p1 = sim.device(poe_sw).unwrap().ports[1].id;
+    let ap_eth0 = sim.device(ap).unwrap().ports[0].id;
+    let cam_link = sim.connect_ports(poe_sw, poe_p0, cam, cam_eth0).unwrap();
+    let _ap_link = sim.connect_ports(poe_sw, poe_p1, ap, ap_eth0).unwrap();
+
+    assert!(sim.device(cam).unwrap().is_powered());
+    assert!(sim.device(cam).unwrap().power.powered_via_poe);
+    assert!(sim.device(ap).unwrap().is_powered());
+    assert_eq!(sim.device(poe_sw).unwrap().power.poe_load_watts, 27); // 12W + 15W
+    assert_eq!(sim.device(poe_sw).unwrap().power.current_load_watts, 82); // 55W own + 27W PoE
+    assert_eq!(sim.link_poe_watts(cam_link), Some((poe_sw, cam, 12)));
+
+    // Lower PoE Switch budget to 15W -> first port (12W cam) stays on, second port (15W AP) exceeds budget!
+    sim.device_mut(poe_sw).unwrap().power.poe_budget_watts = 15;
+    sim.recompute_power_grid(false);
+    assert!(sim.device(cam).unwrap().is_powered());
+    assert!(!sim.device(ap).unwrap().is_powered());
+
+    // Restore budget and verify PoE++ Injector feeds a 45W PTZ Dome Camera via its poe0 port
+    sim.device_mut(poe_sw).unwrap().power.poe_budget_watts = 180;
+    sim.recompute_power_grid(false);
+    let poe_p2 = sim.device(poe_sw).unwrap().ports[2].id;
+    let inj_data = sim.device(inj).unwrap().port_by_name("data0").unwrap().id;
+    let inj_poe = sim.device(inj).unwrap().port_by_name("poe0").unwrap().id;
+    let ptz_eth0 = sim.device(ptz).unwrap().ports[0].id;
+    sim.connect_ports(poe_sw, poe_p2, inj, inj_data).unwrap();
+    sim.connect_ports(inj, inj_poe, ptz, ptz_eth0).unwrap();
+    assert!(sim.device(ptz).unwrap().is_powered());
+    assert_eq!(sim.device(inj).unwrap().power.poe_load_watts, 45);
+
+    // Assign IPs and ping from IP Camera -> PTZ Dome Camera through PoE+ Switch -> PoE++ Injector!
+    sim.device_mut(cam).unwrap().ports[0].ip = Some(Ipv4Addr::new(10, 10, 0, 10));
+    sim.device_mut(cam).unwrap().ports[0].subnet_mask = Some(Ipv4Addr::MASK_24);
+    sim.device_mut(ptz).unwrap().ports[0].ip = Some(Ipv4Addr::new(10, 10, 0, 20));
+    sim.device_mut(ptz).unwrap().ports[0].subnet_mask = Some(Ipv4Addr::MASK_24);
+    sim.send_ping(cam, Ipv4Addr::new(10, 10, 0, 20)).unwrap();
+    sim.step_n(200);
+    assert!(sim.events.iter().any(|e| {
+        e.node_id == cam
+            && e.action == SimAction::Delivered
+            && e.protocol == "ICMP-REP"
+            && e.reason.contains("Echo Reply")
+    }));
+}

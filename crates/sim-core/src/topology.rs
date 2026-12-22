@@ -165,6 +165,7 @@ impl TopologySnapshot {
                 || a.firewall != b.firewall
                 || a.power.power_switch != b.power.power_switch
                 || a.power.max_watts != b.power.max_watts
+                || a.power.poe_budget_watts != b.power.poe_budget_watts
                 || a.power.tripped != b.power.tripped
                 || a.ports.len() != b.ports.len()
             {
