@@ -1,0 +1,3506 @@
+use crate::palette::PaletteItemKind;
+use crate::theme;
+use egui::{
+    Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
+};
+use sim_core::{
+    CableColor, Device, Link, LinkId, NodeId, NodeKind, PacketVisualKind, PortId, PowerLink,
+    PowerLinkId, Rack, RackId, ServerRole, Simulation,
+};
+use std::collections::HashMap;
+
+// 19-inch Rack Cabinet dimensions in world coordinates
+const RACK_WIDTH: f32 = 348.0;
+const RACK_HEADER_H: f32 = 34.0;
+const RACK_FOOTER_H: f32 = 14.0;
+const RACK_RAIL_W: f32 = 26.0;
+const RACK_SLOT_H: f32 = 52.0;
+const RACK_SLOT_PAD: f32 = 3.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolMode {
+    Select,
+    PatchCable,
+    PowerCord,
+    Ping,
+}
+
+/// Independent per-layer opacity controls (`0.0..=1.0`) for readability.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayerOpacity {
+    pub data: f32,
+    pub power: f32,
+    pub gear: f32,
+}
+
+impl LayerOpacity {
+    pub const fn all_full() -> Self {
+        Self {
+            data: 1.0,
+            power: 1.0,
+            gear: 1.0,
+        }
+    }
+
+    pub fn is_all_full(&self) -> bool {
+        self.data >= 0.99 && self.power >= 0.99 && self.gear >= 0.99
+    }
+
+    pub fn solo_data(&mut self) {
+        self.data = 1.0;
+        self.power = 0.15;
+        self.gear = 0.70;
+    }
+
+    pub fn solo_power(&mut self) {
+        self.data = 0.15;
+        self.power = 1.0;
+        self.gear = 0.70;
+    }
+
+    pub fn solo_gear(&mut self) {
+        self.data = 0.15;
+        self.power = 0.15;
+        self.gear = 1.0;
+    }
+}
+
+fn fade_color(c: Color32, alpha: f32) -> Color32 {
+    if alpha >= 0.999 {
+        return c;
+    }
+    let a = ((c.a() as f32) * alpha.clamp(0.0, 1.0)).round() as u8;
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+fn fade_stroke(s: Stroke, alpha: f32) -> Stroke {
+    Stroke::new(s.width, fade_color(s.color, alpha))
+}
+
+pub struct PortPickerPopup {
+    pub node_id: NodeId,
+    pub screen_pos: Pos2,
+}
+
+pub struct CanvasState {
+    pub pan: Vec2,
+    pub zoom: f32,
+    pub selected_rack: Option<RackId>,
+    pub selected_node: Option<NodeId>,
+    pub selected_link: Option<LinkId>,
+    pub selected_power_link: Option<PowerLinkId>,
+    pub dragging_rack: Option<(RackId, Vec2)>,
+    pub dragging_floor_node: Option<(NodeId, Vec2)>,
+    pub dragging_rack_node: Option<NodeId>,
+    pub dragging_cable_waypoint: Option<(LinkId, usize)>,
+    pub dragging_power_waypoint: Option<(PowerLinkId, usize)>,
+    pub cable_from: Option<(NodeId, PortId)>,
+    pub power_from: Option<NodeId>,
+    pub ping_source: Option<NodeId>,
+    pub port_picker: Option<PortPickerPopup>,
+    pub status_toast: Option<(String, Color32, f64)>,
+}
+
+impl Default for CanvasState {
+    fn default() -> Self {
+        Self {
+            pan: Vec2::ZERO,
+            zoom: 1.0,
+            selected_rack: None,
+            selected_node: None,
+            selected_link: None,
+            selected_power_link: None,
+            dragging_rack: None,
+            dragging_floor_node: None,
+            dragging_rack_node: None,
+            dragging_cable_waypoint: None,
+            dragging_power_waypoint: None,
+            cable_from: None,
+            power_from: None,
+            ping_source: None,
+            port_picker: None,
+            status_toast: None,
+        }
+    }
+}
+
+pub struct CanvasOutcome {
+    pub triggered_ping: bool,
+    pub topology_changed: bool,
+}
+
+impl CanvasState {
+    pub fn reset_view(&mut self) {
+        self.pan = Vec2::ZERO;
+        self.zoom = 1.0;
+    }
+
+    pub fn set_toast(&mut self, msg: impl Into<String>, color: Color32, now_secs: f64) {
+        self.status_toast = Some((msg.into(), color, now_secs + 3.8));
+    }
+
+    pub fn world_to_screen(&self, rect: Rect, world: Pos2) -> Pos2 {
+        rect.center() + (world.to_vec2() + self.pan) * self.zoom
+    }
+
+    pub fn screen_to_world(&self, rect: Rect, screen: Pos2) -> Pos2 {
+        ((screen - rect.center()) / self.zoom - self.pan).to_pos2()
+    }
+}
+
+/// Sampled smooth screen-space curve for a patch cable (cubic Bezier when auto-routed,
+/// or centripetal Catmull-Rom spline through every user-placed bend waypoint).
+#[derive(Clone)]
+struct CablePath {
+    pts: Vec<Pos2>,
+    cum_len: Vec<f32>,
+    total_len: f32,
+    /// Start index in `pts` for each control segment `0..num_segments`.
+    seg_starts: Vec<usize>,
+}
+
+impl CablePath {
+    fn from_bezier(a: Pos2, c1: Pos2, c2: Pos2, b: Pos2) -> Self {
+        const SEGMENTS: usize = 28;
+        let mut pts = Vec::with_capacity(SEGMENTS + 1);
+        for i in 0..=SEGMENTS {
+            let t = i as f32 / SEGMENTS as f32;
+            let u = 1.0 - t;
+            let tt = t * t;
+            let uu = u * u;
+            let uuu = uu * u;
+            let ttt = tt * t;
+            pts.push(Pos2::new(
+                uuu * a.x + 3.0 * uu * t * c1.x + 3.0 * u * tt * c2.x + ttt * b.x,
+                uuu * a.y + 3.0 * uu * t * c1.y + 3.0 * u * tt * c2.y + ttt * b.y,
+            ));
+        }
+        Self::build(pts, vec![0])
+    }
+
+    fn from_waypoints(controls: Vec<Pos2>) -> Self {
+        const SAMPLES_PER_SEG: usize = 14;
+        let n = controls.len();
+        if n < 2 {
+            let p = controls.first().copied().unwrap_or(Pos2::ZERO);
+            return Self::build(vec![p, p], vec![0]);
+        }
+        let mut pts = Vec::with_capacity((n - 1) * SAMPLES_PER_SEG + 1);
+        let mut seg_starts = Vec::with_capacity(n - 1);
+
+        for seg in 0..(n - 1) {
+            seg_starts.push(pts.len());
+            let p1 = controls[seg];
+            let p2 = controls[seg + 1];
+            let p0 = if seg == 0 {
+                p1 + (p1 - p2)
+            } else {
+                controls[seg - 1]
+            };
+            let p3 = if seg + 2 >= n {
+                p2 + (p2 - p1)
+            } else {
+                controls[seg + 2]
+            };
+
+            let count = if seg + 1 == n - 1 {
+                SAMPLES_PER_SEG + 1
+            } else {
+                SAMPLES_PER_SEG
+            };
+            for i in 0..count {
+                let t = i as f32 / SAMPLES_PER_SEG as f32;
+                pts.push(eval_catmull_rom(p0, p1, p2, p3, t));
+            }
+        }
+        Self::build(pts, seg_starts)
+    }
+
+    fn build(pts: Vec<Pos2>, seg_starts: Vec<usize>) -> Self {
+        let mut cum_len = Vec::with_capacity(pts.len());
+        let mut acc = 0.0_f32;
+        cum_len.push(0.0);
+        for w in pts.windows(2) {
+            acc += w[0].distance(w[1]);
+            cum_len.push(acc);
+        }
+        Self {
+            pts,
+            cum_len,
+            total_len: acc.max(1e-4),
+            seg_starts,
+        }
+    }
+
+    fn start(&self) -> Pos2 {
+        self.pts.first().copied().unwrap_or(Pos2::ZERO)
+    }
+
+    fn end(&self) -> Pos2 {
+        self.pts.last().copied().unwrap_or(Pos2::ZERO)
+    }
+
+    /// Evaluate position at normalized arc-length fraction `t` in `[0.0, 1.0]`.
+    fn eval(&self, t: f32) -> Pos2 {
+        let target = t.clamp(0.0, 1.0) * self.total_len;
+        let idx = match self
+            .cum_len
+            .binary_search_by(|v| v.partial_cmp(&target).unwrap_or(std::cmp::Ordering::Equal))
+        {
+            Ok(i) => return self.pts[i],
+            Err(i) => i,
+        };
+        if idx == 0 {
+            return self.start();
+        }
+        if idx >= self.pts.len() {
+            return self.end();
+        }
+        let d0 = self.cum_len[idx - 1];
+        let d1 = self.cum_len[idx];
+        let span = (d1 - d0).max(1e-5);
+        let frac = ((target - d0) / span).clamp(0.0, 1.0);
+        self.pts[idx - 1].lerp(self.pts[idx], frac)
+    }
+
+    /// Evaluate midpoint along control segment `seg_idx` (for drawing `+` add-bend handles).
+    fn segment_midpoint(&self, seg_idx: usize) -> Pos2 {
+        let start_i = self.seg_starts.get(seg_idx).copied().unwrap_or(0);
+        let end_i = self
+            .seg_starts
+            .get(seg_idx + 1)
+            .copied()
+            .unwrap_or_else(|| self.pts.len().saturating_sub(1));
+        let mid_i = (start_i + end_i) / 2;
+        self.pts.get(mid_i).copied().unwrap_or_else(|| self.eval(0.5))
+    }
+
+    /// Returns `(distance_px, control_segment_index)` closest to `p`.
+    fn closest_segment(&self, p: Pos2) -> (f32, usize) {
+        let mut best_d = f32::MAX;
+        let mut best_pt_idx = 0usize;
+        for (i, w) in self.pts.windows(2).enumerate() {
+            let d = point_to_segment_dist(p, w[0], w[1]);
+            if d < best_d {
+                best_d = d;
+                best_pt_idx = i;
+            }
+        }
+        // Map sampled point index back to control segment index
+        let mut seg = 0usize;
+        for (s_idx, &start) in self.seg_starts.iter().enumerate() {
+            if best_pt_idx >= start {
+                seg = s_idx;
+            }
+        }
+        (best_d, seg)
+    }
+
+    fn draw(&self, painter: &egui::Painter, stroke: Stroke, offset: Vec2) {
+        if offset == Vec2::ZERO {
+            painter.add(egui::Shape::line(self.pts.clone(), stroke));
+        } else {
+            let shifted: Vec<Pos2> = self.pts.iter().map(|&p| p + offset).collect();
+            painter.add(egui::Shape::line(shifted, stroke));
+        }
+    }
+}
+
+fn eval_catmull_rom(p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2, t: f32) -> Pos2 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let x = 0.5
+        * ((2.0 * p1.x)
+            + (-p0.x + p2.x) * t
+            + (2.0 * p0.x - 5.0 * p1.x + 4.0 * p2.x - p3.x) * t2
+            + (-p0.x + 3.0 * p1.x - 3.0 * p2.x + p3.x) * t3);
+    let y = 0.5
+        * ((2.0 * p1.y)
+            + (-p0.y + p2.y) * t
+            + (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * t2
+            + (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * t3);
+    Pos2::new(x, y)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn show_canvas(
+    ui: &mut egui::Ui,
+    sim: &mut Simulation,
+    state: &mut CanvasState,
+    tool_mode: ToolMode,
+    active_cable_color: CableColor,
+    layers: &mut LayerOpacity,
+    sub_tick_alpha: f32,
+    dragging_palette: &mut Option<PaletteItemKind>,
+) -> CanvasOutcome {
+    let mut outcome = CanvasOutcome {
+        triggered_ping: false,
+        topology_changed: false,
+    };
+
+    let gear_alpha = layers.gear.clamp(0.0, 1.0);
+    let data_alpha = layers.data.clamp(0.0, 1.0);
+    let power_alpha = layers.power.clamp(0.0, 1.0);
+    let data_interactive = data_alpha >= 0.30 || tool_mode == ToolMode::PatchCable;
+    let power_interactive = power_alpha >= 0.30 || tool_mode == ToolMode::PowerCord;
+
+    let now_secs = ui.input(|i| i.time);
+    let available = ui.available_rect_before_wrap();
+    let (rect, response) = ui.allocate_exact_size(available.size(), Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+
+    // 1. Background + Infinite Scaled Grid
+    painter.rect_filled(rect, CornerRadius::ZERO, theme::BG_CANVAS);
+    draw_infinite_grid(&painter, rect, state);
+
+    // 2. Zoom centered on cursor
+    if response.hovered() {
+        let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll_y.abs() > 0.01 {
+            if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
+                let before_world = state.screen_to_world(rect, pointer);
+                let factor = (1.0 + scroll_y * 0.0018).clamp(0.82, 1.22);
+                state.zoom = (state.zoom * factor).clamp(0.35, 2.3);
+                let after_world = state.screen_to_world(rect, pointer);
+                state.pan += after_world - before_world;
+            }
+        }
+    }
+
+    // 3. Pan with middle or right mouse drag
+    let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+    if response.dragged_by(egui::PointerButton::Middle)
+        || response.dragged_by(egui::PointerButton::Secondary)
+    {
+        state.pan += response.drag_delta() / state.zoom;
+    }
+
+    // Precompute screen rects of all racks
+    let rack_ids: Vec<RackId> = sim.racks.keys().copied().collect();
+    let mut rack_rects: HashMap<RackId, Rect> = HashMap::with_capacity(rack_ids.len());
+    for &rid in &rack_ids {
+        let rack = &sim.racks[&rid];
+        rack_rects.insert(rid, rack_screen_rect(rect, state, rack));
+    }
+
+    // Precompute screen rects of all devices (rack-mounted OR floor-standing), RJ45 port anchors, and AC power sockets
+    let node_ids: Vec<NodeId> = sim.devices.keys().copied().collect();
+    let mut node_rects: Vec<(NodeId, Rect)> = Vec::with_capacity(node_ids.len());
+    let mut port_anchors: HashMap<(NodeId, PortId), Pos2> = HashMap::new();
+    let mut power_anchors: HashMap<NodeId, Pos2> = HashMap::with_capacity(node_ids.len());
+
+    for &nid in &node_ids {
+        let dev = &sim.devices[&nid];
+        let dev_rect = device_screen_rect(rect, state, dev, &rack_rects);
+        node_rects.push((nid, dev_rect));
+
+        if dev.kind != NodeKind::Cloud {
+            power_anchors.insert(nid, power_socket_screen_pos(dev, dev_rect, &rack_rects, state.zoom));
+        }
+
+        if dev.rack_mount.is_some() {
+            for (idx, p) in dev.ports.iter().enumerate() {
+                let anchor = rack_port_screen_pos(dev_rect, idx, dev.ports.len());
+                port_anchors.insert((nid, p.id), anchor);
+            }
+        } else {
+            for (idx, p) in dev.ports.iter().enumerate() {
+                let anchor = floor_port_screen_pos(dev_rect, idx, dev.ports.len());
+                port_anchors.insert((nid, p.id), anchor);
+            }
+        }
+    }
+
+    // Precompute routed curves for all patch cables (honoring custom waypoints)
+    let mut link_curves: HashMap<LinkId, CablePath> = HashMap::with_capacity(sim.links.len());
+    for link in sim.links.values() {
+        if let (Some(&pa), Some(&pb)) = (
+            port_anchors.get(&(link.node_a, link.port_a)),
+            port_anchors.get(&(link.node_b, link.port_b)),
+        ) {
+            let curve = compute_patch_cable_path(sim, link, pa, pb, &rack_rects, rect, state);
+            link_curves.insert(link.id, curve);
+        }
+    }
+
+    // Precompute routed curves for all AC power cords
+    let mut power_curves: HashMap<PowerLinkId, CablePath> =
+        HashMap::with_capacity(sim.power_links.len());
+    if power_alpha > 0.01 || tool_mode == ToolMode::PowerCord {
+        for pl in sim.power_links.values() {
+            if let (Some(&pa), Some(&pb)) = (
+                power_anchors.get(&pl.source_node),
+                power_anchors.get(&pl.target_node),
+            ) {
+                let curve = compute_power_cord_path(sim, pl, pa, pb, &rack_rects, rect, state);
+                power_curves.insert(pl.id, curve);
+            }
+        }
+    }
+
+    // Determine rack snap target if dragging rack-mountable hardware (from palette OR re-racking)
+    let active_rack_drag_info: Option<(u8, Option<NodeId>)> = match *dragging_palette {
+        Some(item) if item.is_rack_mountable() => item.rack_units().map(|h| (h, None)),
+        _ => state
+            .dragging_rack_node
+            .and_then(|nid| sim.device(nid)?.rack_units().map(|h| (h, Some(nid)))),
+    };
+
+    let interact_pos = ui.input(|i| i.pointer.interact_pos()).or(pointer_pos);
+    let snap_candidate: Option<(RackId, u8, u8, bool)> =
+        active_rack_drag_info.and_then(|(height_u, ignore_node)| {
+            let mp = interact_pos?;
+            find_rack_slot_under_cursor(sim, &rack_rects, mp, height_u, ignore_node)
+        });
+
+    // 4. Handle Palette Drag-and-Drop release
+    if let Some(item) = *dragging_palette {
+        if ui.input(|i| i.pointer.any_released()) {
+            if let Some(mp) = interact_pos {
+                if rect.contains(mp) {
+                    match item {
+                        PaletteItemKind::Rack(u_slots) => {
+                            let world = state.screen_to_world(rect, mp);
+                            let rid =
+                                sim.add_rack(None, sim_core::Vec2::new(world.x, world.y), u_slots);
+                            state.selected_rack = Some(rid);
+                            state.selected_node = None;
+                            state.selected_link = None;
+                            outcome.topology_changed = true;
+                            state.set_toast(
+                                format!("Placed {u_slots}U Server Rack — now drag hardware into its U-slots!"),
+                                theme::ACCENT_CYAN,
+                                now_secs,
+                            );
+                        }
+                        item if item.is_rack_mountable() => {
+                            if let Some((rid, slot_u, _h, valid)) = snap_candidate {
+                                if valid {
+                                    let add_res = match item {
+                                        PaletteItemKind::Server(role) => {
+                                            sim.add_server_in_rack(role, rid, slot_u)
+                                        }
+                                        PaletteItemKind::Device(kind) => {
+                                            sim.add_device_in_rack(kind, rid, slot_u)
+                                        }
+                                        PaletteItemKind::Rack(_) => unreachable!(),
+                                    };
+                                    match add_res {
+                                        Ok(nid) => {
+                                            state.selected_node = Some(nid);
+                                            state.selected_rack = None;
+                                            state.selected_link = None;
+                                            outcome.topology_changed = true;
+                                            let rname = sim.racks[&rid].name.clone();
+                                            state.set_toast(
+                                                format!(
+                                                    "Mounted {} in {} at {}U",
+                                                    item.display_name(),
+                                                    rname,
+                                                    slot_u
+                                                ),
+                                                theme::ACCENT_EMERALD,
+                                                now_secs,
+                                            );
+                                        }
+                                        Err(e) => state.set_toast(e, theme::ACCENT_RED, now_secs),
+                                    }
+                                } else {
+                                    state.set_toast(
+                                        "That U-slot is occupied or too small for this hardware!",
+                                        theme::ACCENT_RED,
+                                        now_secs,
+                                    );
+                                }
+                            } else {
+                                state.set_toast(
+                                    format!(
+                                        "{} must be mounted inside a Rack U-slot! Place a Rack first.",
+                                        item.display_name()
+                                    ),
+                                    theme::ACCENT_AMBER,
+                                    now_secs,
+                                );
+                            }
+                        }
+                        PaletteItemKind::Device(kind) => {
+                            let world = state.screen_to_world(rect, mp);
+                            let nid =
+                                sim.add_device(kind, sim_core::Vec2::new(world.x, world.y));
+                            state.selected_node = Some(nid);
+                            state.selected_rack = None;
+                            state.selected_link = None;
+                            outcome.topology_changed = true;
+                        }
+                        PaletteItemKind::Server(_) => unreachable!(),
+                    }
+                }
+            }
+            *dragging_palette = None;
+        }
+    }
+
+    // Hit testing
+    let hovered_port: Option<(NodeId, PortId, Pos2)> = pointer_pos.and_then(|mp| {
+        let hit_radius = (10.5 * state.zoom).clamp(7.0, 14.5);
+        for (&(nid, pid), &anchor) in &port_anchors {
+            if anchor.distance(mp) <= hit_radius {
+                return Some((nid, pid, anchor));
+            }
+        }
+        None
+    });
+
+    let hovered_power_socket: Option<(NodeId, Pos2)> = pointer_pos.and_then(|mp| {
+        if !power_interactive {
+            return None;
+        }
+        let hit_radius = (10.0 * state.zoom).clamp(7.0, 14.0);
+        for (&nid, &anchor) in &power_anchors {
+            if anchor.distance(mp) <= hit_radius {
+                return Some((nid, anchor));
+            }
+        }
+        None
+    });
+
+    let hovered_node: Option<NodeId> = pointer_pos.and_then(|mp| {
+        node_rects
+            .iter()
+            .rev()
+            .find(|(_, r)| r.contains(mp))
+            .map(|(nid, _)| *nid)
+    });
+
+    let hovered_rack: Option<RackId> = pointer_pos.and_then(|mp| {
+        rack_ids
+            .iter()
+            .rev()
+            .find(|rid| rack_rects.get(rid).is_some_and(|r| r.contains(mp)))
+            .copied()
+    });
+
+    let hovered_link: Option<(LinkId, usize)> =
+        if data_interactive && hovered_port.is_none() && hovered_power_socket.is_none() {
+            pointer_pos.and_then(|mp| {
+                let mut best: Option<(LinkId, usize, f32)> = None;
+                for (&lid, curve) in &link_curves {
+                    let (d, seg) = curve.closest_segment(mp);
+                    if d < 9.0 && best.is_none_or(|(_, _, bd)| d < bd) {
+                        best = Some((lid, seg, d));
+                    }
+                }
+                if let Some((lid, seg, d)) = best {
+                    if hovered_node.is_none() || state.selected_link == Some(lid) || d < 5.5 {
+                        return Some((lid, seg));
+                    }
+                }
+                None
+            })
+        } else {
+            None
+        };
+
+    let hovered_power_link: Option<(PowerLinkId, usize)> = if power_interactive
+        && hovered_port.is_none()
+        && hovered_power_socket.is_none()
+        && hovered_link.is_none()
+    {
+        pointer_pos.and_then(|mp| {
+            let mut best: Option<(PowerLinkId, usize, f32)> = None;
+            for (&plid, curve) in &power_curves {
+                let (d, seg) = curve.closest_segment(mp);
+                if d < 9.5 && best.is_none_or(|(_, _, bd)| d < bd) {
+                    best = Some((plid, seg, d));
+                }
+            }
+            if let Some((plid, seg, d)) = best {
+                if hovered_node.is_none() || state.selected_power_link == Some(plid) || d < 5.5 {
+                    return Some((plid, seg));
+                }
+            }
+            None
+        })
+    } else {
+        None
+    };
+
+    // Hit-test existing waypoint handles & '+' midpoint handles on the currently selected cable or power cord
+    let hovered_waypoint: Option<(LinkId, usize)> = if data_interactive {
+        state.selected_link.and_then(|lid| {
+            let mp = pointer_pos?;
+            let link = sim.links.get(&lid)?;
+            for (idx, wp) in link.waypoints.iter().enumerate() {
+                let sp = state.world_to_screen(rect, Pos2::new(wp.x, wp.y));
+                if sp.distance(mp) <= 10.5 {
+                    return Some((lid, idx));
+                }
+            }
+            None
+        })
+    } else {
+        None
+    };
+
+    let hovered_midpoint: Option<(LinkId, usize)> =
+        if data_interactive && hovered_waypoint.is_none() {
+            state.selected_link.and_then(|lid| {
+                let mp = pointer_pos?;
+                let curve = link_curves.get(&lid)?;
+                let seg_count = curve.seg_starts.len();
+                for seg_idx in 0..seg_count {
+                    let mid = curve.segment_midpoint(seg_idx);
+                    if mid.distance(mp) <= 10.5 {
+                        return Some((lid, seg_idx));
+                    }
+                }
+                None
+            })
+        } else {
+            None
+        };
+
+    let hovered_power_waypoint: Option<(PowerLinkId, usize)> = if power_interactive {
+        state.selected_power_link.and_then(|plid| {
+            let mp = pointer_pos?;
+            let pl = sim.power_links.get(&plid)?;
+            for (idx, wp) in pl.waypoints.iter().enumerate() {
+                let sp = state.world_to_screen(rect, Pos2::new(wp.x, wp.y));
+                if sp.distance(mp) <= 10.5 {
+                    return Some((plid, idx));
+                }
+            }
+            None
+        })
+    } else {
+        None
+    };
+
+    let hovered_power_midpoint: Option<(PowerLinkId, usize)> =
+        if power_interactive && hovered_power_waypoint.is_none() {
+            state.selected_power_link.and_then(|plid| {
+                let mp = pointer_pos?;
+                let curve = power_curves.get(&plid)?;
+                for seg_idx in 0..curve.seg_starts.len() {
+                    let mid = curve.segment_midpoint(seg_idx);
+                    if mid.distance(mp) <= 10.5 {
+                        return Some((plid, seg_idx));
+                    }
+                }
+                None
+            })
+        } else {
+            None
+        };
+
+    // 5. Handle Pointer Interactions
+    let popup_open = state.port_picker.is_some();
+    if !popup_open && dragging_palette.is_none() {
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            state.cable_from = None;
+            state.power_from = None;
+            state.ping_source = None;
+            state.port_picker = None;
+            state.dragging_rack_node = None;
+            state.dragging_cable_waypoint = None;
+            state.dragging_power_waypoint = None;
+        }
+
+        // Right-click on an existing waypoint handle deletes that bend point
+        if response.clicked_by(egui::PointerButton::Secondary) {
+            if let Some((lid, wp_idx)) = hovered_waypoint {
+                if let Some(link) = sim.links.get_mut(&lid) {
+                    if wp_idx < link.waypoints.len() {
+                        link.waypoints.remove(wp_idx);
+                        state.set_toast("Removed cable bend point", theme::TEXT_SECONDARY, now_secs);
+                    }
+                }
+            } else if let Some((plid, wp_idx)) = hovered_power_waypoint {
+                if let Some(pl) = sim.power_links.get_mut(&plid) {
+                    if wp_idx < pl.waypoints.len() {
+                        pl.waypoints.remove(wp_idx);
+                        state.set_toast(
+                            "Removed power cord bend point",
+                            theme::TEXT_SECONDARY,
+                            now_secs,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Start Drag
+        if response.drag_started_by(egui::PointerButton::Primary) {
+            if let Some(mp) = pointer_pos {
+                if let Some((lid, wp_idx)) = hovered_waypoint {
+                    state.dragging_cable_waypoint = Some((lid, wp_idx));
+                } else if let Some((lid, seg_idx)) = hovered_midpoint {
+                    let world = state.screen_to_world(rect, mp);
+                    if let Some(link) = sim.links.get_mut(&lid) {
+                        let insert_at = seg_idx.min(link.waypoints.len());
+                        link.waypoints
+                            .insert(insert_at, sim_core::Vec2::new(world.x, world.y));
+                        state.dragging_cable_waypoint = Some((lid, insert_at));
+                    }
+                } else if let Some((plid, wp_idx)) = hovered_power_waypoint {
+                    state.dragging_power_waypoint = Some((plid, wp_idx));
+                } else if let Some((plid, seg_idx)) = hovered_power_midpoint {
+                    let world = state.screen_to_world(rect, mp);
+                    if let Some(pl) = sim.power_links.get_mut(&plid) {
+                        let insert_at = seg_idx.min(pl.waypoints.len());
+                        pl.waypoints
+                            .insert(insert_at, sim_core::Vec2::new(world.x, world.y));
+                        state.dragging_power_waypoint = Some((plid, insert_at));
+                    }
+                } else if tool_mode == ToolMode::Select
+                    && hovered_port.is_none()
+                    && hovered_power_socket.is_none()
+                {
+                    if let Some((lid, seg_idx)) = hovered_link {
+                        let world = state.screen_to_world(rect, mp);
+                        state.selected_link = Some(lid);
+                        state.selected_power_link = None;
+                        state.selected_node = None;
+                        state.selected_rack = None;
+                        if let Some(link) = sim.links.get_mut(&lid) {
+                            let insert_at = seg_idx.min(link.waypoints.len());
+                            link.waypoints
+                                .insert(insert_at, sim_core::Vec2::new(world.x, world.y));
+                            state.dragging_cable_waypoint = Some((lid, insert_at));
+                        }
+                    } else if let Some((plid, seg_idx)) = hovered_power_link {
+                        let world = state.screen_to_world(rect, mp);
+                        state.selected_power_link = Some(plid);
+                        state.selected_link = None;
+                        state.selected_node = None;
+                        state.selected_rack = None;
+                        if let Some(pl) = sim.power_links.get_mut(&plid) {
+                            let insert_at = seg_idx.min(pl.waypoints.len());
+                            pl.waypoints
+                                .insert(insert_at, sim_core::Vec2::new(world.x, world.y));
+                            state.dragging_power_waypoint = Some((plid, insert_at));
+                        }
+                    } else if let Some(nid) = hovered_node {
+                        state.selected_node = Some(nid);
+                        state.selected_rack = None;
+                        state.selected_link = None;
+                        state.selected_power_link = None;
+                        if sim.devices[&nid].rack_mount.is_some() {
+                            state.dragging_rack_node = Some(nid);
+                        } else {
+                            let world_mouse = state.screen_to_world(rect, mp);
+                            let dev_pos = sim.devices[&nid].position;
+                            state.dragging_floor_node = Some((
+                                nid,
+                                Vec2::new(dev_pos.x - world_mouse.x, dev_pos.y - world_mouse.y),
+                            ));
+                        }
+                    } else if let Some(rid) = hovered_rack {
+                        let world_mouse = state.screen_to_world(rect, mp);
+                        let rack_pos = sim.racks[&rid].position;
+                        state.dragging_rack = Some((
+                            rid,
+                            Vec2::new(rack_pos.x - world_mouse.x, rack_pos.y - world_mouse.y),
+                        ));
+                        state.selected_rack = Some(rid);
+                        state.selected_node = None;
+                        state.selected_link = None;
+                        state.selected_power_link = None;
+                    }
+                }
+            }
+        }
+
+        // Continue Drag
+        if response.dragged_by(egui::PointerButton::Primary) {
+            if let Some((lid, wp_idx)) = state.dragging_cable_waypoint {
+                if let Some(mp) = pointer_pos {
+                    let world = state.screen_to_world(rect, mp);
+                    if let Some(link) = sim.links.get_mut(&lid) {
+                        if let Some(wp) = link.waypoints.get_mut(wp_idx) {
+                            wp.x = world.x;
+                            wp.y = world.y;
+                        }
+                    }
+                }
+            } else if let Some((plid, wp_idx)) = state.dragging_power_waypoint {
+                if let Some(mp) = pointer_pos {
+                    let world = state.screen_to_world(rect, mp);
+                    if let Some(pl) = sim.power_links.get_mut(&plid) {
+                        if let Some(wp) = pl.waypoints.get_mut(wp_idx) {
+                            wp.x = world.x;
+                            wp.y = world.y;
+                        }
+                    }
+                }
+            } else if let Some((rid, offset)) = state.dragging_rack {
+                if let Some(mp) = pointer_pos {
+                    let world_mouse = state.screen_to_world(rect, mp);
+                    let new_x = world_mouse.x + offset.x;
+                    let new_y = world_mouse.y + offset.y;
+                    let mut delta = Vec2::ZERO;
+                    if let Some(r) = sim.rack_mut(rid) {
+                        delta = Vec2::new(new_x - r.position.x, new_y - r.position.y);
+                        r.position.x = new_x;
+                        r.position.y = new_y;
+                    }
+                    if delta != Vec2::ZERO {
+                        let intra_links: Vec<LinkId> = sim
+                            .links
+                            .values()
+                            .filter(|l| {
+                                !l.waypoints.is_empty()
+                                    && sim
+                                        .device(l.node_a)
+                                        .and_then(|d| d.rack_mount)
+                                        .is_some_and(|m| m.rack_id == rid)
+                                    && sim
+                                        .device(l.node_b)
+                                        .and_then(|d| d.rack_mount)
+                                        .is_some_and(|m| m.rack_id == rid)
+                            })
+                            .map(|l| l.id)
+                            .collect();
+                        for lid in intra_links {
+                            if let Some(l) = sim.links.get_mut(&lid) {
+                                for wp in &mut l.waypoints {
+                                    wp.x += delta.x;
+                                    wp.y += delta.y;
+                                }
+                            }
+                        }
+                        let intra_plinks: Vec<PowerLinkId> = sim
+                            .power_links
+                            .values()
+                            .filter(|pl| {
+                                !pl.waypoints.is_empty()
+                                    && sim
+                                        .device(pl.source_node)
+                                        .and_then(|d| d.rack_mount)
+                                        .is_some_and(|m| m.rack_id == rid)
+                                    && sim
+                                        .device(pl.target_node)
+                                        .and_then(|d| d.rack_mount)
+                                        .is_some_and(|m| m.rack_id == rid)
+                            })
+                            .map(|pl| pl.id)
+                            .collect();
+                        for plid in intra_plinks {
+                            if let Some(pl) = sim.power_links.get_mut(&plid) {
+                                for wp in &mut pl.waypoints {
+                                    wp.x += delta.x;
+                                    wp.y += delta.y;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if let Some((nid, offset)) = state.dragging_floor_node {
+                if let Some(mp) = pointer_pos {
+                    let world_mouse = state.screen_to_world(rect, mp);
+                    if let Some(dev) = sim.device_mut(nid) {
+                        dev.position.x = world_mouse.x + offset.x;
+                        dev.position.y = world_mouse.y + offset.y;
+                    }
+                }
+            } else if state.dragging_rack_node.is_none()
+                && tool_mode == ToolMode::Select
+                && hovered_node.is_none()
+                && hovered_rack.is_none()
+                && hovered_link.is_none()
+                && hovered_power_link.is_none()
+            {
+                state.pan += response.drag_delta() / state.zoom;
+            }
+        }
+
+        // Drop dragged items
+        if response.drag_stopped() {
+            state.dragging_cable_waypoint = None;
+            state.dragging_power_waypoint = None;
+            if let Some(nid) = state.dragging_rack_node.take() {
+                if let Some((rid, slot_u, _h, valid)) = snap_candidate {
+                    if valid {
+                        if let Err(e) = sim.move_device_to_rack_slot(nid, rid, slot_u) {
+                            state.set_toast(e, theme::ACCENT_RED, now_secs);
+                        } else {
+                            outcome.topology_changed = true;
+                        }
+                    } else {
+                        state.set_toast(
+                            "Target U-slot is occupied or does not fit",
+                            theme::ACCENT_RED,
+                            now_secs,
+                        );
+                    }
+                } else {
+                    state.set_toast(
+                        "Rack hardware stays inside a rack — drop onto an open U-slot to move",
+                        theme::ACCENT_AMBER,
+                        now_secs,
+                    );
+                }
+            }
+            state.dragging_rack = None;
+            state.dragging_floor_node = None;
+        }
+
+        // Left Click
+        if response.clicked_by(egui::PointerButton::Primary) {
+            match tool_mode {
+                ToolMode::Select => {
+                    if let Some((nid, _)) = hovered_power_socket {
+                        handle_power_click(sim, state, nid, now_secs);
+                    } else if let Some((nid, pid, _)) = hovered_port {
+                        handle_port_click(sim, state, nid, pid, active_cable_color, now_secs);
+                    } else if let Some((lid, _)) = hovered_link {
+                        state.selected_link = Some(lid);
+                        state.selected_power_link = None;
+                        state.selected_node = None;
+                        state.selected_rack = None;
+                        state.cable_from = None;
+                        state.power_from = None;
+                    } else if let Some((plid, _)) = hovered_power_link {
+                        state.selected_power_link = Some(plid);
+                        state.selected_link = None;
+                        state.selected_node = None;
+                        state.selected_rack = None;
+                        state.cable_from = None;
+                        state.power_from = None;
+                    } else if let Some(nid) = hovered_node {
+                        state.selected_node = Some(nid);
+                        state.selected_rack = None;
+                        state.selected_link = None;
+                        state.selected_power_link = None;
+                        state.cable_from = None;
+                        state.power_from = None;
+                    } else if let Some(rid) = hovered_rack {
+                        state.selected_rack = Some(rid);
+                        state.selected_node = None;
+                        state.selected_link = None;
+                        state.selected_power_link = None;
+                        state.cable_from = None;
+                        state.power_from = None;
+                    } else {
+                        state.selected_rack = None;
+                        state.selected_node = None;
+                        state.selected_link = None;
+                        state.selected_power_link = None;
+                        state.cable_from = None;
+                        state.power_from = None;
+                    }
+                }
+                ToolMode::PatchCable => {
+                    if let Some((nid, pid, _)) = hovered_port {
+                        handle_port_click(sim, state, nid, pid, active_cable_color, now_secs);
+                    } else if let Some(nid) = hovered_node {
+                        if let Some(mp) = pointer_pos {
+                            state.port_picker = Some(PortPickerPopup {
+                                node_id: nid,
+                                screen_pos: mp,
+                            });
+                        }
+                    } else if let Some((lid, _)) = hovered_link {
+                        state.selected_link = Some(lid);
+                        state.selected_power_link = None;
+                        state.selected_node = None;
+                        state.selected_rack = None;
+                    } else {
+                        state.cable_from = None;
+                    }
+                }
+                ToolMode::PowerCord => {
+                    if let Some((nid, _)) = hovered_power_socket {
+                        handle_power_click(sim, state, nid, now_secs);
+                    } else if let Some(nid) = hovered_node {
+                        handle_power_click(sim, state, nid, now_secs);
+                    } else if let Some((plid, _)) = hovered_power_link {
+                        state.selected_power_link = Some(plid);
+                        state.selected_link = None;
+                        state.selected_node = None;
+                        state.selected_rack = None;
+                    } else {
+                        state.power_from = None;
+                    }
+                }
+                ToolMode::Ping => {
+                    if let Some(nid) = hovered_node {
+                        if let Some(src_id) = state.ping_source {
+                            if src_id == nid {
+                                state.ping_source = None;
+                            } else {
+                                let src_name = sim
+                                    .device(src_id)
+                                    .map(|d| d.name.clone())
+                                    .unwrap_or_default();
+                                let dst_name = sim
+                                    .device(nid)
+                                    .map(|d| d.name.clone())
+                                    .unwrap_or_default();
+                                match sim.send_ping_between_nodes(src_id, nid) {
+                                    Ok(()) => {
+                                        state.set_toast(
+                                            format!("Ping dispatched: {src_name} -> {dst_name}"),
+                                            theme::ACCENT_CYAN,
+                                            now_secs,
+                                        );
+                                        outcome.triggered_ping = true;
+                                    }
+                                    Err(err) => {
+                                        state.set_toast(err, theme::ACCENT_RED, now_secs);
+                                        outcome.triggered_ping = true;
+                                    }
+                                }
+                                state.ping_source = None;
+                            }
+                        } else if sim.devices[&nid].kind.is_layer2_switch() {
+                            state.set_toast(
+                                "Switches are Layer 2 only — pick an IP host or router as Ping source",
+                                theme::ACCENT_AMBER,
+                                now_secs,
+                            );
+                        } else {
+                            state.ping_source = Some(nid);
+                            state.selected_node = Some(nid);
+                            state.selected_rack = None;
+                            state.selected_link = None;
+                        }
+                    } else {
+                        state.ping_source = None;
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Draw 19-inch Rack Cabinets (background chassis + rails + empty U-slots)
+    let is_dragging_rack_hw = active_rack_drag_info.is_some();
+    if gear_alpha > 0.01 {
+        for &rid in &rack_ids {
+            let rack = &sim.racks[&rid];
+            let r_rect = rack_rects[&rid];
+            let is_selected = state.selected_rack == Some(rid);
+            let is_hovered = hovered_rack == Some(rid) && hovered_node.is_none();
+            let snap_for_rack = snap_candidate
+                .filter(|(sr, _, _, _)| *sr == rid)
+                .map(|(_, u, h, valid)| (u, h, valid));
+
+            draw_rack_cabinet(
+                &painter,
+                r_rect,
+                rack,
+                state.zoom,
+                is_selected,
+                is_hovered,
+                is_dragging_rack_hw,
+                snap_for_rack,
+            );
+        }
+    }
+
+    // 7. Draw Expanding Visual Ripples (Delivery / ARP Resolved)
+    for ripple in &sim.visual_ripples {
+        let Some((_, r)) = node_rects.iter().find(|(id, _)| *id == ripple.node_id) else {
+            continue;
+        };
+        let age = sim.current_tick.saturating_sub(ripple.tick) as f32 + sub_tick_alpha;
+        let t = (age / 38.0).clamp(0.0, 1.0);
+        let alpha = ((1.0 - t) * 200.0) as u8;
+        let col = theme::packet_color(ripple.visual);
+        let radius = (r.height() * 0.55) + t * 44.0 * state.zoom;
+        painter.circle_stroke(
+            r.center(),
+            radius,
+            Stroke::new(
+                2.2_f32 * (1.0 - t * 0.5),
+                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), alpha),
+            ),
+        );
+    }
+
+    // 8. Draw Devices (Rack-Mounted Faceplates + Floor Workstations/Cloud)
+    if gear_alpha > 0.01 {
+        for (nid, r) in &node_rects {
+            let dev = &sim.devices[nid];
+            let is_selected = state.selected_node == Some(*nid);
+            let is_hovered = hovered_node == Some(*nid);
+            let is_ping_src = state.ping_source == Some(*nid);
+            let is_being_reracked = state.dragging_rack_node == Some(*nid);
+            let h_port = hovered_port
+                .filter(|(hn, _, _)| *hn == *nid)
+                .map(|(_, p, _)| p);
+            let c_port = state
+                .cable_from
+                .filter(|(cn, _)| *cn == *nid)
+                .map(|(_, p)| p);
+
+            let outlets_used = if dev.kind.can_supply_power() {
+                sim.power_outlets_used(*nid)
+            } else {
+                0
+            };
+            if dev.rack_mount.is_some() {
+                draw_rack_mounted_device(
+                    &painter,
+                    *r,
+                    dev,
+                    outlets_used,
+                    state.zoom,
+                    sim.current_tick,
+                    now_secs,
+                    is_selected,
+                    is_hovered,
+                    is_ping_src,
+                    is_being_reracked,
+                    h_port,
+                    c_port,
+                );
+            } else {
+                draw_floor_device_card(
+                    &painter,
+                    *r,
+                    dev,
+                    outlets_used,
+                    state.zoom,
+                    sim.current_tick,
+                    now_secs,
+                    is_selected,
+                    is_hovered,
+                    is_ping_src,
+                    h_port,
+                    c_port,
+                );
+            }
+        }
+
+        // Apply independent Gear layer dimming ONLY to racks & hardware (never touching cables!)
+        if gear_alpha < 0.99 {
+            let dim_cover = ((1.0 - gear_alpha) * 235.0).round() as u8;
+            let veil = Color32::from_rgba_unmultiplied(
+                theme::BG_CANVAS.r(),
+                theme::BG_CANVAS.g(),
+                theme::BG_CANVAS.b(),
+                dim_cover,
+            );
+            for &rid in &rack_ids {
+                if let Some(&r_rect) = rack_rects.get(&rid) {
+                    painter.rect_filled(r_rect.expand(16.0 * state.zoom), CornerRadius::same(8), veil);
+                }
+            }
+            for (nid, r) in &node_rects {
+                if sim.devices[nid].rack_mount.is_none() {
+                    painter.rect_filled(r.expand(4.0), CornerRadius::same(9), veil);
+                }
+            }
+        }
+    }
+
+    // 8.2. Draw AC Power Socket handles on devices (controlled exclusively by the Power layer!)
+    if power_alpha > 0.01 || tool_mode == ToolMode::PowerCord {
+        let sock_alpha = if tool_mode == ToolMode::PowerCord {
+            1.0
+        } else {
+            power_alpha
+        };
+        for (nid, _) in &node_rects {
+            let dev = &sim.devices[nid];
+            if let Some(&pwr_pos) = power_anchors.get(nid) {
+                let is_pwr_hot = hovered_power_socket.is_some_and(|(hn, _)| hn == *nid);
+                let is_pwr_src = state.power_from == Some(*nid);
+                let sock_r = (4.6 * state.zoom).clamp(3.2, 6.8);
+                let sock_col = if dev.power.tripped {
+                    theme::ACCENT_RED
+                } else if dev.power.on_battery {
+                    theme::ACCENT_POWER_BATTERY
+                } else if dev.is_powered() {
+                    theme::ACCENT_POWER_LIVE
+                } else {
+                    theme::ACCENT_POWER_DEAD
+                };
+                if is_pwr_hot || is_pwr_src {
+                    painter.circle_filled(
+                        pwr_pos,
+                        sock_r * 2.0,
+                        Color32::from_rgba_unmultiplied(250, 204, 21, 80),
+                    );
+                }
+                painter.circle_filled(
+                    pwr_pos,
+                    sock_r + 1.3,
+                    fade_color(theme::BG_CANVAS, sock_alpha),
+                );
+                painter.circle_filled(pwr_pos, sock_r, fade_color(sock_col, sock_alpha));
+                if is_pwr_hot || is_pwr_src {
+                    painter.circle_stroke(pwr_pos, sock_r + 2.0, Stroke::new(1.5_f32, Color32::WHITE));
+                }
+            }
+        }
+    }
+
+    // 8.5. Draw AC Power Cords (routed down left power-bus rail, with layer opacity!)
+    if power_alpha > 0.01 || tool_mode == ToolMode::PowerCord {
+        let p_alpha = if tool_mode == ToolMode::PowerCord {
+            1.0
+        } else {
+            power_alpha
+        };
+        for pl in sim.power_links.values() {
+            let Some(curve) = power_curves.get(&pl.id) else {
+                continue;
+            };
+            let is_selected = state.selected_power_link == Some(pl.id);
+            let is_hovered = hovered_power_link.is_some_and(|(id, _)| id == pl.id);
+            let eff_alpha = if is_selected { 1.0 } else { p_alpha };
+            let (live, on_bat) = sim
+                .device(pl.source_node)
+                .map(|d| (d.is_powered(), d.power.on_battery))
+                .unwrap_or((false, false));
+
+            let core_col = if is_selected {
+                Color32::WHITE
+            } else if !live {
+                theme::ACCENT_POWER_DEAD
+            } else if on_bat {
+                theme::ACCENT_POWER_BATTERY
+            } else {
+                theme::ACCENT_POWER_LIVE
+            };
+
+            let outer_w: f32 = if is_selected { 5.6 } else if is_hovered { 5.0 } else { 4.2 };
+            let inner_w: f32 = if is_selected { 2.4 } else { 1.6 };
+
+            // Heavy black/charcoal AC insulation jacket + glowing live electrical core
+            curve.draw(
+                &painter,
+                fade_stroke(Stroke::new(outer_w, Color32::from_rgb(16, 20, 28)), eff_alpha),
+                Vec2::ZERO,
+            );
+            if live || is_selected {
+                let glow_alpha = if is_selected {
+                    85
+                } else {
+                    (((now_secs * 3.5).sin() * 0.5 + 0.5) * 45.0 + 25.0) as u8
+                };
+                curve.draw(
+                    &painter,
+                    fade_stroke(
+                        Stroke::new(
+                            outer_w + 3.0,
+                            Color32::from_rgba_unmultiplied(
+                                core_col.r(),
+                                core_col.g(),
+                                core_col.b(),
+                                glow_alpha,
+                            ),
+                        ),
+                        eff_alpha,
+                    ),
+                    Vec2::ZERO,
+                );
+            }
+            curve.draw(&painter, fade_stroke(Stroke::new(inner_w, core_col), eff_alpha), Vec2::ZERO);
+
+            // Draggable bend handles when a Power Cord is selected
+            if is_selected && power_interactive {
+                for seg_idx in 0..curve.seg_starts.len() {
+                    let mid = curve.segment_midpoint(seg_idx);
+                    let is_mid_hot = hovered_power_midpoint == Some((pl.id, seg_idx));
+                    let r = if is_mid_hot { 7.5 } else { 6.0 };
+                    painter.circle_filled(
+                        mid,
+                        r,
+                        Color32::from_rgba_unmultiplied(17, 24, 39, 230),
+                    );
+                    painter.circle_stroke(
+                        mid,
+                        r,
+                        Stroke::new(
+                            1.4_f32,
+                            if is_mid_hot { Color32::WHITE } else { theme::ACCENT_POWER_LIVE },
+                        ),
+                    );
+                    painter.text(
+                        mid,
+                        Align2::CENTER_CENTER,
+                        "+",
+                        FontId::monospace(10.5),
+                        if is_mid_hot { Color32::WHITE } else { theme::ACCENT_POWER_LIVE },
+                    );
+                }
+                for (wp_idx, wp) in pl.waypoints.iter().enumerate() {
+                    let sp = state.world_to_screen(rect, Pos2::new(wp.x, wp.y));
+                    let is_hot = hovered_power_waypoint == Some((pl.id, wp_idx))
+                        || state.dragging_power_waypoint == Some((pl.id, wp_idx));
+                    let r = if is_hot { 7.5 } else { 5.8 };
+                    painter.circle_filled(sp, r, theme::ACCENT_POWER_LIVE);
+                    painter.circle_stroke(sp, r, Stroke::new(2.0_f32, Color32::WHITE));
+                }
+            }
+
+            if is_selected || is_hovered {
+                let sname = sim
+                    .device(pl.source_node)
+                    .map(|d| d.name.as_str())
+                    .unwrap_or("?");
+                let dname = sim
+                    .device(pl.target_node)
+                    .map(|d| d.name.as_str())
+                    .unwrap_or("?");
+                let w = sim
+                    .device(pl.target_node)
+                    .map(|d| d.power.current_load_watts)
+                    .unwrap_or(0);
+                draw_pill_label(
+                    &painter,
+                    curve.eval(0.5),
+                    &format!("⚡ {sname} -> {dname} ({w}W)"),
+                    core_col,
+                );
+            }
+        }
+    }
+
+    // 9. Draw Colored Patch Cables ON TOP of faceplates (with layer-filtered opacity!)
+    let d_alpha = if tool_mode == ToolMode::PatchCable {
+        1.0
+    } else {
+        data_alpha
+    };
+    if d_alpha > 0.01 {
+    for link in sim.links.values() {
+        let Some(curve) = link_curves.get(&link.id) else {
+            continue;
+        };
+        let is_selected = state.selected_link == Some(link.id);
+        let is_hovered = hovered_link.is_some_and(|(lid, _)| lid == link.id);
+        let eff_alpha = if is_selected { 1.0 } else { d_alpha };
+        let has_traffic = sim.in_flight.iter().any(|f| f.link_id == link.id);
+
+        let jacket = theme::cable_color(link.color);
+        let base_color = if !link.up {
+            Color32::from_rgb(120, 48, 56)
+        } else if is_selected {
+            Color32::WHITE
+        } else if is_hovered {
+            Color32::from_rgb(
+                jacket.r().saturating_add(45),
+                jacket.g().saturating_add(45),
+                jacket.b().saturating_add(45),
+            )
+        } else {
+            Color32::from_rgba_unmultiplied(jacket.r(), jacket.g(), jacket.b(), 215)
+        };
+
+        let width: f32 = if is_selected {
+            3.6
+        } else if is_hovered || has_traffic {
+            3.0
+        } else {
+            2.3
+        };
+
+        // Subtle drop-shadow under cable so front patch cords look 3D over rack faceplates
+        curve.draw(
+            &painter,
+            fade_stroke(
+                Stroke::new(width + 2.0, Color32::from_rgba_unmultiplied(0, 0, 0, 110)),
+                eff_alpha,
+            ),
+            Vec2::new(0.0, 2.5),
+        );
+
+        if is_selected || has_traffic {
+            curve.draw(
+                &painter,
+                fade_stroke(
+                    Stroke::new(
+                        width + 4.5,
+                        Color32::from_rgba_unmultiplied(jacket.r(), jacket.g(), jacket.b(), 55),
+                    ),
+                    eff_alpha,
+                ),
+                Vec2::ZERO,
+            );
+        }
+        curve.draw(&painter, fade_stroke(Stroke::new(width, base_color), eff_alpha), Vec2::ZERO);
+
+        // RJ45 connector boot plugs at both ends
+        let boot_r = (3.6 * state.zoom).clamp(2.5, 5.2);
+        let boot_col = if link.up { jacket } else { theme::ACCENT_RED };
+        let start_pt = curve.start();
+        let end_pt = curve.end();
+        painter.circle_filled(start_pt, boot_r + 1.0, fade_color(theme::BG_CANVAS, eff_alpha));
+        painter.circle_filled(start_pt, boot_r, fade_color(boot_col, eff_alpha));
+        painter.circle_filled(end_pt, boot_r + 1.0, fade_color(theme::BG_CANVAS, eff_alpha));
+        painter.circle_filled(end_pt, boot_r, fade_color(boot_col, eff_alpha));
+
+        // Draw draggable bend handles + '+' segment handles when this patch cable is selected!
+        if is_selected && data_interactive {
+            for seg_idx in 0..curve.seg_starts.len() {
+                let mid = curve.segment_midpoint(seg_idx);
+                let is_mid_hot = hovered_midpoint == Some((link.id, seg_idx));
+                let r = if is_mid_hot { 7.5 } else { 6.0 };
+                painter.circle_filled(
+                    mid,
+                    r,
+                    Color32::from_rgba_unmultiplied(17, 24, 39, if is_mid_hot { 245 } else { 190 }),
+                );
+                painter.circle_stroke(
+                    mid,
+                    r,
+                    Stroke::new(
+                        1.4_f32,
+                        if is_mid_hot { Color32::WHITE } else { jacket },
+                    ),
+                );
+                painter.text(
+                    mid,
+                    Align2::CENTER_CENTER,
+                    "+",
+                    FontId::monospace(10.5),
+                    if is_mid_hot { Color32::WHITE } else { jacket },
+                );
+            }
+
+            for (wp_idx, wp) in link.waypoints.iter().enumerate() {
+                let sp = state.world_to_screen(rect, Pos2::new(wp.x, wp.y));
+                let is_hot = hovered_waypoint == Some((link.id, wp_idx))
+                    || state.dragging_cable_waypoint == Some((link.id, wp_idx));
+                let r = if is_hot { 7.5 } else { 5.8 };
+                painter.circle_filled(
+                    sp,
+                    r + 3.0,
+                    Color32::from_rgba_unmultiplied(jacket.r(), jacket.g(), jacket.b(), 65),
+                );
+                painter.circle_filled(sp, r, jacket);
+                painter.circle_stroke(sp, r, Stroke::new(2.0_f32, Color32::WHITE));
+            }
+        }
+
+        if !link.up {
+            let mid = curve.eval(0.5);
+            painter.circle_filled(mid, 8.0, fade_color(theme::BG_CANVAS, eff_alpha));
+            painter.circle_stroke(mid, 8.0, fade_stroke(Stroke::new(1.5_f32, theme::ACCENT_RED), eff_alpha));
+            painter.text(
+                mid,
+                Align2::CENTER_CENTER,
+                "×",
+                FontId::proportional(12.0),
+                fade_color(theme::ACCENT_RED, eff_alpha),
+            );
+        }
+
+        if is_selected || is_hovered {
+            let p_a_name = sim
+                .device(link.node_a)
+                .and_then(|d| d.port(link.port_a).map(|p| format!("{}:{}", d.name, p.name)))
+                .unwrap_or_default();
+            let p_b_name = sim
+                .device(link.node_b)
+                .and_then(|d| d.port(link.port_b).map(|p| format!("{}:{}", d.name, p.name)))
+                .unwrap_or_default();
+            draw_pill_label(&painter, curve.eval(0.16), &p_a_name, jacket);
+            draw_pill_label(&painter, curve.eval(0.84), &p_b_name, jacket);
+        }
+    }
+    }
+
+    // 10. Live Patch-Cable / Power-Cord preview or Ping targeting line
+    if let Some((from_n, from_p)) = state.cable_from {
+        if let (Some(&start), Some(end)) = (port_anchors.get(&(from_n, from_p)), pointer_pos) {
+            let snap_end = hovered_port.map(|(_, _, p)| p).unwrap_or(end);
+            let col = theme::cable_color(active_cable_color);
+            draw_dashed_line(&painter, start, snap_end, Stroke::new(2.4_f32, col));
+            painter.circle_filled(start, 4.5, col);
+        }
+    }
+    if let Some(from_pwr) = state.power_from {
+        if let (Some(&start), Some(end)) = (power_anchors.get(&from_pwr), pointer_pos) {
+            let snap_end = hovered_power_socket
+                .map(|(_, p)| p)
+                .or_else(|| hovered_node.and_then(|hn| power_anchors.get(&hn).copied()))
+                .unwrap_or(end);
+            draw_dashed_line(
+                &painter,
+                start,
+                snap_end,
+                Stroke::new(2.6_f32, theme::ACCENT_POWER_LIVE),
+            );
+            painter.circle_filled(start, 5.0, theme::ACCENT_POWER_LIVE);
+        }
+    }
+    if tool_mode == ToolMode::Ping {
+        if let Some(src_n) = state.ping_source {
+            if let (Some((_, r)), Some(end)) =
+                (node_rects.iter().find(|(id, _)| *id == src_n), pointer_pos)
+            {
+                let snap = hovered_node
+                    .and_then(|hn| node_rects.iter().find(|(id, _)| *id == hn))
+                    .map(|(_, hr)| hr.center())
+                    .unwrap_or(end);
+                draw_dashed_line(
+                    &painter,
+                    r.center(),
+                    snap,
+                    Stroke::new(2.0_f32, theme::ACCENT_BLUE),
+                );
+            }
+        }
+    }
+
+    // 11. Animated In-Flight Packet Orbs gliding along Patch Cables (with data layer opacity!)
+    if d_alpha > 0.01 {
+    for flight in &sim.in_flight {
+        let Some(base_curve) = link_curves.get(&flight.link_id) else {
+            continue;
+        };
+        let Some(link) = sim.links.get(&flight.link_id) else {
+            continue;
+        };
+
+        let forward = flight.from_node == link.node_a && flight.from_port == link.port_a;
+        let eval_dir = |u: f32| {
+            let mapped = if forward { u } else { 1.0 - u };
+            base_curve.eval(mapped)
+        };
+
+        let t = flight.progress(sim.current_tick, sub_tick_alpha);
+        let col = fade_color(theme::packet_color(flight.visual), d_alpha);
+        let core = fade_color(theme::packet_core_color(flight.visual), d_alpha);
+
+        for step in [3, 2, 1] {
+            let trail_t = (t - step as f32 * 0.042).max(0.0);
+            let trail_pos = eval_dir(trail_t);
+            let trail_alpha = (((115 - step * 28).max(15) as f32) * d_alpha).round() as u8;
+            let trail_r = (5.4 - step as f32 * 1.1) * state.zoom.clamp(0.7, 1.3);
+            painter.circle_filled(
+                trail_pos,
+                trail_r,
+                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), trail_alpha),
+            );
+        }
+
+        let pos = eval_dir(t);
+        let orb_r = 6.2 * state.zoom.clamp(0.75, 1.35);
+        painter.circle_filled(
+            pos,
+            orb_r * 2.1,
+            Color32::from_rgba_unmultiplied(
+                col.r(),
+                col.g(),
+                col.b(),
+                (50.0 * d_alpha).round() as u8,
+            ),
+        );
+        painter.circle_filled(pos, orb_r, col);
+        painter.circle_filled(pos, orb_r * 0.48, core);
+
+        if state.zoom >= 0.58 && d_alpha >= 0.4 {
+            let short_tag = match flight.visual {
+                PacketVisualKind::IcmpRequest => "ICMP",
+                PacketVisualKind::IcmpReply => "REPLY",
+                PacketVisualKind::Arp => "ARP",
+                PacketVisualKind::ErrorOrDrop => "ERR",
+            };
+            draw_pill_label(
+                &painter,
+                pos + Vec2::new(0.0, -15.0 * state.zoom.clamp(0.8, 1.2)),
+                short_tag,
+                col,
+            );
+        }
+    }
+    }
+
+    // 12. Visual Drop Shockwaves & Floating Drop Reason Pills
+    for drop_ev in &sim.visual_drops {
+        let Some((_, r)) = node_rects.iter().find(|(id, _)| *id == drop_ev.node_id) else {
+            continue;
+        };
+        let age = sim.current_tick.saturating_sub(drop_ev.tick) as f32 + sub_tick_alpha;
+        let t = (age / 65.0).clamp(0.0, 1.0);
+        let alpha = ((1.0 - t) * 240.0) as u8;
+
+        let ring_r = (r.height() * 0.5) + (t * 36.0 * state.zoom);
+        painter.circle_stroke(
+            r.center(),
+            ring_r,
+            Stroke::new(
+                2.5_f32,
+                Color32::from_rgba_unmultiplied(239, 68, 68, alpha),
+            ),
+        );
+
+        let badge_pos = Pos2::new(r.center().x, r.top() - 16.0 - t * 18.0);
+        let label = format!("✕ {}", drop_ev.reason);
+        let galley = painter.layout_no_wrap(label, FontId::proportional(11.0), Color32::WHITE);
+        let pill_rect = Rect::from_center_size(badge_pos, galley.size() + Vec2::new(14.0, 7.0));
+        painter.rect(
+            pill_rect,
+            CornerRadius::same(10),
+            Color32::from_rgba_unmultiplied(127, 29, 29, alpha),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(239, 68, 68, alpha)),
+            StrokeKind::Middle,
+        );
+        painter.galley(
+            pill_rect.center() - galley.size() * 0.5,
+            galley,
+            Color32::from_rgba_unmultiplied(254, 226, 226, alpha),
+        );
+    }
+
+    // 13. Ghost preview when dragging from palette OR re-racking a mounted chassis
+    if let Some(mp) = interact_pos {
+        if rect.contains(mp) {
+            if let Some(item) = *dragging_palette {
+                draw_palette_ghost(&painter, mp, item, state.zoom, snap_candidate);
+            } else if let Some(nid) = state.dragging_rack_node {
+                if let Some(dev) = sim.device(nid) {
+                    let ghost_item = if dev.kind == NodeKind::Server {
+                        PaletteItemKind::Server(dev.server_role.unwrap_or(ServerRole::Web))
+                    } else {
+                        PaletteItemKind::Device(dev.kind)
+                    };
+                    draw_palette_ghost(&painter, mp, ghost_item, state.zoom, snap_candidate);
+                }
+            }
+        }
+    }
+
+    // 14. Port hover tooltip
+    if let Some((nid, pid, anchor)) = hovered_port {
+        if let Some(dev) = sim.device(nid) {
+            if let Some(port) = dev.port(pid) {
+                let ip_str = port
+                    .ip
+                    .map(|ip| {
+                        let pfx = port.subnet_mask.map(|m| m.mask_prefix_len()).unwrap_or(24);
+                        format!("{ip}/{pfx}")
+                    })
+                    .unwrap_or_else(|| "L2 / No IP".into());
+                let status = if !port.admin_up {
+                    "ADMIN DOWN"
+                } else if port.link_id.is_some() {
+                    "PATCHED"
+                } else {
+                    "OPEN RJ45"
+                };
+                let tip = format!("{}:{} • {} • {}", dev.name, port.name, ip_str, status);
+                draw_pill_label(&painter, anchor + Vec2::new(0.0, 20.0), &tip, theme::ACCENT_CYAN);
+            }
+        }
+    }
+
+    // 15. Port Picker Popup (clicking device body in Patch Cable Mode)
+    let mut picked_port: Option<(NodeId, PortId)> = None;
+    let mut close_picker = false;
+    if let Some(picker) = &state.port_picker {
+        if let Some(dev) = sim.device(picker.node_id) {
+            let popup_pos = Pos2::new(
+                picker.screen_pos.x.min(rect.right() - 205.0),
+                picker.screen_pos.y.min(rect.bottom() - 190.0),
+            );
+            egui::Area::new(egui::Id::new("port_picker_popup"))
+                .fixed_pos(popup_pos)
+                .order(egui::Order::Foreground)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::new()
+                        .fill(theme::BG_CARD)
+                        .stroke(Stroke::new(1.5_f32, theme::cable_color(active_cable_color)))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(8.0)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("Patch RJ45 — {}", dev.name))
+                                        .strong()
+                                        .size(12.0)
+                                        .color(theme::cable_color(active_cable_color)),
+                                );
+                                if ui.small_button("×").clicked() {
+                                    close_picker = true;
+                                }
+                            });
+                            ui.separator();
+                            for p in &dev.ports {
+                                let connected = p.link_id.is_some();
+                                let label = if connected {
+                                    format!("{} (patched)", p.name)
+                                } else if let Some(ip) = p.ip {
+                                    format!("{} ({})", p.name, ip)
+                                } else {
+                                    format!("{} (open)", p.name)
+                                };
+                                let btn = ui.add_enabled(
+                                    !connected,
+                                    egui::Button::new(RichText::new(label).monospace().size(11.5)),
+                                );
+                                if btn.clicked() {
+                                    picked_port = Some((picker.node_id, p.id));
+                                    close_picker = true;
+                                }
+                            }
+                        });
+                });
+        } else {
+            close_picker = true;
+        }
+    }
+    if close_picker {
+        state.port_picker = None;
+    }
+    if let Some((nid, pid)) = picked_port {
+        handle_port_click(sim, state, nid, pid, active_cable_color, now_secs);
+    }
+
+    // 16. Canvas Overlay HUD + Interactive Bottom-Left Per-Layer Opacity Mixer
+    draw_canvas_hud(&painter, rect, state, tool_mode, active_cable_color, now_secs);
+    show_layer_filter_hud(ui.ctx(), rect, layers);
+
+    outcome
+}
+
+/// Floating bottom-left canvas HUD with independent opacity sliders for Data, Power, and Gear,
+/// plus click-to-solo labels and an All 100% reset button.
+fn show_layer_filter_hud(ctx: &egui::Context, canvas_rect: Rect, layers: &mut LayerOpacity) {
+    let pos = Pos2::new(canvas_rect.left() + 12.0, canvas_rect.bottom() - 42.0);
+    egui::Area::new(egui::Id::new("layer_filter_hud"))
+        .fixed_pos(pos)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(17, 24, 39, 235))
+                .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(10, 5))
+                .show(ui, |ui| {
+                    ui.spacing_mut().slider_width = 56.0;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("LAYERS")
+                                .monospace()
+                                .strong()
+                                .size(10.5)
+                                .color(theme::TEXT_MUTED),
+                        );
+
+                        if ui
+                            .selectable_label(layers.is_all_full(), "All")
+                            .on_hover_text("Reset all layers to 100% opacity (Key 1)")
+                            .clicked()
+                        {
+                            *layers = LayerOpacity::all_full();
+                        }
+
+                        ui.separator();
+
+                        // Independent Data Cables & Packets Opacity
+                        if ui
+                            .selectable_label(
+                                layers.data >= 0.99 && layers.power < 0.5,
+                                RichText::new("🔌 Data").color(theme::ACCENT_CYAN),
+                            )
+                            .on_hover_text("Click to solo Data layer (Key 2)")
+                            .clicked()
+                        {
+                            layers.solo_data();
+                        }
+                        let mut data_pct = (layers.data * 100.0).round() as u32;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut data_pct, 0..=100)
+                                    .suffix("%")
+                                    .max_decimals(0),
+                            )
+                            .on_hover_text("Opacity of Cat6 patch cables & packets")
+                            .changed()
+                        {
+                            layers.data = data_pct as f32 / 100.0;
+                        }
+
+                        ui.separator();
+
+                        // Independent Power Cords Opacity
+                        if ui
+                            .selectable_label(
+                                layers.power >= 0.99 && layers.data < 0.5,
+                                RichText::new("⚡ Power").color(theme::ACCENT_POWER_LIVE),
+                            )
+                            .on_hover_text("Click to solo Power layer (Key 3)")
+                            .clicked()
+                        {
+                            layers.solo_power();
+                        }
+                        let mut pwr_pct = (layers.power * 100.0).round() as u32;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut pwr_pct, 0..=100)
+                                    .suffix("%")
+                                    .max_decimals(0),
+                            )
+                            .on_hover_text("Opacity of AC power cords & sockets")
+                            .changed()
+                        {
+                            layers.power = pwr_pct as f32 / 100.0;
+                        }
+
+                        ui.separator();
+
+                        // Independent Gear / Racks Opacity
+                        if ui
+                            .selectable_label(
+                                layers.gear >= 0.99 && layers.data < 0.5 && layers.power < 0.5,
+                                RichText::new("🖥 Gear").color(theme::ACCENT_EMERALD),
+                            )
+                            .on_hover_text("Click to solo Racks & Hardware (Key 4)")
+                            .clicked()
+                        {
+                            layers.solo_gear();
+                        }
+                        let mut gear_pct = (layers.gear * 100.0).round() as u32;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut gear_pct, 0..=100)
+                                    .suffix("%")
+                                    .max_decimals(0),
+                            )
+                            .on_hover_text("Opacity of racks & hardware only (leaves cables untouched)")
+                            .changed()
+                        {
+                            layers.gear = gear_pct as f32 / 100.0;
+                        }
+                    });
+                });
+        });
+}
+
+fn handle_power_click(
+    sim: &mut Simulation,
+    state: &mut CanvasState,
+    node_id: NodeId,
+    now_secs: f64,
+) {
+    if let Some(from_node) = state.power_from {
+        if from_node == node_id {
+            state.power_from = None;
+            return;
+        }
+        let (src, dst) = if sim.devices[&from_node].kind.can_supply_power()
+            && sim.devices[&node_id].kind.requires_power_input()
+        {
+            (from_node, node_id)
+        } else if sim.devices[&node_id].kind.can_supply_power()
+            && sim.devices[&from_node].kind.requires_power_input()
+        {
+            (node_id, from_node)
+        } else {
+            (from_node, node_id)
+        };
+
+        match sim.connect_power(src, dst) {
+            Ok(plid) => {
+                state.selected_power_link = Some(plid);
+                state.selected_link = None;
+                state.selected_node = None;
+                state.selected_rack = None;
+                let sname = sim.devices[&src].name.clone();
+                let dname = sim.devices[&dst].name.clone();
+                state.set_toast(
+                    format!("⚡ Power cord plugged: {sname} -> {dname}"),
+                    theme::ACCENT_POWER_LIVE,
+                    now_secs,
+                );
+            }
+            Err(err) => state.set_toast(err, theme::ACCENT_RED, now_secs),
+        }
+        state.power_from = None;
+    } else {
+        if sim.devices[&node_id].kind == NodeKind::Cloud {
+            state.set_toast(
+                "Cloud / Internet is externally powered",
+                theme::TEXT_SECONDARY,
+                now_secs,
+            );
+            return;
+        }
+        state.power_from = Some(node_id);
+        state.selected_node = Some(node_id);
+        state.selected_rack = None;
+        state.selected_link = None;
+        state.selected_power_link = None;
+    }
+}
+
+fn handle_port_click(
+    sim: &mut Simulation,
+    state: &mut CanvasState,
+    node_id: NodeId,
+    port_id: PortId,
+    cable_color: CableColor,
+    now_secs: f64,
+) {
+    if let Some((from_node, from_port)) = state.cable_from {
+        if from_node == node_id && from_port == port_id {
+            state.cable_from = None;
+            return;
+        }
+        match sim.connect_ports_with_color(from_node, from_port, node_id, port_id, cable_color) {
+            Ok(lid) => {
+                state.selected_link = Some(lid);
+                state.selected_node = None;
+                state.selected_rack = None;
+                state.set_toast(
+                    format!("Patch cable plugged ({})", cable_color.label()),
+                    theme::cable_color(cable_color),
+                    now_secs,
+                );
+            }
+            Err(err) => {
+                state.set_toast(err, theme::ACCENT_RED, now_secs);
+            }
+        }
+        state.cable_from = None;
+    } else {
+        let already_used = sim
+            .device(node_id)
+            .and_then(|d| d.port(port_id))
+            .is_some_and(|p| p.link_id.is_some());
+        if already_used {
+            state.set_toast(
+                "Port already has a patch cable — click the cable to unplug it",
+                theme::ACCENT_AMBER,
+                now_secs,
+            );
+        } else {
+            state.cable_from = Some((node_id, port_id));
+        }
+    }
+}
+
+fn rack_world_height(u_slots: u8) -> f32 {
+    RACK_HEADER_H + u_slots as f32 * RACK_SLOT_H + RACK_FOOTER_H
+}
+
+fn rack_screen_rect(canvas_rect: Rect, state: &CanvasState, rack: &Rack) -> Rect {
+    let center = state.world_to_screen(canvas_rect, Pos2::new(rack.position.x, rack.position.y));
+    let size = Vec2::new(RACK_WIDTH, rack_world_height(rack.u_slots)) * state.zoom;
+    Rect::from_center_size(center, size)
+}
+
+fn rack_slot_screen_rect(rack_rect: Rect, zoom: f32, start_u: u8, height_u: u8) -> Rect {
+    let rail = RACK_RAIL_W * zoom;
+    let header = RACK_HEADER_H * zoom;
+    let slot_h = RACK_SLOT_H * zoom;
+    let pad = RACK_SLOT_PAD * zoom;
+
+    let top = rack_rect.top() + header + (start_u.saturating_sub(1)) as f32 * slot_h + pad;
+    let bottom = top + height_u as f32 * slot_h - pad * 2.0;
+    Rect::from_min_max(
+        Pos2::new(rack_rect.left() + rail, top),
+        Pos2::new(rack_rect.right() - rail, bottom),
+    )
+}
+
+fn find_rack_slot_under_cursor(
+    sim: &Simulation,
+    rack_rects: &HashMap<RackId, Rect>,
+    cursor: Pos2,
+    height_u: u8,
+    ignore_node: Option<NodeId>,
+) -> Option<(RackId, u8, u8, bool)> {
+    for (rid, rack) in &sim.racks {
+        let Some(&r_rect) = rack_rects.get(rid) else {
+            continue;
+        };
+        if !r_rect.contains(cursor) {
+            continue;
+        }
+        let zoom = r_rect.width() / RACK_WIDTH;
+        let bay_top = r_rect.top() + RACK_HEADER_H * zoom;
+        let slot_h = RACK_SLOT_H * zoom;
+        let rel_y = cursor.y - bay_top;
+        if rel_y < -slot_h * 0.3 {
+            continue;
+        }
+        let raw_u = ((rel_y / slot_h).floor() as i32 + 1)
+            .clamp(1, rack.u_slots.saturating_sub(height_u.saturating_sub(1)).max(1) as i32)
+            as u8;
+        let valid = sim.can_mount_at(*rid, raw_u, height_u, ignore_node);
+        return Some((*rid, raw_u, height_u, valid));
+    }
+    None
+}
+
+fn floor_node_world_size(kind: NodeKind) -> Vec2 {
+    match kind {
+        NodeKind::Cloud => Vec2::new(146.0, 90.0),
+        _ => Vec2::new(138.0, 90.0),
+    }
+}
+
+fn device_screen_rect(
+    canvas_rect: Rect,
+    state: &CanvasState,
+    dev: &Device,
+    rack_rects: &HashMap<RackId, Rect>,
+) -> Rect {
+    if let Some(mount) = dev.rack_mount {
+        if let Some(&r_rect) = rack_rects.get(&mount.rack_id) {
+            let h = dev.rack_units().unwrap_or(1);
+            return rack_slot_screen_rect(r_rect, state.zoom, mount.slot_u, h);
+        }
+    }
+    let center = state.world_to_screen(canvas_rect, Pos2::new(dev.position.x, dev.position.y));
+    let size = floor_node_world_size(dev.kind) * state.zoom;
+    Rect::from_center_size(center, size)
+}
+
+/// Front-panel RJ45 port positions on the right half of a rack-mounted chassis.
+fn rack_port_screen_pos(chassis_rect: Rect, index: usize, total: usize) -> Pos2 {
+    let bank_left = chassis_rect.left() + chassis_rect.width() * 0.44;
+    let bank_right = chassis_rect.right() - chassis_rect.width() * 0.05;
+    let bank_w = (bank_right - bank_left).max(1.0);
+    let x = if total <= 1 {
+        (bank_left + bank_right) * 0.5
+    } else {
+        bank_left + bank_w * ((index as f32 + 0.5) / total as f32)
+    };
+    let y = chassis_rect.top() + chassis_rect.height() * 0.50;
+    Pos2::new(x, y)
+}
+
+/// Bottom-edge RJ45 port positions for floor-standing PCs / Laptops / Cloud.
+fn floor_port_screen_pos(node_rect: Rect, index: usize, total: usize) -> Pos2 {
+    let margin = node_rect.width() * 0.2;
+    let usable = (node_rect.width() - margin * 2.0).max(1.0);
+    let x = if total <= 1 {
+        node_rect.center().x
+    } else {
+        node_rect.left() + margin + usable * (index as f32 / (total - 1) as f32)
+    };
+    Pos2::new(x, node_rect.bottom())
+}
+
+fn power_socket_screen_pos(
+    dev: &Device,
+    dev_rect: Rect,
+    rack_rects: &HashMap<RackId, Rect>,
+    zoom: f32,
+) -> Pos2 {
+    if let Some(m) = dev.rack_mount {
+        if let Some(&r_rect) = rack_rects.get(&m.rack_id) {
+            return Pos2::new(r_rect.left() + 6.0 * zoom, dev_rect.center().y);
+        }
+    }
+    if dev.kind == NodeKind::PowerSource {
+        Pos2::new(dev_rect.right(), dev_rect.center().y)
+    } else {
+        Pos2::new(dev_rect.left() + dev_rect.width() * 0.16, dev_rect.bottom())
+    }
+}
+
+fn compute_power_cord_path(
+    sim: &Simulation,
+    pl: &PowerLink,
+    pa: Pos2,
+    pb: Pos2,
+    rack_rects: &HashMap<RackId, Rect>,
+    canvas_rect: Rect,
+    state: &CanvasState,
+) -> CablePath {
+    if !pl.waypoints.is_empty() {
+        let mut controls = Vec::with_capacity(pl.waypoints.len() + 2);
+        controls.push(pa);
+        for wp in &pl.waypoints {
+            controls.push(state.world_to_screen(canvas_rect, Pos2::new(wp.x, wp.y)));
+        }
+        controls.push(pb);
+        return CablePath::from_waypoints(controls);
+    }
+
+    let zoom = state.zoom;
+    let mount_a = sim.device(pl.source_node).and_then(|d| d.rack_mount);
+    let mount_b = sim.device(pl.target_node).and_then(|d| d.rack_mount);
+
+    if let (Some(ma), Some(mb)) = (mount_a, mount_b) {
+        if ma.rack_id == mb.rack_id {
+            if let Some(&r_rect) = rack_rects.get(&ma.rack_id) {
+                let lane = (pl.id.0 % 6) as f32;
+                let bus_x = r_rect.left() - (16.0 + lane * 9.0) * zoom;
+                return CablePath::from_bezier(
+                    pa,
+                    Pos2::new(bus_x, pa.y),
+                    Pos2::new(bus_x, pb.y),
+                    pb,
+                );
+            }
+        }
+    }
+
+    let dist = pa.distance(pb);
+    let sag = (dist * 0.18).clamp(20.0 * zoom, 85.0 * zoom);
+    let dx = (pb.x - pa.x) * 0.28;
+    CablePath::from_bezier(
+        pa,
+        Pos2::new(pa.x + dx, pa.y + sag * 0.5),
+        Pos2::new(pb.x - dx, pb.y + sag),
+        pb,
+    )
+}
+
+/// Build a smooth routed path for a patch cable:
+/// - If the user has added custom bend `waypoints`, spline smoothly through every waypoint.
+/// - Otherwise, automatically route intra-rack cables along the side cable-management channel
+///   and cross-rack/workstation cables as natural catenary drapes.
+fn compute_patch_cable_path(
+    sim: &Simulation,
+    link: &Link,
+    pa: Pos2,
+    pb: Pos2,
+    rack_rects: &HashMap<RackId, Rect>,
+    canvas_rect: Rect,
+    state: &CanvasState,
+) -> CablePath {
+    if !link.waypoints.is_empty() {
+        let mut controls = Vec::with_capacity(link.waypoints.len() + 2);
+        controls.push(pa);
+        for wp in &link.waypoints {
+            controls.push(state.world_to_screen(canvas_rect, Pos2::new(wp.x, wp.y)));
+        }
+        controls.push(pb);
+        return CablePath::from_waypoints(controls);
+    }
+
+    let zoom = state.zoom;
+    let mount_a = sim.device(link.node_a).and_then(|d| d.rack_mount);
+    let mount_b = sim.device(link.node_b).and_then(|d| d.rack_mount);
+
+    if let (Some(ma), Some(mb)) = (mount_a, mount_b) {
+        if ma.rack_id == mb.rack_id {
+            if let Some(&r_rect) = rack_rects.get(&ma.rack_id) {
+                let lane = (link.id.0 % 5) as f32;
+                let channel_x = r_rect.right() + (18.0 + lane * 11.0) * zoom;
+                let c1 = Pos2::new(channel_x, pa.y + 8.0 * zoom);
+                let c2 = Pos2::new(channel_x, pb.y + 8.0 * zoom);
+                return CablePath::from_bezier(pa, c1, c2, pb);
+            }
+        }
+    }
+
+    let dist = pa.distance(pb);
+    let sag = (dist * 0.22).clamp(26.0 * zoom, 105.0 * zoom);
+    let dx = (pb.x - pa.x) * 0.18;
+    CablePath::from_bezier(
+        pa,
+        Pos2::new(pa.x + dx, pa.y + sag),
+        Pos2::new(pb.x - dx, pb.y + sag),
+        pb,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rack_cabinet(
+    painter: &egui::Painter,
+    rect: Rect,
+    rack: &Rack,
+    zoom: f32,
+    is_selected: bool,
+    is_hovered: bool,
+    show_drop_hints: bool,
+    snap_preview: Option<(u8, u8, bool)>,
+) {
+    let rounding = CornerRadius::same((8.0 * zoom).clamp(4.0, 12.0) as u8);
+
+    // Cabinet drop shadow
+    painter.rect_filled(
+        rect.translate(Vec2::new(0.0, 6.0 * zoom)),
+        rounding,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 115),
+    );
+
+    // Selection glow
+    if is_selected {
+        painter.rect_stroke(
+            rect.expand(3.5),
+            CornerRadius::same((10.0 * zoom).clamp(5.0, 14.0) as u8),
+            Stroke::new(3.5_f32, Color32::from_rgba_unmultiplied(56, 189, 248, 70)),
+            StrokeKind::Middle,
+        );
+    }
+
+    // Outer steel enclosure
+    let border = if is_selected {
+        Stroke::new(2.0_f32, theme::ACCENT_CYAN)
+    } else if is_hovered {
+        Stroke::new(1.6_f32, theme::BORDER_STRONG)
+    } else {
+        Stroke::new(1.3_f32, Color32::from_rgb(55, 68, 92))
+    };
+    painter.rect(
+        rect,
+        rounding,
+        Color32::from_rgb(13, 18, 28),
+        border,
+        StrokeKind::Middle,
+    );
+
+    // Left AC Power Bus Channel + Right Cat6 Cable-Management Channel guides
+    let left_bus = Rect::from_min_max(
+        Pos2::new(rect.left() - 14.0 * zoom, rect.top() + RACK_HEADER_H * zoom),
+        Pos2::new(rect.left() - 2.0 * zoom, rect.bottom() - RACK_FOOTER_H * zoom),
+    );
+    painter.rect_filled(
+        left_bus,
+        CornerRadius::same(3),
+        Color32::from_rgba_unmultiplied(36, 30, 18, 130),
+    );
+    painter.rect_stroke(
+        left_bus,
+        CornerRadius::same(3),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(120, 95, 30, 110)),
+        StrokeKind::Middle,
+    );
+
+    let chan_rect = Rect::from_min_max(
+        Pos2::new(rect.right() + 2.0 * zoom, rect.top() + RACK_HEADER_H * zoom),
+        Pos2::new(rect.right() + 14.0 * zoom, rect.bottom() - RACK_FOOTER_H * zoom),
+    );
+    painter.rect_filled(
+        chan_rect,
+        CornerRadius::same(3),
+        Color32::from_rgba_unmultiplied(24, 34, 52, 130),
+    );
+    painter.rect_stroke(
+        chan_rect,
+        CornerRadius::same(3),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(55, 70, 95, 110)),
+        StrokeKind::Middle,
+    );
+
+    // Top Header Bar (draggable handle)
+    let header_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), RACK_HEADER_H * zoom));
+    painter.rect_filled(
+        header_rect,
+        CornerRadius {
+            nw: (8.0 * zoom).clamp(4.0, 12.0) as u8,
+            ne: (8.0 * zoom).clamp(4.0, 12.0) as u8,
+            sw: 0,
+            se: 0,
+        },
+        Color32::from_rgb(24, 33, 49),
+    );
+    painter.line_segment(
+        [header_rect.left_bottom(), header_rect.right_bottom()],
+        Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+    );
+
+    // Rack power LED + Title + U-count badge
+    painter.circle_filled(
+        Pos2::new(header_rect.left() + 14.0 * zoom, header_rect.center().y),
+        3.4 * zoom,
+        theme::ACCENT_EMERALD,
+    );
+    if zoom >= 0.45 {
+        painter.text(
+            Pos2::new(header_rect.left() + 25.0 * zoom, header_rect.center().y),
+            Align2::LEFT_CENTER,
+            &rack.name,
+            FontId::monospace((11.5 * zoom).clamp(7.0, 16.0)),
+            theme::TEXT_PRIMARY,
+        );
+        painter.text(
+            Pos2::new(header_rect.right() - 10.0 * zoom, header_rect.center().y),
+            Align2::RIGHT_CENTER,
+            format!("{}U • 19\"", rack.u_slots),
+            FontId::monospace((9.5 * zoom).clamp(6.0, 13.0)),
+            theme::TEXT_MUTED,
+        );
+    }
+
+    // Left & Right vertical steel rails
+    let rail_w = RACK_RAIL_W * zoom;
+    let bay_top = rect.top() + RACK_HEADER_H * zoom;
+    let bay_bottom = rect.bottom() - RACK_FOOTER_H * zoom;
+    let left_rail = Rect::from_min_max(
+        Pos2::new(rect.left() + 1.0, bay_top),
+        Pos2::new(rect.left() + rail_w, bay_bottom),
+    );
+    let right_rail = Rect::from_min_max(
+        Pos2::new(rect.right() - rail_w, bay_top),
+        Pos2::new(rect.right() - 1.0, bay_bottom),
+    );
+    let rail_col = Color32::from_rgb(20, 27, 40);
+    painter.rect_filled(left_rail, CornerRadius::ZERO, rail_col);
+    painter.rect_filled(right_rail, CornerRadius::ZERO, rail_col);
+
+    // Individual U-slot bays + rail hole notches + U numbering
+    for u in 1..=rack.u_slots {
+        let slot_r = rack_slot_screen_rect(rect, zoom, u, 1);
+
+        // Dark recessed empty bay
+        painter.rect(
+            slot_r,
+            CornerRadius::same(3),
+            Color32::from_rgb(9, 13, 21),
+            Stroke::new(
+                1.0_f32,
+                if show_drop_hints {
+                    Color32::from_rgb(45, 65, 92)
+                } else {
+                    Color32::from_rgb(25, 34, 50)
+                },
+            ),
+            StrokeKind::Middle,
+        );
+
+        // U label on left steel rail + tiny cage-nut holes on right steel rail
+        if zoom >= 0.55 {
+            painter.text(
+                Pos2::new(left_rail.center().x, slot_r.center().y),
+                Align2::CENTER_CENTER,
+                format!("{u}U"),
+                FontId::monospace((8.8 * zoom).clamp(6.0, 12.0)),
+                theme::TEXT_MUTED,
+            );
+            for dy in [-10.0, 0.0, 10.0] {
+                let hole = Rect::from_center_size(
+                    Pos2::new(right_rail.center().x, slot_r.center().y + dy * zoom),
+                    Vec2::splat(2.8 * zoom),
+                );
+                painter.rect_filled(hole, CornerRadius::ZERO, Color32::from_rgb(44, 56, 76));
+            }
+            if show_drop_hints {
+                painter.text(
+                    slot_r.center(),
+                    Align2::CENTER_CENTER,
+                    format!("DROP INTO {u}U"),
+                    FontId::monospace((9.0 * zoom).clamp(6.5, 12.0)),
+                    Color32::from_rgba_unmultiplied(100, 116, 139, 145),
+                );
+            }
+        }
+    }
+
+    // Bottom cabinet base feet
+    let footer = Rect::from_min_max(
+        Pos2::new(rect.left() + 1.0, bay_bottom),
+        Pos2::new(rect.right() - 1.0, rect.bottom() - 1.0),
+    );
+    painter.rect_filled(footer, CornerRadius::same(2), Color32::from_rgb(22, 30, 44));
+
+    // Snap Preview Highlight when dragging rack hardware over this rack!
+    if let Some((start_u, height_u, valid)) = snap_preview {
+        let preview_r = rack_slot_screen_rect(rect, zoom, start_u, height_u);
+        let col = if valid {
+            theme::ACCENT_EMERALD
+        } else {
+            theme::ACCENT_RED
+        };
+        painter.rect(
+            preview_r,
+            CornerRadius::same(4),
+            Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 55),
+            Stroke::new(2.2_f32, col),
+            StrokeKind::Middle,
+        );
+        let msg = if valid {
+            if height_u > 1 {
+                format!("SNAP TO {start_u}U–{}U", start_u + height_u - 1)
+            } else {
+                format!("SNAP TO {start_u}U")
+            }
+        } else {
+            "SLOT OCCUPIED / TOO SMALL".into()
+        };
+        painter.text(
+            preview_r.center(),
+            Align2::CENTER_CENTER,
+            msg,
+            FontId::monospace((10.5 * zoom).clamp(7.0, 14.0)),
+            Color32::WHITE,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rack_mounted_device(
+    painter: &egui::Painter,
+    rect: Rect,
+    dev: &Device,
+    outlets_used: usize,
+    zoom: f32,
+    current_tick: u64,
+    now_secs: f64,
+    is_selected: bool,
+    is_hovered: bool,
+    is_ping_src: bool,
+    is_being_reracked: bool,
+    hovered_port: Option<PortId>,
+    cable_from_port: Option<PortId>,
+) {
+    let is_powered = dev.is_powered();
+    let base_accent = theme::device_accent_for(dev);
+    let accent = if is_powered {
+        base_accent
+    } else {
+        Color32::from_rgb(75, 85, 102)
+    };
+
+    if is_ping_src {
+        let pulse = ((now_secs * 5.0).sin() * 0.5 + 0.5) as f32;
+        painter.rect_stroke(
+            rect.expand(3.0 + pulse * 4.0),
+            CornerRadius::same(6),
+            Stroke::new(
+                2.0_f32,
+                Color32::from_rgba_unmultiplied(59, 130, 246, (210.0 - pulse * 90.0) as u8),
+            ),
+            StrokeKind::Middle,
+        );
+        draw_pill_label(
+            painter,
+            Pos2::new(rect.center().x, rect.top() - 11.0),
+            "PING SOURCE — CLICK TARGET",
+            theme::ACCENT_BLUE,
+        );
+    }
+
+    // Rack mounting ears extending slightly onto the steel rails
+    let ear_w = 8.0 * zoom;
+    let left_ear = Rect::from_min_max(
+        Pos2::new(rect.left() - ear_w, rect.top() + 3.0 * zoom),
+        Pos2::new(rect.left(), rect.bottom() - 3.0 * zoom),
+    );
+    let right_ear = Rect::from_min_max(
+        Pos2::new(rect.right(), rect.top() + 3.0 * zoom),
+        Pos2::new(rect.right() + ear_w, rect.bottom() - 3.0 * zoom),
+    );
+    let ear_col = Color32::from_rgb(36, 46, 66);
+    painter.rect_filled(left_ear, CornerRadius::same(2), ear_col);
+    painter.rect_filled(right_ear, CornerRadius::same(2), ear_col);
+    // Metallic rack screws
+    for ear in [left_ear, right_ear] {
+        painter.circle_filled(
+            Pos2::new(ear.center().x, ear.top() + 6.0 * zoom),
+            1.9 * zoom,
+            Color32::from_rgb(148, 163, 184),
+        );
+        painter.circle_filled(
+            Pos2::new(ear.center().x, ear.bottom() - 6.0 * zoom),
+            1.9 * zoom,
+            Color32::from_rgb(148, 163, 184),
+        );
+    }
+
+    // Chassis front faceplate (dimmed when unpowered)
+    let bg = if is_being_reracked {
+        Color32::from_rgba_unmultiplied(24, 34, 52, 110)
+    } else if !is_powered {
+        Color32::from_rgb(14, 18, 27)
+    } else if is_hovered {
+        theme::BG_CARD_HOVER
+    } else {
+        theme::BG_CARD
+    };
+    let border = if is_selected {
+        Stroke::new(2.0_f32, accent)
+    } else if is_hovered {
+        Stroke::new(1.5_f32, theme::BORDER_STRONG)
+    } else {
+        Stroke::new(1.1_f32, Color32::from_rgb(56, 72, 98))
+    };
+    painter.rect(rect, CornerRadius::same(4), bg, border, StrokeKind::Middle);
+
+    // Left colored LED bezel strip
+    let strip = Rect::from_min_size(
+        Pos2::new(rect.left() + 2.0, rect.top() + 3.0 * zoom),
+        Vec2::new((4.0 * zoom).max(2.0), rect.height() - 6.0 * zoom),
+    );
+    painter.rect_filled(strip, CornerRadius::same(2), accent);
+
+    // Left faceplate identity section (Name + Role + IP + hardware accents)
+    let text_x = rect.left() + 12.0 * zoom;
+    if zoom >= 0.45 {
+        let badge = match dev.kind {
+            NodeKind::Server => dev
+                .server_role
+                .unwrap_or(ServerRole::Web)
+                .rack_badge()
+                .to_string(),
+            NodeKind::Nas => {
+                if let Some(cfg) = &dev.nas_config {
+                    format!("2U NAS {}TB", cfg.capacity_tb)
+                } else {
+                    "2U NAS".into()
+                }
+            }
+            NodeKind::San => {
+                if let Some(cfg) = &dev.nas_config {
+                    format!("2U SAN {}TB", cfg.capacity_tb)
+                } else {
+                    "2U SAN".into()
+                }
+            }
+            NodeKind::ObjectStorage => {
+                if let Some(cfg) = &dev.nas_config {
+                    format!("1U S3 {}TB", cfg.capacity_tb)
+                } else {
+                    "1U OBJ".into()
+                }
+            }
+            NodeKind::DiskShelf => {
+                if let Some(cfg) = &dev.nas_config {
+                    format!("2U JBOD {}TB", cfg.capacity_tb)
+                } else {
+                    "2U JBOD".into()
+                }
+            }
+            NodeKind::BackupAppliance => {
+                if let Some(cfg) = &dev.nas_config {
+                    format!("2U LTO {}TB", cfg.capacity_tb)
+                } else {
+                    "2U BKP".into()
+                }
+            }
+            NodeKind::Switch => "1U L2".into(),
+            NodeKind::Router => "1U L3".into(),
+            NodeKind::Firewall => "1U FW".into(),
+            NodeKind::Ups => {
+                if dev.power.on_battery {
+                    format!("2U BAT {:.0}%", dev.power.battery_pct)
+                } else {
+                    format!("2U UPS {:.0}%", dev.power.battery_pct)
+                }
+            }
+            NodeKind::Pdu => format!("1U PDU {}/8", outlets_used),
+            _ => "1U".into(),
+        };
+        painter.text(
+            Pos2::new(text_x, rect.top() + 13.0 * zoom),
+            Align2::LEFT_CENTER,
+            &dev.name,
+            FontId::proportional((12.0 * zoom).clamp(7.0, 16.5)),
+            if is_powered {
+                theme::TEXT_PRIMARY
+            } else {
+                theme::TEXT_MUTED
+            },
+        );
+        painter.text(
+            Pos2::new(rect.left() + rect.width() * 0.40, rect.top() + 13.0 * zoom),
+            Align2::RIGHT_CENTER,
+            if !is_powered {
+                if dev.power.tripped {
+                    "⚡ TRIPPED".into()
+                } else {
+                    "⚡ NO PWR".into()
+                }
+            } else {
+                badge
+            },
+            FontId::monospace((8.0 * zoom).clamp(5.8, 11.2)),
+            if !is_powered { theme::ACCENT_RED } else { accent },
+        );
+
+        let sub = if dev.kind == NodeKind::Ups {
+            if dev.power.on_battery {
+                format!("ON BATTERY • {}W/{}W", dev.power.current_load_watts, dev.power.max_watts)
+            } else if is_powered {
+                format!("ONLINE • {}W/{}W", dev.power.current_load_watts, dev.power.max_watts)
+            } else {
+                "OFFLINE • 0W".into()
+            }
+        } else if dev.kind == NodeKind::Pdu {
+            format!("{}W / {}W", dev.power.current_load_watts, dev.power.max_watts)
+        } else if dev.kind.is_layer2_switch() {
+            format!(
+                "{} MACs • {}W",
+                dev.mac_table.entries.len(),
+                if is_powered { dev.power_draw_watts() } else { 0 }
+            )
+        } else if let Some(ip) = dev.primary_ip() {
+            let extra = dev.ports.iter().filter(|p| p.ip.is_some()).count();
+            if extra > 1 {
+                format!("{ip} (+{})", extra - 1)
+            } else {
+                ip.to_string()
+            }
+        } else if dev.kind.is_storage() {
+            dev.nas_config
+                .as_ref()
+                .map(|c| format!("{} • Unconfigured", c.raid_level))
+                .unwrap_or_else(|| "Unconfigured".into())
+        } else {
+            "Unconfigured".into()
+        };
+
+        painter.text(
+            Pos2::new(text_x, rect.top() + 29.0 * zoom),
+            Align2::LEFT_CENTER,
+            sub,
+            FontId::monospace((9.2 * zoom).clamp(6.2, 13.0)),
+            theme::TEXT_SECONDARY,
+        );
+
+        // Specialized 2U front-panel hardware graphics in the lower bay!
+        match dev.kind {
+            NodeKind::Nas => {
+                // Vertical hot-swap drive caddies with latch handles & green/teal activity LEDs
+                let bays = dev
+                    .nas_config
+                    .as_ref()
+                    .map(|c| c.drive_bays.clamp(2, 8))
+                    .unwrap_or(6) as usize;
+                let bay_top = rect.top() + rect.height() * 0.44;
+                let bay_h = rect.height() * 0.46;
+                let total_w = rect.width() * 0.36;
+                let gap = 3.0 * zoom;
+                let caddy_w = ((total_w - gap * (bays.saturating_sub(1)) as f32) / bays as f32)
+                    .max(6.0 * zoom);
+                for i in 0..bays {
+                    let cx = text_x + i as f32 * (caddy_w + gap);
+                    let caddy = Rect::from_min_size(Pos2::new(cx, bay_top), Vec2::new(caddy_w, bay_h));
+                    painter.rect(
+                        caddy,
+                        CornerRadius::same(2),
+                        Color32::from_rgb(10, 15, 24),
+                        Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                        StrokeKind::Middle,
+                    );
+                    // Metallic hot-swap latch bar
+                    painter.line_segment(
+                        [
+                            Pos2::new(caddy.left() + 2.5 * zoom, caddy.top() + 6.0 * zoom),
+                            Pos2::new(caddy.right() - 2.5 * zoom, caddy.top() + 6.0 * zoom),
+                        ],
+                        Stroke::new(1.4_f32, theme::BORDER_STRONG),
+                    );
+                    // Individual HDD activity LED
+                    let active = (current_tick / 6 + i as u64).is_multiple_of(3);
+                    painter.circle_filled(
+                        Pos2::new(caddy.center().x, caddy.bottom() - 5.0 * zoom),
+                        1.7 * zoom,
+                        if active { theme::ACCENT_GREEN } else { accent },
+                    );
+                }
+            }
+            NodeKind::San => {
+                // Dual-row enterprise SAN block-storage NVMe sleds (2x5) + controller LED
+                let start_y = rect.top() + rect.height() * 0.48;
+                let total_w = rect.width() * 0.36;
+                let cols = 5usize;
+                let gap = 2.5 * zoom;
+                let cell_w = ((total_w - gap * (cols - 1) as f32) / cols as f32).max(6.0 * zoom);
+                let cell_h = 15.0 * zoom;
+                for row in 0..2 {
+                    for col in 0..cols {
+                        let cx = text_x + col as f32 * (cell_w + gap);
+                        let cy = start_y + row as f32 * (cell_h + 3.0 * zoom);
+                        let sled = Rect::from_min_size(Pos2::new(cx, cy), Vec2::new(cell_w, cell_h));
+                        painter.rect(
+                            sled,
+                            CornerRadius::same(2),
+                            Color32::from_rgb(10, 16, 26),
+                            Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                            StrokeKind::Middle,
+                        );
+                        let hot = (current_tick / 5 + (row * cols + col) as u64).is_multiple_of(4);
+                        painter.circle_filled(
+                            Pos2::new(sled.right() - 3.2 * zoom, sled.center().y),
+                            1.5 * zoom,
+                            if hot { theme::ACCENT_CYAN } else { theme::ACCENT_GREEN },
+                        );
+                    }
+                }
+            }
+            NodeKind::ObjectStorage => {
+                // 1U Object storage node: 4 compact front NVMe sleds along bottom edge
+                let y = rect.bottom() - 10.0 * zoom;
+                for i in 0..4 {
+                    let sx = text_x + i as f32 * 25.0 * zoom;
+                    let sled = Rect::from_min_size(Pos2::new(sx, y), Vec2::new(21.0 * zoom, 6.0 * zoom));
+                    painter.rect(
+                        sled,
+                        CornerRadius::same(1),
+                        Color32::from_rgb(10, 16, 26),
+                        Stroke::new(1.0_f32, accent),
+                        StrokeKind::Middle,
+                    );
+                }
+            }
+            NodeKind::DiskShelf => {
+                // Ultra-dense 3x4 JBOD expansion drive matrix
+                let start_y = rect.top() + rect.height() * 0.44;
+                let total_w = rect.width() * 0.36;
+                let cols = 4usize;
+                let gap = 2.5 * zoom;
+                let cell_w = ((total_w - gap * (cols - 1) as f32) / cols as f32).max(6.0 * zoom);
+                let cell_h = 11.5 * zoom;
+                for row in 0..3 {
+                    for col in 0..cols {
+                        let cx = text_x + col as f32 * (cell_w + gap);
+                        let cy = start_y + row as f32 * (cell_h + 2.5 * zoom);
+                        let bay = Rect::from_min_size(Pos2::new(cx, cy), Vec2::new(cell_w, cell_h));
+                        painter.rect(
+                            bay,
+                            CornerRadius::same(1),
+                            Color32::from_rgb(10, 15, 24),
+                            Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                            StrokeKind::Middle,
+                        );
+                        let led = if (current_tick / 8 + (row * 4 + col) as u64).is_multiple_of(5) {
+                            theme::ACCENT_AMBER
+                        } else {
+                            theme::ACCENT_GREEN
+                        };
+                        painter.circle_filled(
+                            Pos2::new(bay.left() + 3.5 * zoom, bay.center().y),
+                            1.3 * zoom,
+                            led,
+                        );
+                    }
+                }
+            }
+            NodeKind::BackupAppliance => {
+                // 2U LTO Tape Library: magazine slot + dual spinning tape reels!
+                let bay_y = rect.top() + rect.height() * 0.48;
+                let mag = Rect::from_min_size(
+                    Pos2::new(text_x, bay_y),
+                    Vec2::new(44.0 * zoom, 32.0 * zoom),
+                );
+                painter.rect(
+                    mag,
+                    CornerRadius::same(3),
+                    Color32::from_rgb(10, 15, 24),
+                    Stroke::new(1.1_f32, accent),
+                    StrokeKind::Middle,
+                );
+                // Tape slot slit inside magazine
+                painter.line_segment(
+                    [
+                        Pos2::new(mag.left() + 6.0 * zoom, mag.center().y),
+                        Pos2::new(mag.right() - 6.0 * zoom, mag.center().y),
+                    ],
+                    Stroke::new(2.0 * zoom, theme::BORDER_STRONG),
+                );
+                // Dual tape reels beside magazine
+                let reel_y = bay_y + 16.0 * zoom;
+                let reel_r = 10.0 * zoom;
+                let r1 = Pos2::new(text_x + 64.0 * zoom, reel_y);
+                let r2 = Pos2::new(text_x + 92.0 * zoom, reel_y);
+                let rs = Stroke::new(1.5 * zoom, accent);
+                painter.circle(r1, reel_r, Color32::from_rgb(10, 15, 24), rs);
+                painter.circle(r2, reel_r, Color32::from_rgb(10, 15, 24), rs);
+                painter.circle_filled(r1, 2.5 * zoom, accent);
+                painter.circle_filled(r2, 2.5 * zoom, accent);
+                painter.line_segment(
+                    [r1 + Vec2::new(0.0, -reel_r), r2 + Vec2::new(0.0, -reel_r)],
+                    Stroke::new(1.2 * zoom, theme::TEXT_SECONDARY),
+                );
+            }
+            NodeKind::Ups => {
+                // 2U Rack UPS: illuminated LCD battery charge & load meter
+                let lcd = Rect::from_min_size(
+                    Pos2::new(text_x, rect.top() + rect.height() * 0.48),
+                    Vec2::new(rect.width() * 0.36, rect.height() * 0.40),
+                );
+                painter.rect(
+                    lcd,
+                    CornerRadius::same(3),
+                    Color32::from_rgb(8, 13, 22),
+                    Stroke::new(1.1_f32, if is_powered { accent } else { theme::BORDER_SUBTLE }),
+                    StrokeKind::Middle,
+                );
+                let bat_bar_bg = Rect::from_min_max(
+                    Pos2::new(lcd.left() + 6.0 * zoom, lcd.top() + 7.0 * zoom),
+                    Pos2::new(lcd.right() - 6.0 * zoom, lcd.top() + 16.0 * zoom),
+                );
+                painter.rect_filled(bat_bar_bg, CornerRadius::same(2), Color32::from_rgb(24, 34, 52));
+                let frac = (dev.power.battery_pct / 100.0).clamp(0.0, 1.0);
+                if frac > 0.0 {
+                    let fill_r = Rect::from_min_size(
+                        bat_bar_bg.min,
+                        Vec2::new(bat_bar_bg.width() * frac, bat_bar_bg.height()),
+                    );
+                    let bcol = if dev.power.battery_pct < 20.0 {
+                        theme::ACCENT_RED
+                    } else if dev.power.on_battery {
+                        theme::ACCENT_POWER_BATTERY
+                    } else {
+                        theme::ACCENT_GREEN
+                    };
+                    painter.rect_filled(fill_r, CornerRadius::same(2), bcol);
+                }
+                let load_bg = Rect::from_min_max(
+                    Pos2::new(lcd.left() + 6.0 * zoom, lcd.bottom() - 13.0 * zoom),
+                    Pos2::new(lcd.right() - 6.0 * zoom, lcd.bottom() - 6.0 * zoom),
+                );
+                painter.rect_filled(load_bg, CornerRadius::same(2), Color32::from_rgb(24, 34, 52));
+                let lfrac = if dev.power.max_watts > 0 {
+                    (dev.power.current_load_watts as f32 / dev.power.max_watts as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                if is_powered && lfrac > 0.0 {
+                    let fill_l = Rect::from_min_size(
+                        load_bg.min,
+                        Vec2::new(load_bg.width() * lfrac, load_bg.height()),
+                    );
+                    painter.rect_filled(fill_l, CornerRadius::same(2), theme::ACCENT_POWER_LIVE);
+                }
+            }
+            NodeKind::Pdu => {
+                // 1U Rack PDU: 8 physical AC outlet status indicators along bottom bar
+                let y = rect.bottom() - 9.0 * zoom;
+                for i in 0..8 {
+                    let ox = text_x + i as f32 * 12.5 * zoom;
+                    let outlet =
+                        Rect::from_min_size(Pos2::new(ox, y), Vec2::new(9.5 * zoom, 5.5 * zoom));
+                    let filled = i < outlets_used;
+                    let col = if !is_powered {
+                        Color32::from_rgb(28, 34, 46)
+                    } else if filled {
+                        theme::ACCENT_POWER_LIVE
+                    } else {
+                        Color32::from_rgb(45, 58, 78)
+                    };
+                    painter.rect_filled(outlet, CornerRadius::same(1), col);
+                }
+            }
+            NodeKind::Server => match dev.server_role.unwrap_or(ServerRole::Web) {
+                ServerRole::Database | ServerRole::Generic => {
+                    // 4 horizontal enterprise NVMe drive sleds
+                    let bay_y = rect.top() + rect.height() * 0.66;
+                    for i in 0..4 {
+                        let bx = text_x + i as f32 * 26.0 * zoom;
+                        let bay = Rect::from_min_size(
+                            Pos2::new(bx, bay_y),
+                            Vec2::new(22.0 * zoom, 16.0 * zoom),
+                        );
+                        painter.rect(
+                            bay,
+                            CornerRadius::same(2),
+                            Color32::from_rgb(11, 16, 26),
+                            Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                            StrokeKind::Middle,
+                        );
+                        let blink = (current_tick / 7 + i as u64).is_multiple_of(2);
+                        painter.circle_filled(
+                            Pos2::new(bay.right() - 4.0 * zoom, bay.center().y),
+                            1.7 * zoom,
+                            if blink { theme::ACCENT_GREEN } else { accent },
+                        );
+                    }
+                }
+                ServerRole::Hypervisor => {
+                    // 2x4 VM cluster status tiles pulsing gently
+                    let start_y = rect.top() + rect.height() * 0.50;
+                    for row in 0..2 {
+                        for col in 0..4 {
+                            let tx = text_x + col as f32 * 25.0 * zoom;
+                            let ty = start_y + row as f32 * 16.0 * zoom;
+                            let tile = Rect::from_min_size(
+                                Pos2::new(tx, ty),
+                                Vec2::new(21.0 * zoom, 12.0 * zoom),
+                            );
+                            let pulse = (current_tick / 10 + (row * 4 + col) as u64).is_multiple_of(3);
+                            let fill = if pulse {
+                                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 85)
+                            } else {
+                                Color32::from_rgb(13, 19, 31)
+                            };
+                            painter.rect(
+                                tile,
+                                CornerRadius::same(2),
+                                fill,
+                                Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                                StrokeKind::Middle,
+                            );
+                        }
+                    }
+                }
+                ServerRole::Web | ServerRole::Dns | ServerRole::App => {
+                    // Slim 1U blade: subtle ventilation dots along bottom edge
+                    let dot_y = rect.bottom() - 7.0 * zoom;
+                    for i in 0..8 {
+                        painter.circle_filled(
+                            Pos2::new(text_x + i as f32 * 7.0 * zoom, dot_y),
+                            1.2 * zoom,
+                            Color32::from_rgb(51, 65, 85),
+                        );
+                    }
+                }
+            },
+            _ => {}
+        }
+    }
+
+    // Subtle divider between identity panel and RJ45 port bank
+    let div_x = rect.left() + rect.width() * 0.42;
+    painter.line_segment(
+        [
+            Pos2::new(div_x, rect.top() + 5.0 * zoom),
+            Pos2::new(div_x, rect.bottom() - 5.0 * zoom),
+        ],
+        Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+    );
+
+    // Physical RJ45 Front-Panel Port Bank
+    let jack_w = (16.5 * zoom).clamp(9.0, 24.0);
+    let jack_h = (13.5 * zoom).clamp(8.0, 20.0);
+    for (idx, p) in dev.ports.iter().enumerate() {
+        let pos = rack_port_screen_pos(rect, idx, dev.ports.len());
+        let is_port_hovered = hovered_port == Some(p.id);
+        let is_cable_src = cable_from_port == Some(p.id);
+        let recently_active = p
+            .last_activity_tick
+            .is_some_and(|t| current_tick.saturating_sub(t) <= 10);
+
+        let led_color = if !is_powered {
+            Color32::from_rgb(24, 30, 40)
+        } else if !p.admin_up {
+            theme::ACCENT_RED
+        } else if recently_active {
+            theme::ACCENT_CYAN
+        } else if p.link_id.is_some() {
+            theme::ACCENT_GREEN
+        } else {
+            Color32::from_rgb(65, 78, 98)
+        };
+
+        // Recessed RJ45 socket housing
+        let jack_rect = Rect::from_center_size(pos, Vec2::new(jack_w, jack_h));
+        let jack_stroke = if is_port_hovered || is_cable_src {
+            Stroke::new(1.8_f32, Color32::WHITE)
+        } else if p.link_id.is_some() {
+            Stroke::new(1.2_f32, theme::BORDER_STRONG)
+        } else {
+            Stroke::new(1.0_f32, theme::BORDER_SUBTLE)
+        };
+        painter.rect(
+            jack_rect,
+            CornerRadius::same(2),
+            Color32::from_rgb(8, 11, 18),
+            jack_stroke,
+            StrokeKind::Middle,
+        );
+
+        // RJ45 top latch cutout hint
+        let latch = Rect::from_center_size(
+            Pos2::new(pos.x, jack_rect.top() + 2.0 * zoom),
+            Vec2::new(jack_w * 0.42, 2.5 * zoom),
+        );
+        painter.rect_filled(latch, CornerRadius::ZERO, Color32::from_rgb(24, 34, 52));
+
+        // Link/Activity LED directly above the RJ45 jack
+        let led_pos = Pos2::new(pos.x, jack_rect.top() - 4.8 * zoom);
+        if recently_active {
+            painter.circle_filled(
+                led_pos,
+                5.5 * zoom,
+                Color32::from_rgba_unmultiplied(led_color.r(), led_color.g(), led_color.b(), 85),
+            );
+        }
+        painter.circle_filled(led_pos, (2.4 * zoom).clamp(1.6, 3.8), led_color);
+
+        // Port label directly beneath the RJ45 jack
+        if zoom >= 0.65 {
+            painter.text(
+                Pos2::new(pos.x, jack_rect.bottom() + 7.0 * zoom),
+                Align2::CENTER_CENTER,
+                &p.name,
+                FontId::monospace((7.6 * zoom).clamp(5.8, 10.5)),
+                if is_port_hovered {
+                    Color32::WHITE
+                } else {
+                    theme::TEXT_MUTED
+                },
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_floor_device_card(
+    painter: &egui::Painter,
+    rect: Rect,
+    dev: &Device,
+    outlets_used: usize,
+    zoom: f32,
+    current_tick: u64,
+    now_secs: f64,
+    is_selected: bool,
+    is_hovered: bool,
+    is_ping_src: bool,
+    hovered_port: Option<PortId>,
+    cable_from_port: Option<PortId>,
+) {
+    let is_powered = dev.is_powered();
+    let accent = if is_powered {
+        theme::device_accent_for(dev)
+    } else {
+        Color32::from_rgb(75, 85, 102)
+    };
+
+    if is_ping_src {
+        let pulse = ((now_secs * 5.0).sin() * 0.5 + 0.5) as f32;
+        painter.rect_stroke(
+            rect.expand(5.0 + pulse * 6.0),
+            CornerRadius::same(12),
+            Stroke::new(
+                2.0_f32,
+                Color32::from_rgba_unmultiplied(59, 130, 246, (180.0 - pulse * 90.0) as u8),
+            ),
+            StrokeKind::Middle,
+        );
+        draw_pill_label(
+            painter,
+            Pos2::new(rect.center().x, rect.top() - 12.0),
+            "PING SOURCE — CLICK TARGET",
+            theme::ACCENT_BLUE,
+        );
+    }
+
+    let rounding = CornerRadius::same((9.0 * zoom).clamp(4.0, 14.0) as u8);
+    painter.rect_filled(
+        rect.translate(Vec2::new(0.0, 4.0 * zoom)),
+        rounding,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 95),
+    );
+
+    if is_selected {
+        painter.rect_stroke(
+            rect.expand(3.0),
+            CornerRadius::same((11.0 * zoom).clamp(5.0, 15.0) as u8),
+            Stroke::new(
+                4.0_f32,
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 65),
+            ),
+            StrokeKind::Middle,
+        );
+    }
+
+    let fill = if !is_powered {
+        Color32::from_rgb(14, 18, 27)
+    } else if is_hovered {
+        theme::BG_CARD_HOVER
+    } else {
+        theme::BG_CARD
+    };
+    let border = if is_selected {
+        Stroke::new(2.0_f32, accent)
+    } else if is_hovered {
+        Stroke::new(1.5_f32, theme::BORDER_STRONG)
+    } else {
+        Stroke::new(1.1_f32, theme::BORDER_SUBTLE)
+    };
+    painter.rect(rect, rounding, fill, border, StrokeKind::Middle);
+
+    let top_strip = Rect::from_min_size(
+        Pos2::new(rect.left() + 6.0 * zoom, rect.top() + 1.0),
+        Vec2::new((rect.width() - 12.0 * zoom).max(1.0), (3.0 * zoom).max(1.5)),
+    );
+    painter.rect_filled(top_strip, CornerRadius::same(2), accent);
+
+    // Artwork
+    let c = Pos2::new(rect.center().x, rect.top() + rect.height() * 0.34);
+    let s = Stroke::new((1.7 * zoom).clamp(1.0, 2.5), accent);
+    let fill_dark = Color32::from_rgb(13, 20, 34);
+    match dev.kind {
+        NodeKind::Pc => {
+            let monitor =
+                Rect::from_center_size(c + Vec2::new(0.0, -3.0 * zoom), Vec2::new(34.0, 23.0) * zoom);
+            painter.rect(monitor, CornerRadius::same(3), fill_dark, s, StrokeKind::Middle);
+            painter.rect_filled(
+                monitor.shrink(3.5 * zoom),
+                CornerRadius::same(1),
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 28),
+            );
+            painter.line_segment([c + Vec2::new(0.0, 8.5 * zoom), c + Vec2::new(0.0, 14.0 * zoom)], s);
+            painter.line_segment(
+                [c + Vec2::new(-10.0 * zoom, 14.0 * zoom), c + Vec2::new(10.0 * zoom, 14.0 * zoom)],
+                Stroke::new(2.0 * zoom, accent),
+            );
+        }
+        NodeKind::Laptop => {
+            let screen =
+                Rect::from_center_size(c + Vec2::new(0.0, -2.0 * zoom), Vec2::new(30.0, 20.0) * zoom);
+            painter.rect(screen, CornerRadius::same(3), fill_dark, s, StrokeKind::Middle);
+            painter.rect_filled(
+                screen.shrink(3.0 * zoom),
+                CornerRadius::same(1),
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 28),
+            );
+            let base =
+                Rect::from_center_size(c + Vec2::new(0.0, 10.5 * zoom), Vec2::new(40.0, 4.5) * zoom);
+            painter.rect(base, CornerRadius::same(2), fill_dark, s, StrokeKind::Middle);
+        }
+        NodeKind::Cloud => {
+            painter.circle(c + Vec2::new(-9.0 * zoom, 3.0 * zoom), 8.5 * zoom, fill_dark, s);
+            painter.circle(c + Vec2::new(9.0 * zoom, 3.0 * zoom), 9.0 * zoom, fill_dark, s);
+            painter.circle(c + Vec2::new(0.0, -4.0 * zoom), 10.0 * zoom, fill_dark, s);
+            painter.rect_filled(
+                Rect::from_center_size(
+                    c + Vec2::new(0.0, 4.0 * zoom),
+                    Vec2::new(20.0 * zoom, 10.0 * zoom),
+                ),
+                CornerRadius::ZERO,
+                fill_dark,
+            );
+        }
+        NodeKind::PowerSource => {
+            let box_r =
+                Rect::from_center_size(c + Vec2::new(0.0, 0.0), Vec2::new(28.0, 28.0) * zoom);
+            painter.rect(box_r, CornerRadius::same(4), fill_dark, s, StrokeKind::Middle);
+            let bolt = Stroke::new(2.2 * zoom, accent);
+            painter.line_segment([c + Vec2::new(2.5 * zoom, -9.0 * zoom), c + Vec2::new(-4.0 * zoom, 1.0 * zoom)], bolt);
+            painter.line_segment([c + Vec2::new(-4.0 * zoom, 1.0 * zoom), c + Vec2::new(4.0 * zoom, 1.0 * zoom)], bolt);
+            painter.line_segment([c + Vec2::new(4.0 * zoom, 1.0 * zoom), c + Vec2::new(-2.5 * zoom, 9.0 * zoom)], bolt);
+        }
+        _ => {}
+    }
+
+    if zoom >= 0.45 {
+        painter.text(
+            Pos2::new(rect.center().x, rect.top() + rect.height() * 0.65),
+            Align2::CENTER_CENTER,
+            &dev.name,
+            FontId::proportional((12.5 * zoom).clamp(7.5, 18.0)),
+            if is_powered {
+                theme::TEXT_PRIMARY
+            } else {
+                theme::TEXT_MUTED
+            },
+        );
+        let subtitle = if dev.kind == NodeKind::PowerSource {
+            if dev.power.tripped {
+                "BREAKER TRIPPED".into()
+            } else if is_powered {
+                format!("{}W / {}W ({}/4)", dev.power.current_load_watts, dev.power.max_watts, outlets_used)
+            } else {
+                "BREAKER OFF".into()
+            }
+        } else if !is_powered {
+            "⚡ NO POWER".into()
+        } else {
+            dev.primary_ip()
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| "Unconfigured".into())
+        };
+        painter.text(
+            Pos2::new(rect.center().x, rect.top() + rect.height() * 0.81),
+            Align2::CENTER_CENTER,
+            subtitle,
+            FontId::monospace((9.5 * zoom).clamp(6.2, 13.5)),
+            if !is_powered {
+                theme::ACCENT_RED
+            } else {
+                theme::TEXT_SECONDARY
+            },
+        );
+    }
+
+    // RJ45 port jacks along bottom edge
+    let port_r = (4.8 * zoom).clamp(3.0, 7.0);
+    for (idx, p) in dev.ports.iter().enumerate() {
+        let pos = floor_port_screen_pos(rect, idx, dev.ports.len());
+        let is_port_hovered = hovered_port == Some(p.id);
+        let is_cable_src = cable_from_port == Some(p.id);
+        let recently_active = p
+            .last_activity_tick
+            .is_some_and(|t| current_tick.saturating_sub(t) <= 10);
+
+        let led_color = if !is_powered {
+            Color32::from_rgb(24, 30, 40)
+        } else if !p.admin_up {
+            theme::ACCENT_RED
+        } else if recently_active {
+            theme::ACCENT_CYAN
+        } else if p.link_id.is_some() {
+            theme::ACCENT_GREEN
+        } else {
+            Color32::from_rgb(71, 85, 105)
+        };
+
+        if recently_active || is_port_hovered || is_cable_src {
+            painter.circle_filled(
+                pos,
+                port_r * 2.0,
+                Color32::from_rgba_unmultiplied(led_color.r(), led_color.g(), led_color.b(), 75),
+            );
+        }
+
+        painter.circle_filled(pos, port_r + 1.5, theme::BG_CANVAS);
+        painter.circle_filled(pos, port_r, led_color);
+        if is_port_hovered || is_cable_src {
+            painter.circle_stroke(pos, port_r + 2.5, Stroke::new(1.5_f32, Color32::WHITE));
+        }
+
+        if zoom >= 0.8 {
+            painter.text(
+                pos + Vec2::new(0.0, 11.0 * zoom),
+                Align2::CENTER_CENTER,
+                &p.name,
+                FontId::monospace((8.2 * zoom).clamp(6.5, 11.0)),
+                theme::TEXT_MUTED,
+            );
+        }
+    }
+}
+
+fn draw_palette_ghost(
+    painter: &egui::Painter,
+    pos: Pos2,
+    item: PaletteItemKind,
+    zoom: f32,
+    snap: Option<(RackId, u8, u8, bool)>,
+) {
+    match item {
+        PaletteItemKind::Rack(u) => {
+            let r = Rect::from_center_size(pos, Vec2::new(RACK_WIDTH, rack_world_height(u)) * zoom);
+            painter.rect(
+                r,
+                CornerRadius::same(8),
+                Color32::from_rgba_unmultiplied(56, 189, 248, 22),
+                Stroke::new(2.0_f32, theme::ACCENT_CYAN),
+                StrokeKind::Middle,
+            );
+            painter.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                format!("+ {u}U SERVER RACK"),
+                FontId::monospace(13.0),
+                Color32::WHITE,
+            );
+        }
+        item if item.is_rack_mountable() => {
+            let h = item.rack_units().unwrap_or(1);
+            let accent = match snap {
+                Some((_, _, _, true)) => theme::ACCENT_EMERALD,
+                Some((_, _, _, false)) => theme::ACCENT_RED,
+                None => theme::ACCENT_AMBER,
+            };
+            let w = (RACK_WIDTH - 2.0 * RACK_RAIL_W) * zoom;
+            let r = Rect::from_center_size(pos, Vec2::new(w, h as f32 * RACK_SLOT_H * zoom));
+            painter.rect(
+                r,
+                CornerRadius::same(5),
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 35),
+                Stroke::new(2.0_f32, accent),
+                StrokeKind::Middle,
+            );
+            let label = if snap.is_some() {
+                format!("{} ({h}U)", item.display_name())
+            } else {
+                format!("{} ({h}U) — Drop into a Rack!", item.display_name())
+            };
+            painter.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(12.0),
+                Color32::WHITE,
+            );
+        }
+        PaletteItemKind::Device(kind) => {
+            let accent = theme::device_accent(kind);
+            let r = Rect::from_center_size(pos, floor_node_world_size(kind) * zoom);
+            painter.rect(
+                r,
+                CornerRadius::same(9),
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 35),
+                Stroke::new(2.0_f32, accent),
+                StrokeKind::Middle,
+            );
+            painter.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                format!("+ {}", kind.display_name()),
+                FontId::proportional(12.5),
+                Color32::WHITE,
+            );
+        }
+        PaletteItemKind::Server(_) => {}
+    }
+}
+
+fn draw_infinite_grid(painter: &egui::Painter, rect: Rect, state: &CanvasState) {
+    let minor_world = 40.0;
+    let minor_screen = minor_world * state.zoom;
+    if minor_screen < 8.0 {
+        return;
+    }
+
+    let top_left_w = state.screen_to_world(rect, rect.min);
+    let bot_right_w = state.screen_to_world(rect, rect.max);
+
+    let start_x = (top_left_w.x / minor_world).floor() as i32;
+    let end_x = (bot_right_w.x / minor_world).ceil() as i32;
+    let start_y = (top_left_w.y / minor_world).floor() as i32;
+    let end_y = (bot_right_w.y / minor_world).ceil() as i32;
+
+    for ix in start_x..=end_x {
+        let wx = ix as f32 * minor_world;
+        let sx = state.world_to_screen(rect, Pos2::new(wx, 0.0)).x;
+        let col = if ix % 5 == 0 {
+            theme::GRID_MAJOR
+        } else {
+            theme::GRID_MINOR
+        };
+        painter.line_segment(
+            [Pos2::new(sx, rect.top()), Pos2::new(sx, rect.bottom())],
+            Stroke::new(1.0_f32, col),
+        );
+    }
+
+    for iy in start_y..=end_y {
+        let wy = iy as f32 * minor_world;
+        let sy = state.world_to_screen(rect, Pos2::new(0.0, wy)).y;
+        let col = if iy % 5 == 0 {
+            theme::GRID_MAJOR
+        } else {
+            theme::GRID_MINOR
+        };
+        painter.line_segment(
+            [Pos2::new(rect.left(), sy), Pos2::new(rect.right(), sy)],
+            Stroke::new(1.0_f32, col),
+        );
+    }
+}
+
+fn draw_canvas_hud(
+    painter: &egui::Painter,
+    rect: Rect,
+    state: &CanvasState,
+    tool_mode: ToolMode,
+    active_cable_color: CableColor,
+    now_secs: f64,
+) {
+    let (hint, col) = match tool_mode {
+        ToolMode::Select => (
+            "SELECT • Drag racks/gear • Drag any patch cable or '+' handle to reroute • Right-click handle to delete".to_string(),
+            theme::TEXT_SECONDARY,
+        ),
+        ToolMode::PatchCable => {
+            let c = theme::cable_color(active_cable_color);
+            if state.cable_from.is_some() {
+                (
+                    format!("PATCH CABLE ({}) • Click target RJ45 jack or device (Esc to cancel)", active_cable_color.label()),
+                    c,
+                )
+            } else {
+                (
+                    format!("PATCH CABLE ({}) • Click source RJ45 jack or device", active_cable_color.label()),
+                    c,
+                )
+            }
+        }
+        ToolMode::PowerCord => {
+            if state.power_from.is_some() {
+                (
+                    "POWER CORD • Click target device (or UPS/PDU) to plug in (Esc to cancel)".to_string(),
+                    theme::ACCENT_POWER_LIVE,
+                )
+            } else {
+                (
+                    "POWER CORD • Click Wall Outlet, UPS, or PDU, then click device to power".to_string(),
+                    theme::ACCENT_POWER_LIVE,
+                )
+            }
+        }
+        ToolMode::Ping => {
+            if state.ping_source.is_some() {
+                ("PING TOOL • Now click destination device!".to_string(), theme::ACCENT_BLUE)
+            } else {
+                ("PING TOOL • Click source device, then target device".to_string(), theme::ACCENT_BLUE)
+            }
+        }
+    };
+
+    let galley = painter.layout_no_wrap(hint, FontId::proportional(11.5), col);
+    let hud_rect = Rect::from_min_size(
+        rect.min + Vec2::new(12.0, 10.0),
+        galley.size() + Vec2::new(18.0, 10.0),
+    );
+    painter.rect(
+        hud_rect,
+        CornerRadius::same(8),
+        Color32::from_rgba_unmultiplied(17, 24, 39, 215),
+        Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+        StrokeKind::Middle,
+    );
+    painter.galley(hud_rect.min + Vec2::new(9.0, 5.0), galley, col);
+
+    let zoom_txt = format!("{:.0}%", state.zoom * 100.0);
+    let zg = painter.layout_no_wrap(zoom_txt, FontId::monospace(11.0), theme::TEXT_MUTED);
+    let zrect = Rect::from_min_size(
+        Pos2::new(rect.right() - zg.size().x - 24.0, rect.bottom() - 30.0),
+        zg.size() + Vec2::new(14.0, 8.0),
+    );
+    painter.rect(
+        zrect,
+        CornerRadius::same(6),
+        Color32::from_rgba_unmultiplied(17, 24, 39, 200),
+        Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+        StrokeKind::Middle,
+    );
+    painter.galley(zrect.min + Vec2::new(7.0, 4.0), zg, theme::TEXT_MUTED);
+
+    if let Some((msg, tcol, expires)) = &state.status_toast {
+        if now_secs < *expires {
+            let tg = painter.layout_no_wrap(msg.clone(), FontId::proportional(12.0), Color32::WHITE);
+            let trect = Rect::from_center_size(
+                Pos2::new(rect.center().x, rect.top() + 24.0),
+                tg.size() + Vec2::new(22.0, 12.0),
+            );
+            painter.rect(
+                trect,
+                CornerRadius::same(10),
+                Color32::from_rgba_unmultiplied(17, 24, 39, 235),
+                Stroke::new(1.5_f32, *tcol),
+                StrokeKind::Middle,
+            );
+            painter.galley(trect.center() - tg.size() * 0.5, tg, *tcol);
+        }
+    }
+}
+
+fn draw_pill_label(painter: &egui::Painter, center: Pos2, text: &str, border_col: Color32) {
+    let galley = painter.layout_no_wrap(text.to_string(), FontId::monospace(9.5), Color32::WHITE);
+    let r = Rect::from_center_size(center, galley.size() + Vec2::new(10.0, 5.0));
+    painter.rect(
+        r,
+        CornerRadius::same(6),
+        Color32::from_rgba_unmultiplied(11, 15, 23, 225),
+        Stroke::new(1.0_f32, border_col),
+        StrokeKind::Middle,
+    );
+    painter.galley(r.center() - galley.size() * 0.5, galley, Color32::WHITE);
+}
+
+fn point_to_segment_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let ab = b - a;
+    let len_sq = ab.length_sq();
+    if len_sq < 1e-4 {
+        return p.distance(a);
+    }
+    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+    let proj = a + ab * t;
+    p.distance(proj)
+}
+
+fn draw_dashed_line(painter: &egui::Painter, a: Pos2, b: Pos2, stroke: Stroke) {
+    let total = a.distance(b);
+    if total < 1.0 {
+        return;
+    }
+    let dir = (b - a) / total;
+    let dash = 8.0;
+    let gap = 6.0;
+    let mut d = 0.0;
+    while d < total {
+        let seg_end = (d + dash).min(total);
+        painter.line_segment([a + dir * d, a + dir * seg_end], stroke);
+        d += dash + gap;
+    }
+}

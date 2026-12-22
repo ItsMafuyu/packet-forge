@@ -1,0 +1,12 @@
+[package]
+name = "sim-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sim-core = { path = "../sim-core" }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+egui = "0.31"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+tokio = { version = "1", features = ["rt", "net", "time"] }
+serde_json = "1.0"

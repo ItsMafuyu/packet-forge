@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#090D16"/>
+    </linearGradient>
+    <linearGradient id="ring" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#A78BFA"/>
+    </linearGradient>
+  </defs>
+  <!-- Rounded dark app tile -->
+  <rect x="6" y="6" width="116" height="116" rx="26" fill="url(#bg)" stroke="url(#ring)" stroke-width="4"/>
+  <!-- Subtle grid accent -->
+  <path d="M32 18 V110 M64 18 V110 M96 18 V110 M18 32 H110 M18 64 H110 M18 96 H110" stroke="#1E293B" stroke-width="1.5"/>
+  <!-- Network links -->
+  <path d="M34 42 Q64 52 94 42" fill="none" stroke="#38BDF8" stroke-width="3.5" stroke-linecap="round"/>
+  <path d="M34 42 L64 88 L94 42" fill="none" stroke="#34D399" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Glowing packet orbs in transit -->
+  <circle cx="64" cy="47" r="7" fill="#3B82F6" opacity="0.35"/>
+  <circle cx="64" cy="47" r="4" fill="#60A5FA"/>
+  <circle cx="49" cy="65" r="6" fill="#FACC15" opacity="0.35"/>
+  <circle cx="49" cy="65" r="3.5" fill="#FACC15"/>
+  <circle cx="79" cy="65" r="6" fill="#22C55E" opacity="0.35"/>
+  <circle cx="79" cy="65" r="3.5" fill="#22C55E"/>
+  <!-- Nodes: PC (left), Server (right), Router/Switch (bottom) -->
+  <rect x="20" y="28" width="28" height="28" rx="7" fill="#182234" stroke="#38BDF8" stroke-width="3"/>
+  <rect x="27" y="34" width="14" height="10" rx="2" fill="#0B0F17" stroke="#38BDF8" stroke-width="1.8"/>
+  <line x1="30" y1="48" x2="38" y2="48" stroke="#38BDF8" stroke-width="2" stroke-linecap="round"/>
+
+  <rect x="80" y="28" width="28" height="28" rx="7" fill="#182234" stroke="#A78BFA" stroke-width="3"/>
+  <line x1="87" y1="36" x2="98" y2="36" stroke="#A78BFA" stroke-width="2.2" stroke-linecap="round"/>
+  <circle cx="102" cy="36" r="1.8" fill="#22C55E"/>
+  <line x1="87" y1="42" x2="98" y2="42" stroke="#A78BFA" stroke-width="2.2" stroke-linecap="round"/>
+  <circle cx="102" cy="42" r="1.8" fill="#22C55E"/>
+  <line x1="87" y1="48" x2="98" y2="48" stroke="#A78BFA" stroke-width="2.2" stroke-linecap="round"/>
+  <circle cx="102" cy="48" r="1.8" fill="#38BDF8"/>
+
+  <circle cx="64" cy="88" r="16" fill="#182234" stroke="#FBBF24" stroke-width="3"/>
+  <line x1="56" y1="88" x2="72" y2="88" stroke="#FBBF24" stroke-width="2.2" stroke-linecap="round"/>
+  <line x1="64" y1="80" x2="64" y2="96" stroke="#FBBF24" stroke-width="2.2" stroke-linecap="round"/>
+  <circle cx="64" cy="88" r="3" fill="#FBBF24"/>
+</svg>

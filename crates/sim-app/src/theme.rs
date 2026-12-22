@@ -1,0 +1,168 @@
+use egui::{Color32, CornerRadius, Stroke, Style, Visuals};
+use sim_core::{CableColor, Device, NodeKind, PacketVisualKind, ServerRole, SimAction};
+
+pub const BG_CANVAS: Color32 = Color32::from_rgb(11, 15, 23);
+pub const BG_PANEL: Color32 = Color32::from_rgb(17, 24, 39);
+pub const BG_CARD: Color32 = Color32::from_rgb(24, 34, 52);
+pub const BG_CARD_HOVER: Color32 = Color32::from_rgb(31, 44, 68);
+pub const BG_INPUT: Color32 = Color32::from_rgb(13, 19, 31);
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(43, 56, 78);
+pub const BORDER_STRONG: Color32 = Color32::from_rgb(71, 93, 128);
+
+pub const GRID_MINOR: Color32 = Color32::from_rgb(22, 30, 46);
+pub const GRID_MAJOR: Color32 = Color32::from_rgb(32, 44, 66);
+
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(226, 232, 240);
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(148, 163, 184);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(100, 116, 139);
+pub const TEXT_PLACEHOLDER: Color32 = Color32::from_rgb(86, 100, 122);
+
+pub const ACCENT_CYAN: Color32 = Color32::from_rgb(56, 189, 248);
+pub const ACCENT_BLUE: Color32 = Color32::from_rgb(59, 130, 246);
+pub const ACCENT_GREEN: Color32 = Color32::from_rgb(34, 197, 94);
+pub const ACCENT_YELLOW: Color32 = Color32::from_rgb(250, 204, 21);
+pub const ACCENT_RED: Color32 = Color32::from_rgb(239, 68, 68);
+pub const ACCENT_VIOLET: Color32 = Color32::from_rgb(167, 139, 250);
+pub const ACCENT_INDIGO: Color32 = Color32::from_rgb(129, 140, 248);
+pub const ACCENT_FUCHSIA: Color32 = Color32::from_rgb(232, 121, 249);
+pub const ACCENT_ORCHID: Color32 = Color32::from_rgb(192, 132, 252);
+pub const ACCENT_TEAL: Color32 = Color32::from_rgb(20, 184, 166);
+pub const ACCENT_AMBER: Color32 = Color32::from_rgb(251, 191, 36);
+pub const ACCENT_EMERALD: Color32 = Color32::from_rgb(52, 211, 153);
+pub const ACCENT_ROSE: Color32 = Color32::from_rgb(251, 113, 133);
+
+pub fn cable_color(color: CableColor) -> Color32 {
+    match color {
+        CableColor::Cyan => Color32::from_rgb(56, 189, 248),
+        CableColor::Yellow => Color32::from_rgb(250, 204, 21),
+        CableColor::Green => Color32::from_rgb(52, 211, 153),
+        CableColor::Violet => Color32::from_rgb(167, 139, 250),
+        CableColor::Orange => Color32::from_rgb(251, 146, 60),
+        CableColor::Red => Color32::from_rgb(248, 113, 113),
+    }
+}
+
+pub fn server_role_accent(role: ServerRole) -> Color32 {
+    match role {
+        ServerRole::Web => ACCENT_VIOLET,
+        ServerRole::Database => ACCENT_INDIGO,
+        ServerRole::Dns => Color32::from_rgb(96, 165, 250),
+        ServerRole::App => ACCENT_ORCHID,
+        ServerRole::Hypervisor => ACCENT_FUCHSIA,
+        ServerRole::Generic => ACCENT_VIOLET,
+    }
+}
+
+pub const ACCENT_POWER_LIVE: Color32 = Color32::from_rgb(250, 204, 21);
+pub const ACCENT_POWER_BATTERY: Color32 = Color32::from_rgb(251, 146, 60);
+pub const ACCENT_POWER_DEAD: Color32 = Color32::from_rgb(75, 85, 99);
+
+pub fn device_accent(kind: NodeKind) -> Color32 {
+    match kind {
+        NodeKind::Pc => ACCENT_CYAN,
+        NodeKind::Laptop => Color32::from_rgb(103, 232, 249),
+        NodeKind::Server => ACCENT_VIOLET,
+        NodeKind::Nas => ACCENT_TEAL,
+        NodeKind::San => Color32::from_rgb(6, 182, 212),
+        NodeKind::ObjectStorage => Color32::from_rgb(45, 212, 191),
+        NodeKind::DiskShelf => Color32::from_rgb(56, 189, 248),
+        NodeKind::BackupAppliance => Color32::from_rgb(251, 146, 60),
+        NodeKind::Switch => ACCENT_EMERALD,
+        NodeKind::Router => ACCENT_AMBER,
+        NodeKind::Firewall => ACCENT_ROSE,
+        NodeKind::Cloud => Color32::from_rgb(96, 165, 250),
+        NodeKind::PowerSource => Color32::from_rgb(250, 204, 21),
+        NodeKind::Ups => Color32::from_rgb(234, 179, 8),
+        NodeKind::Pdu => Color32::from_rgb(249, 115, 22),
+    }
+}
+
+pub fn device_accent_for(dev: &Device) -> Color32 {
+    if dev.kind == NodeKind::Server {
+        server_role_accent(dev.server_role.unwrap_or(ServerRole::Web))
+    } else {
+        device_accent(dev.kind)
+    }
+}
+
+pub fn packet_color(kind: PacketVisualKind) -> Color32 {
+    match kind {
+        PacketVisualKind::IcmpRequest => ACCENT_BLUE,
+        PacketVisualKind::IcmpReply => ACCENT_GREEN,
+        PacketVisualKind::Arp => ACCENT_YELLOW,
+        PacketVisualKind::ErrorOrDrop => ACCENT_RED,
+    }
+}
+
+pub fn packet_core_color(kind: PacketVisualKind) -> Color32 {
+    match kind {
+        PacketVisualKind::IcmpRequest => Color32::from_rgb(191, 219, 254),
+        PacketVisualKind::IcmpReply => Color32::from_rgb(187, 247, 208),
+        PacketVisualKind::Arp => Color32::from_rgb(254, 249, 195),
+        PacketVisualKind::ErrorOrDrop => Color32::from_rgb(254, 202, 202),
+    }
+}
+
+pub fn action_color(action: SimAction) -> Color32 {
+    match action {
+        SimAction::Generated => ACCENT_CYAN,
+        SimAction::Forwarded => ACCENT_BLUE,
+        SimAction::Flooded => ACCENT_YELLOW,
+        SimAction::Learned => ACCENT_EMERALD,
+        SimAction::ArpResolved => ACCENT_YELLOW,
+        SimAction::Delivered => ACCENT_GREEN,
+        SimAction::Dropped | SimAction::Blocked | SimAction::TimedOut => ACCENT_RED,
+    }
+}
+
+pub fn apply_dark_theme(ctx: &egui::Context) {
+    let mut style = Style::default();
+    let mut visuals = Visuals::dark();
+
+    visuals.dark_mode = true;
+    visuals.panel_fill = BG_PANEL;
+    visuals.window_fill = BG_CARD;
+    visuals.extreme_bg_color = BG_INPUT;
+    visuals.faint_bg_color = Color32::from_rgb(20, 28, 44);
+    visuals.code_bg_color = BG_INPUT;
+    visuals.override_text_color = None;
+    visuals.hyperlink_color = ACCENT_CYAN;
+
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(56, 189, 248, 130);
+    visuals.selection.stroke = Stroke::new(1.2_f32, ACCENT_CYAN);
+    visuals.slider_trailing_fill = true;
+    visuals.handle_shape = egui::style::HandleShape::Circle;
+
+    visuals.window_corner_radius = CornerRadius::same(8);
+    visuals.window_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+
+    visuals.widgets.noninteractive.bg_fill = BG_PANEL;
+    visuals.widgets.noninteractive.weak_bg_fill = BG_CARD;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+
+    // Distinct elevated slate for slider rails, checkboxes, and thumbs so they pop against BG_CARD.
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(52, 68, 96);
+    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(30, 42, 64);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_STRONG);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.2_f32, TEXT_PRIMARY);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
+
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(66, 92, 132);
+    visuals.widgets.hovered.weak_bg_fill = BG_CARD_HOVER;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.2_f32, ACCENT_CYAN);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
+
+    visuals.widgets.active.bg_fill = ACCENT_CYAN;
+    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(38, 55, 84);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
+    visuals.widgets.active.corner_radius = CornerRadius::same(4);
+
+    style.visuals = visuals;
+    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    style.spacing.button_padding = egui::vec2(8.0, 5.0);
+    style.spacing.slider_rail_height = 7.0;
+    ctx.set_style(style);
+}

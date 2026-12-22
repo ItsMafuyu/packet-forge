@@ -1,0 +1,262 @@
+use crate::device::{Device, NodeKind, ServerRole};
+use crate::engine::Simulation;
+use crate::types::{Ipv4Addr, LinkId, NodeId, PortId, PowerLinkId, RackId, Vec2};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+pub const DEFAULT_LINK_LATENCY_TICKS: u64 = 12;
+
+/// Color / jacket type for physical patch cables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CableColor {
+    #[default]
+    Cyan,
+    Yellow,
+    Green,
+    Violet,
+    Orange,
+    Red,
+}
+
+impl CableColor {
+    pub const ALL: [CableColor; 6] = [
+        CableColor::Cyan,
+        CableColor::Yellow,
+        CableColor::Green,
+        CableColor::Violet,
+        CableColor::Orange,
+        CableColor::Red,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CableColor::Cyan => "Cat6 Cyan (LAN)",
+            CableColor::Yellow => "Cat6 Yellow (Uplink)",
+            CableColor::Green => "Cat6 Green (Mgmt)",
+            CableColor::Violet => "Cat6 Violet (Server)",
+            CableColor::Orange => "Fiber Orange (Trunk)",
+            CableColor::Red => "Cat6 Red (WAN/DMZ)",
+        }
+    }
+}
+
+impl fmt::Display for CableColor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.label())
+    }
+}
+
+/// A physical 19-inch server/network equipment cabinet holding rack-mountable devices in 1U..=u_slots.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Rack {
+    pub id: RackId,
+    pub name: String,
+    pub position: Vec2,
+    /// Number of vertical rack units (e.g., 8U or 12U).
+    pub u_slots: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Link {
+    pub id: LinkId,
+    pub node_a: NodeId,
+    pub port_a: PortId,
+    pub node_b: NodeId,
+    pub port_b: PortId,
+    pub latency_ticks: u64,
+    pub up: bool,
+    #[serde(default)]
+    pub color: CableColor,
+    /// Optional user-positioned intermediate bend points (in world coordinates) for custom routing.
+    #[serde(default)]
+    pub waypoints: Vec<Vec2>,
+}
+
+impl Link {
+    /// Given one endpoint `(node, port)`, return the opposite endpoint `(other_node, other_port)`.
+    pub fn other_end(&self, node: NodeId, port: PortId) -> Option<(NodeId, PortId)> {
+        if self.node_a == node && self.port_a == port {
+            Some((self.node_b, self.port_b))
+        } else if self.node_b == node && self.port_b == port {
+            Some((self.node_a, self.port_a))
+        } else {
+            None
+        }
+    }
+}
+
+/// A physical AC power cord feeding electrical power from `source_node` (Wall Outlet / UPS / PDU)
+/// into `target_node` (downstream UPS / PDU / Server / Switch / Router / Workstation).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PowerLink {
+    pub id: PowerLinkId,
+    pub source_node: NodeId,
+    pub target_node: NodeId,
+    #[serde(default)]
+    pub waypoints: Vec<Vec2>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopologyFile {
+    pub version: u32,
+    pub name: String,
+    #[serde(default)]
+    pub racks: Vec<Rack>,
+    pub devices: Vec<Device>,
+    pub links: Vec<Link>,
+    #[serde(default)]
+    pub power_links: Vec<PowerLink>,
+}
+
+impl TopologyFile {
+    pub const CURRENT_VERSION: u32 = 3;
+}
+
+/// Build the pre-configured Rack-based Starter Topology with full Power Infrastructure:
+///
+/// `MAINS-1` (Wall Outlet, 2400W):
+///   - Feeds `UPS-1`, `PC-1`, and `PC-2`
+///
+/// `CORE-RACK-01` (10U Cabinet):
+///   - `1U`: `RTR-1`   (eth0: 192.168.1.1/24, eth1: 10.0.0.1/24)
+///   - `2U`: `SW-1`    (fa0/1..fa0/6)
+///   - `3U`: `PDU-1`   (1U 8-Outlet Rack PDU — fed by `UPS-1`, powering rack gear)
+///   - `4U`: `WEB-SRV` (1U Web Server: 10.0.0.10/24, GW 10.0.0.1)
+///   - `6U–7U`: `NAS-1` (2U NAS Storage: 192.168.1.50/24, GW 192.168.1.1)
+///   - `9U–10U`: `UPS-1` (2U Rack UPS Battery Backup — fed by `MAINS-1`)
+pub fn build_starter_topology() -> Simulation {
+    let mut sim = Simulation::new();
+
+    let rack1 = sim.add_rack(Some("CORE-RACK-01".into()), Vec2::new(115.0, 0.0), 10);
+
+    let rtr1 = sim
+        .add_device_in_rack(NodeKind::Router, rack1, 1)
+        .expect("RTR-1 fits at 1U");
+    let sw1 = sim
+        .add_device_in_rack(NodeKind::Switch, rack1, 2)
+        .expect("SW-1 fits at 2U");
+    let pdu1 = sim
+        .add_device_in_rack(NodeKind::Pdu, rack1, 3)
+        .expect("PDU-1 fits at 3U");
+    let srv1 = sim
+        .add_server_in_rack(ServerRole::Web, rack1, 4)
+        .expect("WEB-SRV fits at 4U");
+    let nas1 = sim
+        .add_device_in_rack(NodeKind::Nas, rack1, 6)
+        .expect("NAS-1 fits at 6U-7U");
+    let ups1 = sim
+        .add_device_in_rack(NodeKind::Ups, rack1, 9)
+        .expect("UPS-1 fits at 9U-10U");
+
+    let pc1 = sim.add_device(NodeKind::Pc, Vec2::new(-300.0, -135.0));
+    let pc2 = sim.add_device(NodeKind::Pc, Vec2::new(-300.0, 40.0));
+    let mains1 = sim.add_device(NodeKind::PowerSource, Vec2::new(-300.0, 215.0));
+
+    if let Some(d) = sim.device_mut(mains1) {
+        d.name = "MAINS-1".into();
+        d.hostname = "mains-wall-1".into();
+    }
+    if let Some(d) = sim.device_mut(ups1) {
+        d.name = "UPS-1".into();
+        d.hostname = "ups-core-1".into();
+    }
+    if let Some(d) = sim.device_mut(pdu1) {
+        d.name = "PDU-1".into();
+        d.hostname = "pdu-core-1".into();
+    }
+
+    // Configure PC-1
+    if let Some(d) = sim.device_mut(pc1) {
+        d.name = "PC-1".into();
+        d.hostname = "pc-1.lan".into();
+        d.default_gateway = Some(Ipv4Addr::new(192, 168, 1, 1));
+        if let Some(p) = d.ports.first_mut() {
+            p.ip = Some(Ipv4Addr::new(192, 168, 1, 10));
+            p.subnet_mask = Some(Ipv4Addr::MASK_24);
+        }
+    }
+
+    // Configure PC-2
+    if let Some(d) = sim.device_mut(pc2) {
+        d.name = "PC-2".into();
+        d.hostname = "pc-2.lan".into();
+        d.default_gateway = Some(Ipv4Addr::new(192, 168, 1, 1));
+        if let Some(p) = d.ports.first_mut() {
+            p.ip = Some(Ipv4Addr::new(192, 168, 1, 11));
+            p.subnet_mask = Some(Ipv4Addr::MASK_24);
+        }
+    }
+
+    // Configure SW-1
+    if let Some(d) = sim.device_mut(sw1) {
+        d.name = "SW-1".into();
+        d.hostname = "sw-core-1".into();
+    }
+
+    // Configure RTR-1
+    if let Some(d) = sim.device_mut(rtr1) {
+        d.name = "RTR-1".into();
+        d.hostname = "rtr-edge-1".into();
+        if let Some(p0) = d.ports.get_mut(0) {
+            p0.ip = Some(Ipv4Addr::new(192, 168, 1, 1));
+            p0.subnet_mask = Some(Ipv4Addr::MASK_24);
+        }
+        if let Some(p1) = d.ports.get_mut(1) {
+            p1.ip = Some(Ipv4Addr::new(10, 0, 0, 1));
+            p1.subnet_mask = Some(Ipv4Addr::MASK_24);
+        }
+    }
+
+    // Configure WEB-SRV (1U Web Server)
+    if let Some(d) = sim.device_mut(srv1) {
+        d.name = "WEB-SRV".into();
+        d.hostname = "web-01.corp".into();
+        d.server_role = Some(ServerRole::Web);
+        d.default_gateway = Some(Ipv4Addr::new(10, 0, 0, 1));
+        if let Some(p) = d.ports.first_mut() {
+            p.ip = Some(Ipv4Addr::new(10, 0, 0, 10));
+            p.subnet_mask = Some(Ipv4Addr::MASK_24);
+        }
+    }
+
+    // Configure NAS-1 (2U Storage Appliance on LAN subnet, patched into SW-1:fa0/4)
+    if let Some(d) = sim.device_mut(nas1) {
+        d.name = "NAS-1".into();
+        d.hostname = "nas-01.lan".into();
+        d.default_gateway = Some(Ipv4Addr::new(192, 168, 1, 1));
+        if let Some(p) = d.ports.first_mut() {
+            p.ip = Some(Ipv4Addr::new(192, 168, 1, 50));
+            p.subnet_mask = Some(Ipv4Addr::MASK_24);
+        }
+    }
+
+    // Connect color-coded patch cables
+    let pc1_eth0 = sim.devices[&pc1].ports[0].id;
+    let pc2_eth0 = sim.devices[&pc2].ports[0].id;
+    let sw1_fa1 = sim.devices[&sw1].ports[0].id;
+    let sw1_fa2 = sim.devices[&sw1].ports[1].id;
+    let sw1_fa3 = sim.devices[&sw1].ports[2].id;
+    let sw1_fa4 = sim.devices[&sw1].ports[3].id;
+    let rtr1_eth0 = sim.devices[&rtr1].ports[0].id;
+    let rtr1_eth1 = sim.devices[&rtr1].ports[1].id;
+    let srv1_eth0 = sim.devices[&srv1].ports[0].id;
+    let nas1_eth0 = sim.devices[&nas1].ports[0].id;
+
+    let _ = sim.connect_ports_with_color(pc1, pc1_eth0, sw1, sw1_fa1, CableColor::Cyan);
+    let _ = sim.connect_ports_with_color(pc2, pc2_eth0, sw1, sw1_fa2, CableColor::Cyan);
+    let _ = sim.connect_ports_with_color(sw1, sw1_fa3, rtr1, rtr1_eth0, CableColor::Yellow);
+    let _ = sim.connect_ports_with_color(rtr1, rtr1_eth1, srv1, srv1_eth0, CableColor::Violet);
+    let _ = sim.connect_ports_with_color(sw1, sw1_fa4, nas1, nas1_eth0, CableColor::Green);
+
+    // Wire power distribution chain: MAINS-1 -> UPS-1 -> PDU-1 -> Rack gear, plus MAINS-1 -> PCs
+    let _ = sim.connect_power(mains1, ups1);
+    let _ = sim.connect_power(mains1, pc1);
+    let _ = sim.connect_power(mains1, pc2);
+    let _ = sim.connect_power(ups1, pdu1);
+    let _ = sim.connect_power(pdu1, rtr1);
+    let _ = sim.connect_power(pdu1, sw1);
+    let _ = sim.connect_power(pdu1, srv1);
+    let _ = sim.connect_power(pdu1, nas1);
+
+    sim
+}

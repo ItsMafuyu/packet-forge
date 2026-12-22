@@ -1,0 +1,12 @@
+# Rust / Cargo build outputs
+/target/
+**/*.rs.bk
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
