@@ -1,5 +1,6 @@
 use crate::device::{
-    Device, NasConfig, NodeKind, PendingArpPacket, Port, PowerState, RackMount, ServerRole,
+    BreakerCircuit, Device, NasConfig, NodeKind, PendingArpPacket, Port, PowerState, RackMount,
+    ServerRole,
 };
 use crate::events::{SimAction, SimEvent, VisualDrop, VisualRipple};
 use crate::packet::{
@@ -10,11 +11,11 @@ use crate::tables::{
     ArpCache, FirewallAction, FirewallConfig, FirewallProtocol, MacTable, RoutingTable,
 };
 use crate::topology::{
-    build_starter_topology, CableColor, ClipboardData, Link, LinkHealth, PasteResult, PowerLink,
-    Rack, TopologyFile, TopologySnapshot,
+    build_starter_topology, CableColor, ClipboardData, FaultTarget, FloorZone, Link, LinkHealth,
+    PasteResult, PowerLink, Rack, SimFault, StickyNote, TopologyFile, TopologySnapshot, ZoneColor,
 };
 use crate::types::{
-    Ipv4Addr, LinkId, MacAddr, NodeId, PacketId, PortId, PowerLinkId, RackId, Vec2,
+    Ipv4Addr, LinkId, MacAddr, NodeId, NoteId, PacketId, PortId, PowerLinkId, RackId, Vec2, ZoneId,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -64,6 +65,8 @@ pub struct Simulation {
     pub devices: BTreeMap<NodeId, Device>,
     pub links: BTreeMap<LinkId, Link>,
     pub power_links: BTreeMap<PowerLinkId, PowerLink>,
+    pub zones: BTreeMap<ZoneId, FloorZone>,
+    pub notes: BTreeMap<NoteId, StickyNote>,
     pub in_flight: Vec<InFlightFrame>,
     pub events: Vec<SimEvent>,
     pub visual_drops: Vec<VisualDrop>,
@@ -74,6 +77,8 @@ pub struct Simulation {
     next_port_id: u64,
     next_link_id: u64,
     next_power_link_id: u64,
+    next_zone_id: u64,
+    next_note_id: u64,
     next_packet_id: u64,
     next_event_id: u64,
     next_flight_id: u64,
@@ -95,6 +100,8 @@ impl Simulation {
             devices: BTreeMap::new(),
             links: BTreeMap::new(),
             power_links: BTreeMap::new(),
+            zones: BTreeMap::new(),
+            notes: BTreeMap::new(),
             in_flight: Vec::new(),
             events: Vec::new(),
             visual_drops: Vec::new(),
@@ -104,6 +111,8 @@ impl Simulation {
             next_port_id: 1,
             next_link_id: 1,
             next_power_link_id: 1,
+            next_zone_id: 1,
+            next_note_id: 1,
             next_packet_id: 1,
             next_event_id: 1,
             next_flight_id: 1,
@@ -432,6 +441,17 @@ impl Simulation {
         source_node: NodeId,
         target_node: NodeId,
     ) -> Result<PowerLinkId, String> {
+        self.connect_power_on_circuit(source_node, target_node, None)
+    }
+
+    /// Connect an AC power cord from `source_node` into `target_node`, optionally targeting a specific
+    /// 1-based branch circuit breaker slot (`1..=6`) when `source_node` is a `CircuitBreaker`.
+    pub fn connect_power_on_circuit(
+        &mut self,
+        source_node: NodeId,
+        target_node: NodeId,
+        requested_slot: Option<u8>,
+    ) -> Result<PowerLinkId, String> {
         if source_node == target_node {
             return Err("Cannot plug a device's power cord into itself".into());
         }
@@ -468,6 +488,27 @@ impl Simulation {
                 src.name
             ));
         }
+        let assigned_circuit = if src.kind == NodeKind::CircuitBreaker {
+            let used_slots: BTreeSet<u8> = self
+                .power_links
+                .values()
+                .filter(|pl| pl.source_node == source_node)
+                .filter_map(|pl| pl.source_circuit)
+                .collect();
+            if let Some(slot) = requested_slot {
+                if !(1..=6).contains(&slot) {
+                    return Err(format!("Invalid circuit breaker slot CB-{slot}"));
+                }
+                if used_slots.contains(&slot) {
+                    return Err(format!("{} circuit CB-{slot} is already wired", src.name));
+                }
+                Some(slot)
+            } else {
+                (1..=6).find(|s| !used_slots.contains(s))
+            }
+        } else {
+            None
+        };
         let existing_inputs = self.power_input_links(target_node);
         if existing_inputs.iter().any(|pl| pl.source_node == source_node) {
             return Err(format!("{} is already plugged into {}", dst.name, src.name));
@@ -496,11 +537,100 @@ impl Simulation {
                 id,
                 source_node,
                 target_node,
+                source_circuit: assigned_circuit,
                 waypoints: Vec::new(),
             },
         );
         self.recompute_power_grid(false);
         Ok(id)
+    }
+
+    /// Flip an individual branch breaker (`1..=6`) on a `CircuitBreaker` panel.
+    /// If the breaker is currently tripped, resets the trip and closes it; otherwise toggles ON/OFF.
+    pub fn toggle_breaker_circuit(&mut self, node_id: NodeId, slot: u8) -> Option<String> {
+        let msg = {
+            let dev = self.devices.get_mut(&node_id)?;
+            if dev.kind != NodeKind::CircuitBreaker {
+                return None;
+            }
+            if dev.power.circuits.is_empty() {
+                dev.power.circuits = BreakerCircuit::default_panel_circuits();
+            }
+            let c = dev.power.circuits.iter_mut().find(|c| c.slot == slot)?;
+            if c.tripped {
+                c.tripped = false;
+                c.enabled = true;
+                format!("{} {} reset & closed", dev.name, c.label)
+            } else {
+                c.enabled = !c.enabled;
+                format!(
+                    "{} {} switched {}",
+                    dev.name,
+                    c.label,
+                    if c.enabled { "ON" } else { "OFF" }
+                )
+            }
+        };
+        self.recompute_power_grid(false);
+        Some(msg)
+    }
+
+    /// Flip or reset the Main Breaker on a `CircuitBreaker` panel.
+    pub fn toggle_main_breaker(&mut self, node_id: NodeId) -> Option<String> {
+        let msg = {
+            let dev = self.devices.get_mut(&node_id)?;
+            if dev.power.tripped {
+                dev.power.tripped = false;
+                dev.power.power_switch = true;
+                format!("{} Main Breaker reset & ON", dev.name)
+            } else {
+                dev.power.power_switch = !dev.power.power_switch;
+                format!(
+                    "{} Main Breaker switched {}",
+                    dev.name,
+                    if dev.power.power_switch { "ON" } else { "OFF" }
+                )
+            }
+        };
+        self.recompute_power_grid(false);
+        Some(msg)
+    }
+
+    /// Reset Main Breaker and every tripped branch breaker on a `CircuitBreaker` panel.
+    pub fn reset_all_breakers(&mut self, node_id: NodeId) {
+        if let Some(dev) = self.devices.get_mut(&node_id) {
+            dev.power.tripped = false;
+            dev.power.power_switch = true;
+            for c in &mut dev.power.circuits {
+                c.tripped = false;
+            }
+        }
+        self.recompute_power_grid(false);
+    }
+
+    /// True if a specific `PowerLink` is actively conducting live power (source energized and its
+    /// branch breaker closed when sourced from a `CircuitBreaker`).
+    pub fn power_link_is_live(&self, power_link_id: PowerLinkId) -> bool {
+        let Some(pl) = self.power_links.get(&power_link_id) else {
+            return false;
+        };
+        let Some(src) = self.devices.get(&pl.source_node) else {
+            return false;
+        };
+        if !src.is_powered() {
+            return false;
+        }
+        if src.kind == NodeKind::CircuitBreaker {
+            if let Some(slot) = pl.source_circuit {
+                return src
+                    .power
+                    .circuits
+                    .iter()
+                    .find(|c| c.slot == slot)
+                    .is_some_and(|c| c.is_closed());
+            }
+        }
+        true
     }
 
     pub fn disconnect_power(&mut self, power_link_id: PowerLinkId) {
@@ -539,25 +669,42 @@ impl Simulation {
             .map(|(&id, d)| (id, d.power.is_powered))
             .collect();
 
-        // Build adjacency: source -> Vec<target>, and target -> Vec<source> (in deterministic PowerLinkId order)
-        let mut children: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
-        let mut parents: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+        // Build adjacency: source -> Vec<(target, circuit_slot)>, and target -> Vec<(source, circuit_slot)>
+        let mut children: BTreeMap<NodeId, Vec<(NodeId, Option<u8>)>> = BTreeMap::new();
+        let mut parents: BTreeMap<NodeId, Vec<(NodeId, Option<u8>)>> = BTreeMap::new();
         for pl in self.power_links.values() {
             children
                 .entry(pl.source_node)
                 .or_default()
-                .push(pl.target_node);
+                .push((pl.target_node, pl.source_circuit));
             parents
                 .entry(pl.target_node)
                 .or_default()
-                .push(pl.source_node);
+                .push((pl.source_node, pl.source_circuit));
         }
 
-        // Run multiple passes if an overload breaker trips (e.g. ATS failover onto secondary source)
+        let edge_closed = |devices: &BTreeMap<NodeId, Device>, src_id: NodeId, slot: Option<u8>| -> bool {
+            let Some(sd) = devices.get(&src_id) else {
+                return false;
+            };
+            if sd.kind == NodeKind::CircuitBreaker {
+                if let Some(s) = slot {
+                    return sd
+                        .power
+                        .circuits
+                        .iter()
+                        .find(|c| c.slot == s)
+                        .is_some_and(|c| c.is_closed());
+                }
+            }
+            true
+        };
+
+        // Run multiple passes if a branch or main overload breaker trips (allowing selective isolation & ATS failover)
         let mut tripped_events: Vec<(NodeId, String)> = Vec::new();
         let mut battery_empty_events: Vec<(NodeId, String)> = Vec::new();
 
-        for pass in 0..4 {
+        for pass in 0..6 {
             // Pass A: Find all nodes reachable from active Mains (`PowerSource`) or Backup `DieselGenerator`
             let mut has_mains: BTreeSet<NodeId> = BTreeSet::new();
             let mut queue: VecDeque<NodeId> = VecDeque::new();
@@ -572,7 +719,10 @@ impl Simulation {
             }
             while let Some(u) = queue.pop_front() {
                 if let Some(kids) = children.get(&u) {
-                    for &v in kids {
+                    for &(v, slot) in kids {
+                        if !edge_closed(&self.devices, u, slot) {
+                            continue;
+                        }
                         let Some(vd) = self.devices.get(&v) else {
                             continue;
                         };
@@ -605,7 +755,10 @@ impl Simulation {
             }
             while let Some(u) = bqueue.pop_front() {
                 if let Some(kids) = children.get(&u) {
-                    for &v in kids {
+                    for &(v, slot) in kids {
+                        if !edge_closed(&self.devices, u, slot) {
+                            continue;
+                        }
                         let Some(vd) = self.devices.get(&v) else {
                             continue;
                         };
@@ -719,20 +872,23 @@ impl Simulation {
             }
 
             // Pass C: Attribute each energized node to a single active upstream power feed
-            // (so dual-input ATS draws from its first energized upstream source without double-counting).
-            let mut active_parent: BTreeMap<NodeId, NodeId> = BTreeMap::new();
+            // (so dual-input ATS draws from its first energized & closed upstream source without double-counting).
+            let mut active_parent: BTreeMap<NodeId, (NodeId, Option<u8>)> = BTreeMap::new();
             for (&nid, srcs) in &parents {
                 if !energized.contains(&nid) || ups_on_battery.contains(&nid) {
                     continue;
                 }
-                // Prefer the first upstream feed backed by mains/generator; otherwise first energized feed.
                 let chosen = srcs
                     .iter()
                     .copied()
-                    .find(|p| has_mains.contains(p))
-                    .or_else(|| srcs.iter().copied().find(|p| energized.contains(p)));
-                if let Some(parent_id) = chosen {
-                    active_parent.insert(nid, parent_id);
+                    .find(|&(p, s)| has_mains.contains(&p) && edge_closed(&self.devices, p, s))
+                    .or_else(|| {
+                        srcs.iter()
+                            .copied()
+                            .find(|&(p, s)| energized.contains(&p) && edge_closed(&self.devices, p, s))
+                    });
+                if let Some(parent_edge) = chosen {
+                    active_parent.insert(nid, parent_edge);
                 }
             }
 
@@ -742,9 +898,9 @@ impl Simulation {
             fn calc_load(
                 node: NodeId,
                 devices: &BTreeMap<NodeId, Device>,
-                children: &BTreeMap<NodeId, Vec<NodeId>>,
+                children: &BTreeMap<NodeId, Vec<(NodeId, Option<u8>)>>,
                 energized: &BTreeSet<NodeId>,
-                active_parent: &BTreeMap<NodeId, NodeId>,
+                active_parent: &BTreeMap<NodeId, (NodeId, Option<u8>)>,
                 pse_poe_loads: &BTreeMap<NodeId, u32>,
                 memo: &mut BTreeMap<NodeId, u32>,
                 visiting: &mut BTreeSet<NodeId>,
@@ -759,8 +915,8 @@ impl Simulation {
                 let poe_extra = pse_poe_loads.get(&node).copied().unwrap_or(0);
                 let mut total = own.saturating_add(poe_extra);
                 if let Some(kids) = children.get(&node) {
-                    for &k in kids {
-                        if energized.contains(&k) && active_parent.get(&k) == Some(&node) {
+                    for &(k, slot) in kids {
+                        if energized.contains(&k) && active_parent.get(&k) == Some(&(node, slot)) {
                             total = total.saturating_add(calc_load(
                                 k,
                                 devices,
@@ -794,8 +950,30 @@ impl Simulation {
                 );
             }
 
-            // Pass D: Check breaker overloads on power distribution / supply devices
+            // Compute exact per-branch-circuit loads on every CircuitBreaker panel
+            let mut circuit_loads: BTreeMap<(NodeId, u8), u32> = BTreeMap::new();
+            for (&src_id, kids) in &children {
+                if !energized.contains(&src_id) {
+                    continue;
+                }
+                if self.devices.get(&src_id).is_some_and(|d| d.kind == NodeKind::CircuitBreaker) {
+                    for &(k, slot_opt) in kids {
+                        if let Some(slot) = slot_opt {
+                            if energized.contains(&k)
+                                && active_parent.get(&k) == Some(&(src_id, Some(slot)))
+                            {
+                                let kw = loads.get(&k).copied().unwrap_or(0);
+                                *circuit_loads.entry((src_id, slot)).or_default() += kw;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Pass D: Selective coordination — trip overloaded individual branch breakers FIRST,
+            // then check Main Breaker / power supply overloads on the remaining active load!
             let mut any_tripped = false;
+            let mut branch_tripped_this_pass = false;
             for (&id, d) in self.devices.iter_mut() {
                 let is_on = energized.contains(&id);
                 let on_bat = ups_on_battery.contains(&id);
@@ -809,22 +987,58 @@ impl Simulation {
                 d.power.on_battery = on_bat;
                 d.power.current_load_watts = load;
 
-                if pass < 3
-                    && is_on
-                    && d.kind.can_supply_power()
-                    && d.power.max_watts > 0
-                    && load > d.power.max_watts
-                {
-                    d.power.tripped = true;
-                    d.power.is_powered = false;
-                    any_tripped = true;
-                    tripped_events.push((
-                        id,
-                        format!(
-                            "Power overload tripped breaker on {} ({load}W > {}W)",
-                            d.name, d.power.max_watts
-                        ),
-                    ));
+                if d.kind == NodeKind::CircuitBreaker {
+                    for c in &mut d.power.circuits {
+                        let cload = if is_on && c.is_closed() {
+                            circuit_loads.get(&(id, c.slot)).copied().unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        c.current_load_watts = cload;
+                        if pass < 5 && is_on && c.is_closed() && c.max_watts > 0 && cload > c.max_watts
+                        {
+                            c.tripped = true;
+                            c.current_load_watts = 0;
+                            any_tripped = true;
+                            branch_tripped_this_pass = true;
+                            tripped_events.push((
+                                id,
+                                format!(
+                                    "Branch breaker {} tripped on {} ({cload}W > {}W)",
+                                    c.label, d.name, c.max_watts
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            if !branch_tripped_this_pass {
+                for (&id, d) in self.devices.iter_mut() {
+                    let is_on = d.power.is_powered;
+                    let load = d.power.current_load_watts;
+                    if pass < 5
+                        && is_on
+                        && d.kind.can_supply_power()
+                        && d.power.max_watts > 0
+                        && load > d.power.max_watts
+                    {
+                        d.power.tripped = true;
+                        d.power.is_powered = false;
+                        any_tripped = true;
+                        let label = if d.kind == NodeKind::CircuitBreaker {
+                            "Main breaker"
+                        } else {
+                            "Breaker"
+                        };
+                        tripped_events.push((
+                            id,
+                            format!(
+                                "Power overload tripped {label} on {} ({load}W > {}W)",
+                                d.name, d.power.max_watts
+                            ),
+                        ));
+                    }
                 }
             }
 
@@ -1154,10 +1368,260 @@ impl Simulation {
         self.devices.clear();
         self.links.clear();
         self.power_links.clear();
+        self.zones.clear();
+        self.notes.clear();
         self.in_flight.clear();
         self.events.clear();
         self.visual_drops.clear();
         self.visual_ripples.clear();
+    }
+
+    pub fn zone(&self, id: ZoneId) -> Option<&FloorZone> {
+        self.zones.get(&id)
+    }
+
+    pub fn zone_mut(&mut self, id: ZoneId) -> Option<&mut FloorZone> {
+        self.zones.get_mut(&id)
+    }
+
+    pub fn add_zone(
+        &mut self,
+        title: impl Into<String>,
+        position: Vec2,
+        size: Vec2,
+        color: ZoneColor,
+    ) -> ZoneId {
+        let id = ZoneId(self.next_zone_id);
+        self.next_zone_id += 1;
+        let zone = FloorZone {
+            id,
+            title: title.into(),
+            position,
+            size,
+            color,
+        };
+        self.zones.insert(id, zone);
+        id
+    }
+
+    pub fn remove_zone(&mut self, id: ZoneId) {
+        self.zones.remove(&id);
+    }
+
+    pub fn note(&self, id: NoteId) -> Option<&StickyNote> {
+        self.notes.get(&id)
+    }
+
+    pub fn note_mut(&mut self, id: NoteId) -> Option<&mut StickyNote> {
+        self.notes.get_mut(&id)
+    }
+
+    pub fn add_note(
+        &mut self,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        position: Vec2,
+        color: ZoneColor,
+    ) -> NoteId {
+        let id = NoteId(self.next_note_id);
+        self.next_note_id += 1;
+        let note = StickyNote {
+            id,
+            title: title.into(),
+            body: body.into(),
+            position,
+            color,
+        };
+        self.notes.insert(id, note);
+        id
+    }
+
+    pub fn remove_note(&mut self, id: NoteId) {
+        self.notes.remove(&id);
+    }
+
+    /// Assign sequential `/24` IPv4 addresses to unconfigured Layer-3-capable devices in `node_ids`,
+    /// skipping L2 switches, passive hardware, pure power sources, devices with 0 ports, and devices
+    /// that already have an IP on any port. Avoids colliding with any host octet already used on
+    /// `prefix` across `self.devices`. Returns the count of newly configured devices.
+    pub fn auto_assign_ips(
+        &mut self,
+        node_ids: &[NodeId],
+        prefix: [u8; 3],
+        start_host: u8,
+        gateway: Option<Ipv4Addr>,
+    ) -> usize {
+        let mut used_hosts: BTreeSet<u8> = BTreeSet::new();
+        for dev in self.devices.values() {
+            for port in &dev.ports {
+                if let Some(ip) = port.ip {
+                    if ip.0[0] == prefix[0] && ip.0[1] == prefix[1] && ip.0[2] == prefix[2] {
+                        used_hosts.insert(ip.0[3]);
+                    }
+                }
+            }
+        }
+
+        let mut next_host: u16 = start_host.max(1) as u16;
+        let mut configured = 0usize;
+
+        for &nid in node_ids {
+            let Some(dev) = self.devices.get_mut(&nid) else {
+                continue;
+            };
+            if dev.kind.is_layer2_switch()
+                || dev.kind.is_passive()
+                || matches!(
+                    dev.kind,
+                    NodeKind::PowerSource | NodeKind::CircuitBreaker | NodeKind::DieselGenerator
+                )
+            {
+                continue;
+            }
+            if dev.ports.is_empty() || dev.ports.iter().any(|p| p.ip.is_some()) {
+                continue;
+            }
+
+            while next_host <= 254 && used_hosts.contains(&(next_host as u8)) {
+                next_host += 1;
+            }
+            if next_host > 254 {
+                break;
+            }
+
+            let host = next_host as u8;
+            next_host += 1;
+            used_hosts.insert(host);
+
+            if let Some(port) = dev.ports.iter_mut().find(|p| p.ip.is_none()) {
+                port.ip = Some(Ipv4Addr::new(prefix[0], prefix[1], prefix[2], host));
+                port.subnet_mask = Some(Ipv4Addr::MASK_24);
+                if dev.default_gateway.is_none() && !dev.kind.is_router_like() {
+                    dev.default_gateway = gateway;
+                }
+                configured += 1;
+            }
+        }
+
+        configured
+    }
+
+    /// Scan all devices and links for live electrical, physical-layer, and PoE faults.
+    pub fn collect_faults(&self) -> Vec<SimFault> {
+        let mut faults = Vec::new();
+
+        for d in self.devices.values() {
+            if d.power.tripped {
+                faults.push(SimFault {
+                    target: FaultTarget::Node(d.id),
+                    title: format!("{} — Main Breaker Tripped", d.name),
+                    detail: format!(
+                        "Overload exceeded {}W capacity — reset breaker in Inspector",
+                        d.power.max_watts
+                    ),
+                    is_critical: true,
+                });
+            }
+
+            if d.kind == NodeKind::CircuitBreaker {
+                for c in &d.power.circuits {
+                    if c.tripped {
+                        faults.push(SimFault {
+                            target: FaultTarget::Node(d.id),
+                            title: format!("{} — Branch {} Tripped", d.name, c.label),
+                            detail: format!(
+                                "Circuit CB-{} exceeded {}W limit — reset branch breaker",
+                                c.slot, c.max_watts
+                            ),
+                            is_critical: true,
+                        });
+                    }
+                }
+            }
+
+            if !d.power.tripped
+                && !d.is_powered()
+                && !d.kind.is_passive()
+                && d.kind != NodeKind::Cloud
+            {
+                let detail = if !d.power.power_switch {
+                    "Power switch is OFF".to_string()
+                } else if d.kind.is_poe_pd() {
+                    format!(
+                        "Needs {} Ethernet feed from an energized PoE Switch or Injector",
+                        d.kind.poe_standard_label().unwrap_or("PoE")
+                    )
+                } else {
+                    "No live AC power feed connected".to_string()
+                };
+                faults.push(SimFault {
+                    target: FaultTarget::Node(d.id),
+                    title: format!("{} — Unpowered", d.name),
+                    detail,
+                    is_critical: false,
+                });
+            }
+        }
+
+        for link in self.links.values() {
+            let name_a = self
+                .devices
+                .get(&link.node_a)
+                .map(|d| d.name.as_str())
+                .unwrap_or("?");
+            let name_b = self
+                .devices
+                .get(&link.node_b)
+                .map(|d| d.name.as_str())
+                .unwrap_or("?");
+            let link_label = format!("{name_a} ↔ {name_b}");
+
+            match self.link_health(link.id) {
+                LinkHealth::MediaMismatch { reason } => {
+                    faults.push(SimFault {
+                        target: FaultTarget::Link(link.id),
+                        title: format!("{link_label} — Media Mismatch"),
+                        detail: reason,
+                        is_critical: true,
+                    });
+                }
+                LinkHealth::ExceedsMaxReach { reason, .. } => {
+                    faults.push(SimFault {
+                        target: FaultTarget::Link(link.id),
+                        title: format!("{link_label} — Max Reach Exceeded"),
+                        detail: reason,
+                        is_critical: true,
+                    });
+                }
+                LinkHealth::Ok | LinkHealth::AdminDown => {}
+            }
+
+            if let Some(issue) = self.link_poe_issue(link.id) {
+                faults.push(SimFault {
+                    target: FaultTarget::Link(link.id),
+                    title: format!("{link_label} — PoE Cable Mismatch"),
+                    detail: issue,
+                    is_critical: false,
+                });
+            }
+        }
+
+        faults.sort_by_key(|f| !f.is_critical);
+        faults
+    }
+
+    /// Total active electrical draw (Watts) across all energized non-supply devices plus the own
+    /// overhead draw of energized `Ups`, `Pdu`, and `Ats` units (zero double-counting).
+    pub fn total_active_watts(&self) -> u32 {
+        self.devices
+            .values()
+            .filter(|d| {
+                d.is_powered()
+                    && (!d.kind.can_supply_power()
+                        || matches!(d.kind, NodeKind::Ups | NodeKind::Pdu | NodeKind::Ats))
+            })
+            .map(|d| d.power_draw_watts())
+            .fold(0u32, u32::saturating_add)
     }
 
     /// Reset transient runtime state (in-flight frames, MAC/ARP tables, logs) while keeping topology.
@@ -1173,6 +1637,9 @@ impl Simulation {
             d.pending_arp.clear();
             d.next_icmp_seq = 1;
             d.power.tripped = false;
+            for c in &mut d.power.circuits {
+                c.tripped = false;
+            }
             if d.kind == NodeKind::Ups {
                 d.power.battery_pct = 100.0;
             }
@@ -1191,6 +1658,8 @@ impl Simulation {
             devices: self.devices.values().cloned().collect(),
             links: self.links.values().cloned().collect(),
             power_links: self.power_links.values().cloned().collect(),
+            zones: self.zones.values().cloned().collect(),
+            notes: self.notes.values().cloned().collect(),
         };
         serde_json::to_string_pretty(&topo).map_err(|e| format!("Failed to serialize topology: {e}"))
     }
@@ -1207,10 +1676,22 @@ impl Simulation {
         let mut max_port = 0u64;
         let mut max_link = 0u64;
         let mut max_plink = 0u64;
+        let mut max_zone = 0u64;
+        let mut max_note = 0u64;
 
         for rack in topo.racks {
             max_rack = max_rack.max(rack.id.0);
             self.racks.insert(rack.id, rack);
+        }
+
+        for zone in topo.zones {
+            max_zone = max_zone.max(zone.id.0);
+            self.zones.insert(zone.id, zone);
+        }
+
+        for note in topo.notes {
+            max_note = max_note.max(note.id.0);
+            self.notes.insert(note.id, note);
         }
 
         for mut dev in topo.devices {
@@ -1230,6 +1711,9 @@ impl Simulation {
             }
             if dev.kind.is_poe_pse() && dev.power.poe_budget_watts == 0 {
                 dev.power.poe_budget_watts = PowerState::default_for(dev.kind).poe_budget_watts;
+            }
+            if dev.kind == NodeKind::CircuitBreaker && dev.power.circuits.is_empty() {
+                dev.power.circuits = BreakerCircuit::default_panel_circuits();
             }
             dev.pending_arp.clear();
             dev.next_icmp_seq = 1;
@@ -1262,11 +1746,27 @@ impl Simulation {
             }
         }
 
-        for pl in topo.power_links {
+        let mut used_panel_slots: BTreeMap<NodeId, BTreeSet<u8>> = BTreeMap::new();
+        for mut pl in topo.power_links {
             max_plink = max_plink.max(pl.id.0);
             if self.devices.contains_key(&pl.source_node)
                 && self.devices.contains_key(&pl.target_node)
             {
+                if self
+                    .devices
+                    .get(&pl.source_node)
+                    .is_some_and(|d| d.kind == NodeKind::CircuitBreaker)
+                {
+                    let used = used_panel_slots.entry(pl.source_node).or_default();
+                    let valid_slot = pl
+                        .source_circuit
+                        .filter(|s| (1..=6).contains(s) && !used.contains(s));
+                    let chosen = valid_slot.or_else(|| (1..=6).find(|s| !used.contains(s)));
+                    if let Some(s) = chosen {
+                        used.insert(s);
+                        pl.source_circuit = Some(s);
+                    }
+                }
                 self.power_links.insert(pl.id, pl);
             }
         }
@@ -1276,6 +1776,8 @@ impl Simulation {
         self.next_port_id = max_port + 1;
         self.next_link_id = max_link + 1;
         self.next_power_link_id = max_plink + 1;
+        self.next_zone_id = max_zone + 1;
+        self.next_note_id = max_note + 1;
         self.next_mac_seq = max_port + 10;
         self.recompute_power_grid(false);
         Ok(())
@@ -1288,11 +1790,15 @@ impl Simulation {
             devices: self.devices.clone(),
             links: self.links.clone(),
             power_links: self.power_links.clone(),
+            zones: self.zones.clone(),
+            notes: self.notes.clone(),
             next_rack_id: self.next_rack_id,
             next_node_id: self.next_node_id,
             next_port_id: self.next_port_id,
             next_link_id: self.next_link_id,
             next_power_link_id: self.next_power_link_id,
+            next_zone_id: self.next_zone_id,
+            next_note_id: self.next_note_id,
             next_mac_seq: self.next_mac_seq,
         }
     }
@@ -1303,11 +1809,15 @@ impl Simulation {
         self.devices = snap.devices.clone();
         self.links = snap.links.clone();
         self.power_links = snap.power_links.clone();
+        self.zones = snap.zones.clone();
+        self.notes = snap.notes.clone();
         self.next_rack_id = snap.next_rack_id;
         self.next_node_id = snap.next_node_id;
         self.next_port_id = snap.next_port_id;
         self.next_link_id = snap.next_link_id;
         self.next_power_link_id = snap.next_power_link_id;
+        self.next_zone_id = snap.next_zone_id;
+        self.next_note_id = snap.next_note_id;
         self.next_mac_seq = snap.next_mac_seq;
 
         self.in_flight.clear();
@@ -1651,6 +2161,7 @@ impl Simulation {
                     id: new_plid,
                     source_node: new_src,
                     target_node: new_dst,
+                    source_circuit: orig_pl.source_circuit,
                     waypoints: shifted_waypoints,
                 },
             );

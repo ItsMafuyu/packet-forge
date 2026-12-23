@@ -748,13 +748,63 @@ pub struct PendingArpPacket {
     pub timeout_tick: u64,
 }
 
+/// An individual branch circuit breaker inside a `CircuitBreaker` electrical distribution panel.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BreakerCircuit {
+    /// 1-based breaker slot (`1..=6`).
+    pub slot: u8,
+    /// User-editable circuit name (e.g. `"CB-1"`, `"RACK-A"`, `"COOLING"`).
+    pub label: String,
+    /// Individual branch switch (`true` = closed/ON, `false` = open/OFF).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Per-circuit overload capacity in Watts (e.g. `1800` = 15A, `2400` = 20A, `3600` = 30A).
+    #[serde(default = "default_circuit_watts")]
+    pub max_watts: u32,
+    /// Whether this branch circuit tripped due to overload (`current_load_watts > max_watts`).
+    #[serde(default)]
+    pub tripped: bool,
+    /// Computed live load wattage drawn through this specific branch breaker.
+    #[serde(skip)]
+    pub current_load_watts: u32,
+}
+
+impl BreakerCircuit {
+    pub fn default_panel_circuits() -> Vec<Self> {
+        (1..=6)
+            .map(|slot| Self {
+                slot,
+                label: format!("CB-{slot}"),
+                enabled: true,
+                max_watts: 1800,
+                tripped: false,
+                current_load_watts: 0,
+            })
+            .collect()
+    }
+
+    /// True if this branch breaker can conduct power (switch closed and not tripped).
+    pub fn is_closed(&self) -> bool {
+        self.enabled && !self.tripped
+    }
+
+    /// Approximate nominal US 120V amperage label (`15A`, `20A`, `30A`, etc.).
+    pub fn amps_approx(&self) -> u32 {
+        (self.max_watts + 60) / 120
+    }
+}
+
+fn default_circuit_watts() -> u32 {
+    1800
+}
+
 /// Pure in-memory electrical power configuration & runtime telemetry for a device.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PowerState {
-    /// Physical power switch / circuit breaker (`false` = switched off).
+    /// Physical power switch / main circuit breaker (`false` = switched off).
     #[serde(default = "default_true")]
     pub power_switch: bool,
-    /// Maximum load capacity in Watts (meaningful for `PowerSource`, `Ups`, `Pdu`).
+    /// Maximum load capacity in Watts (meaningful for `PowerSource`, `Ups`, `Pdu`, `CircuitBreaker`, `Ats`, `DieselGenerator`).
     #[serde(default)]
     pub max_watts: u32,
     /// Configurable PoE power sourcing budget in Watts (for `PoeSwitch` / `PoeInjector`).
@@ -763,9 +813,12 @@ pub struct PowerState {
     /// UPS battery state of charge in `[0.0, 100.0]`.
     #[serde(default = "default_battery")]
     pub battery_pct: f32,
-    /// Breaker tripped due to overload (`current_load_watts > max_watts`).
+    /// Main breaker tripped due to overload (`current_load_watts > max_watts`).
     #[serde(default)]
     pub tripped: bool,
+    /// Individual branch circuit breakers (populated with 6 circuits for `NodeKind::CircuitBreaker`).
+    #[serde(default)]
+    pub circuits: Vec<BreakerCircuit>,
     /// Computed: whether this device is currently energized and running.
     #[serde(skip)]
     pub is_powered: bool,
@@ -802,6 +855,7 @@ impl Default for PowerState {
             poe_budget_watts: 0,
             battery_pct: 100.0,
             tripped: false,
+            circuits: Vec::new(),
             is_powered: false,
             powered_via_poe: false,
             poe_source_node: None,
@@ -829,12 +883,18 @@ impl PowerState {
             NodeKind::PoeInjector => 60,
             _ => 0,
         };
+        let circuits = if kind == NodeKind::CircuitBreaker {
+            BreakerCircuit::default_panel_circuits()
+        } else {
+            Vec::new()
+        };
         Self {
             power_switch: true,
             max_watts,
             poe_budget_watts,
             battery_pct: 100.0,
             tripped: false,
+            circuits,
             is_powered: matches!(
                 kind,
                 NodeKind::PowerSource | NodeKind::DieselGenerator | NodeKind::Cloud

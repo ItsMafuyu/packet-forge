@@ -1,11 +1,13 @@
 use crate::palette::PaletteItemKind;
+use crate::templates::TemplateRef;
 use crate::theme;
 use egui::{
     Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
 use sim_core::{
-    CableColor, Device, Link, LinkId, NodeId, NodeKind, PacketVisualKind, PortId, PowerLink,
-    PowerLinkId, Rack, RackId, ServerRole, Simulation,
+    CableColor, Device, FloorZone, Link, LinkId, NodeId, NodeKind, NoteId, PacketVisualKind,
+    PortId, PowerLink, PowerLinkId, Rack, RackId, ServerRole, Simulation, StickyNote, ZoneColor,
+    ZoneId,
 };
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, BinaryHeap, HashMap};
@@ -17,6 +19,36 @@ const RACK_FOOTER_H: f32 = 14.0;
 const RACK_RAIL_W: f32 = 26.0;
 const RACK_SLOT_H: f32 = 52.0;
 const RACK_SLOT_PAD: f32 = 3.0;
+
+// Grid snapping, Floor Zones, and Sticky Notes world geometry
+const GRID_SNAP_STEP: f32 = 20.0;
+const ZONE_HEADER_H: f32 = 24.0;
+const ZONE_MIN_W: f32 = 140.0;
+const ZONE_MIN_H: f32 = 100.0;
+const NOTE_WORLD_W: f32 = 190.0;
+const NOTE_WORLD_H: f32 = 110.0;
+const NOTE_PIN_H: f32 = 7.0;
+
+pub fn zone_accent_color(color: ZoneColor) -> Color32 {
+    match color {
+        ZoneColor::Cyan => theme::ACCENT_CYAN,
+        ZoneColor::Emerald => theme::ACCENT_EMERALD,
+        ZoneColor::Amber => theme::ACCENT_AMBER,
+        ZoneColor::Violet => theme::ACCENT_VIOLET,
+        ZoneColor::Rose => theme::ACCENT_ROSE,
+        ZoneColor::Slate => Color32::from_rgb(148, 163, 184),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlignOp {
+    Left,
+    Top,
+    CenterX,
+    CenterY,
+    DistributeH,
+    DistributeV,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolMode {
@@ -200,6 +232,10 @@ pub enum CanvasContextAction {
     ResetPowerWaypoints(PowerLinkId),
     FitToScreen,
     ResetView,
+    AddZoneAt(sim_core::Vec2),
+    AddNoteAt(sim_core::Vec2),
+    SaveSelectionAsTemplate,
+    AlignSelection(AlignOp),
 }
 
 pub struct CanvasState {
@@ -210,6 +246,8 @@ pub struct CanvasState {
     pub selected_node: Option<NodeId>,
     pub selected_link: Option<LinkId>,
     pub selected_power_link: Option<PowerLinkId>,
+    pub selected_zone: Option<ZoneId>,
+    pub selected_note: Option<NoteId>,
     pub selected_racks: BTreeSet<RackId>,
     pub selected_nodes: BTreeSet<NodeId>,
     pub box_select: Option<BoxSelectState>,
@@ -217,12 +255,19 @@ pub struct CanvasState {
     pub dragging_rack: Option<(RackId, Vec2)>,
     pub dragging_floor_node: Option<(NodeId, Vec2)>,
     pub dragging_rack_node: Option<NodeId>,
+    pub dragging_zone: Option<(ZoneId, Vec2)>,
+    pub resizing_zone: Option<ZoneId>,
+    pub dragging_note: Option<(NoteId, Vec2)>,
     pub dragging_cable_waypoint: Option<(LinkId, usize)>,
     pub dragging_power_waypoint: Option<(PowerLinkId, usize)>,
+    pub dragging_template: Option<TemplateRef>,
+    pub snap_to_grid: bool,
+    pub show_minimap: bool,
     pub secondary_drag_moved: bool,
     pub context_menu: Option<CanvasContextMenu>,
     pub cable_from: Option<(NodeId, PortId)>,
     pub power_from: Option<NodeId>,
+    pub power_from_circuit: Option<u8>,
     pub ping_source: Option<NodeId>,
     pub port_picker: Option<PortPickerPopup>,
     pub status_toast: Option<(String, Color32, f64)>,
@@ -238,6 +283,8 @@ impl Default for CanvasState {
             selected_node: None,
             selected_link: None,
             selected_power_link: None,
+            selected_zone: None,
+            selected_note: None,
             selected_racks: BTreeSet::new(),
             selected_nodes: BTreeSet::new(),
             box_select: None,
@@ -245,12 +292,19 @@ impl Default for CanvasState {
             dragging_rack: None,
             dragging_floor_node: None,
             dragging_rack_node: None,
+            dragging_zone: None,
+            resizing_zone: None,
+            dragging_note: None,
             dragging_cable_waypoint: None,
             dragging_power_waypoint: None,
+            dragging_template: None,
+            snap_to_grid: true,
+            show_minimap: true,
             secondary_drag_moved: false,
             context_menu: None,
             cable_from: None,
             power_from: None,
+            power_from_circuit: None,
             ping_source: None,
             port_picker: None,
             status_toast: None,
@@ -262,6 +316,7 @@ pub struct CanvasOutcome {
     pub triggered_ping: bool,
     pub topology_changed: bool,
     pub context_action: Option<CanvasContextAction>,
+    pub drop_template: Option<(TemplateRef, sim_core::Vec2)>,
 }
 
 impl CanvasState {
@@ -270,12 +325,29 @@ impl CanvasState {
         self.zoom = 1.0;
     }
 
+    /// Center `world_pos` at the center of `self.last_canvas_rect` (and optionally set clamped zoom).
+    pub fn focus_world_pos(&mut self, world_pos: sim_core::Vec2, target_zoom: Option<f32>) {
+        if let Some(z) = target_zoom {
+            self.zoom = z.clamp(0.35, 2.3);
+        }
+        let _ = self.last_canvas_rect;
+        self.pan = Vec2::new(-world_pos.x, -world_pos.y);
+    }
+
     pub fn fit_to_topology(&mut self, sim: &Simulation) {
         let mut min_x = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_y = f32::NEG_INFINITY;
 
+        for zone in sim.zones.values() {
+            let hw = zone.size.x * 0.5;
+            let hh = zone.size.y * 0.5;
+            min_x = min_x.min(zone.position.x - hw);
+            max_x = max_x.max(zone.position.x + hw);
+            min_y = min_y.min(zone.position.y - hh);
+            max_y = max_y.max(zone.position.y + hh);
+        }
         for rack in sim.racks.values() {
             let hw = RACK_WIDTH * 0.5;
             let hh = rack_world_height(rack.u_slots) * 0.5;
@@ -292,6 +364,14 @@ impl CanvasState {
                 min_y = min_y.min(dev.position.y - sz.y);
                 max_y = max_y.max(dev.position.y + sz.y);
             }
+        }
+        for note in sim.notes.values() {
+            let hw = NOTE_WORLD_W * 0.5;
+            let hh = NOTE_WORLD_H * 0.5;
+            min_x = min_x.min(note.position.x - hw);
+            max_x = max_x.max(note.position.x + hw);
+            min_y = min_y.min(note.position.y - hh);
+            max_y = max_y.max(note.position.y + hh);
         }
 
         if !min_x.is_finite() {
@@ -313,6 +393,8 @@ impl CanvasState {
         self.selected_node = None;
         self.selected_link = None;
         self.selected_power_link = None;
+        self.selected_zone = None;
+        self.selected_note = None;
         self.selected_racks.clear();
         self.selected_nodes.clear();
     }
@@ -339,9 +421,21 @@ impl CanvasState {
         self.selected_power_link = Some(plid);
     }
 
+    pub fn select_single_zone(&mut self, zid: ZoneId) {
+        self.clear_selection();
+        self.selected_zone = Some(zid);
+    }
+
+    pub fn select_single_note(&mut self, nid: NoteId) {
+        self.clear_selection();
+        self.selected_note = Some(nid);
+    }
+
     pub fn toggle_rack_in_selection(&mut self, rid: RackId) {
         self.selected_link = None;
         self.selected_power_link = None;
+        self.selected_zone = None;
+        self.selected_note = None;
         if !self.selected_racks.remove(&rid) {
             self.selected_racks.insert(rid);
         }
@@ -351,6 +445,8 @@ impl CanvasState {
     pub fn toggle_node_in_selection(&mut self, nid: NodeId) {
         self.selected_link = None;
         self.selected_power_link = None;
+        self.selected_zone = None;
+        self.selected_note = None;
         if !self.selected_nodes.remove(&nid) {
             self.selected_nodes.insert(nid);
         }
@@ -375,11 +471,15 @@ impl CanvasState {
             self.selected_node = self.selected_nodes.iter().next().copied();
             self.selected_link = None;
             self.selected_power_link = None;
+            self.selected_zone = None;
+            self.selected_note = None;
         } else if total > 1 {
             self.selected_rack = None;
             self.selected_node = None;
             self.selected_link = None;
             self.selected_power_link = None;
+            self.selected_zone = None;
+            self.selected_note = None;
         } else {
             self.selected_rack = None;
             self.selected_node = None;
@@ -409,7 +509,11 @@ impl CanvasState {
         let count = self.selected_racks.len() + self.selected_nodes.len();
         if count > 0 {
             count
-        } else if self.selected_link.is_some() || self.selected_power_link.is_some() {
+        } else if self.selected_link.is_some()
+            || self.selected_power_link.is_some()
+            || self.selected_zone.is_some()
+            || self.selected_note.is_some()
+        {
             1
         } else {
             0
@@ -421,8 +525,12 @@ impl CanvasState {
             || self.dragging_rack.is_some()
             || self.dragging_floor_node.is_some()
             || self.dragging_rack_node.is_some()
+            || self.dragging_zone.is_some()
+            || self.resizing_zone.is_some()
+            || self.dragging_note.is_some()
             || self.dragging_cable_waypoint.is_some()
             || self.dragging_power_waypoint.is_some()
+            || self.dragging_template.is_some()
     }
 
     pub fn prune_missing(&mut self, sim: &Simulation) {
@@ -449,7 +557,21 @@ impl CanvasState {
                 self.selected_power_link = None;
             }
         }
-        if self.selected_link.is_none() && self.selected_power_link.is_none() {
+        if let Some(zid) = self.selected_zone {
+            if !sim.zones.contains_key(&zid) {
+                self.selected_zone = None;
+            }
+        }
+        if let Some(nid) = self.selected_note {
+            if !sim.notes.contains_key(&nid) {
+                self.selected_note = None;
+            }
+        }
+        if self.selected_link.is_none()
+            && self.selected_power_link.is_none()
+            && self.selected_zone.is_none()
+            && self.selected_note.is_none()
+        {
             self.sync_primary_from_sets();
         }
         self.cable_from = None;
@@ -458,6 +580,9 @@ impl CanvasState {
         self.context_menu = None;
         self.box_select = None;
         self.dragging_multi = None;
+        self.dragging_zone = None;
+        self.resizing_zone = None;
+        self.dragging_note = None;
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>, color: Color32, now_secs: f64) {
@@ -732,7 +857,9 @@ pub fn show_canvas(
         triggered_ping: false,
         topology_changed: false,
         context_action: None,
+        drop_template: None,
     };
+    let grid_snap = state.snap_to_grid && !ui.input(|i| i.modifiers.alt);
 
     let power_alpha = if tool_mode == ToolMode::PowerCord {
         1.0
@@ -790,7 +917,21 @@ pub fn show_canvas(
         }
     }
 
-    // Precompute screen rects of all racks
+    // Precompute screen rects of all Floor Zones, Sticky Notes, and Racks
+    let zone_ids: Vec<ZoneId> = sim.zones.keys().copied().collect();
+    let mut zone_rects: HashMap<ZoneId, Rect> = HashMap::with_capacity(zone_ids.len());
+    for &zid in &zone_ids {
+        let zone = &sim.zones[&zid];
+        zone_rects.insert(zid, zone_screen_rect(rect, state, zone));
+    }
+
+    let note_ids: Vec<NoteId> = sim.notes.keys().copied().collect();
+    let mut note_rects: HashMap<NoteId, Rect> = HashMap::with_capacity(note_ids.len());
+    for &nid in &note_ids {
+        let note = &sim.notes[&nid];
+        note_rects.insert(nid, note_screen_rect(rect, state, note));
+    }
+
     let rack_ids: Vec<RackId> = sim.racks.keys().copied().collect();
     let mut rack_rects: HashMap<RackId, Rect> = HashMap::with_capacity(rack_ids.len());
     for &rid in &rack_ids {
@@ -867,15 +1008,25 @@ pub fn show_canvas(
         }
     }
 
-    // Precompute routed curves for all AC power cords
+    // Precompute routed curves for all AC power cords (anchoring CircuitBreaker outputs to exact CB-1..CB-6 lugs!)
     let mut power_curves: HashMap<PowerLinkId, CablePath> =
         HashMap::with_capacity(sim.power_links.len());
     if power_alpha > 0.01 || tool_mode == ToolMode::PowerCord {
         for pl in sim.power_links.values() {
-            if let (Some(&pa), Some(&pb)) = (
-                power_anchors.get(&pl.source_node),
-                power_anchors.get(&pl.target_node),
+            let pa_opt = if let (Some(src_dev), Some(&src_rect), Some(slot)) = (
+                sim.device(pl.source_node),
+                node_rect_map.get(&pl.source_node),
+                pl.source_circuit,
             ) {
+                if src_dev.kind == NodeKind::CircuitBreaker && (1..=6).contains(&slot) {
+                    Some(breaker_panel_layout(src_rect, state.zoom).2[(slot - 1) as usize])
+                } else {
+                    power_anchors.get(&pl.source_node).copied()
+                }
+            } else {
+                power_anchors.get(&pl.source_node).copied()
+            };
+            if let (Some(pa), Some(&pb)) = (pa_opt, power_anchors.get(&pl.target_node)) {
                 let lane = power_lanes.get(&pl.id).copied().unwrap_or(0);
                 let curve = compute_power_cord_path(
                     sim,
@@ -909,14 +1060,25 @@ pub fn show_canvas(
             find_rack_slot_under_cursor(sim, &rack_rects, mp, height_u, ignore_node)
         });
 
-    // 4. Handle Palette Drag-and-Drop release
+    // 4. Handle Palette & Template Drag-and-Drop release
+    if state.dragging_template.is_some() && ui.input(|i| i.pointer.any_released()) {
+        if let Some(tpl) = state.dragging_template.take() {
+            if let Some(mp) = interact_pos {
+                if rect.contains(mp) {
+                    let world = snap_world_pos(state.screen_to_world(rect, mp), grid_snap);
+                    outcome.drop_template = Some((tpl, sim_core::Vec2::new(world.x, world.y)));
+                }
+            }
+        }
+    }
+
     if let Some(item) = *dragging_palette {
         if ui.input(|i| i.pointer.any_released()) {
             if let Some(mp) = interact_pos {
                 if rect.contains(mp) {
                     match item {
                         PaletteItemKind::Rack(u_slots) => {
-                            let world = state.screen_to_world(rect, mp);
+                            let world = snap_world_pos(state.screen_to_world(rect, mp), grid_snap);
                             let rid =
                                 sim.add_rack(None, sim_core::Vec2::new(world.x, world.y), u_slots);
                             state.select_single_rack(rid);
@@ -976,7 +1138,7 @@ pub fn show_canvas(
                             }
                         }
                         PaletteItemKind::Device(kind) => {
-                            let world = state.screen_to_world(rect, mp);
+                            let world = snap_world_pos(state.screen_to_world(rect, mp), grid_snap);
                             let nid =
                                 sim.add_device(kind, sim_core::Vec2::new(world.x, world.y));
                             state.select_single_node(nid);
@@ -1028,6 +1190,56 @@ pub fn show_canvas(
             .find(|(_, r)| r.contains(mp))
             .map(|(nid, _)| *nid)
     });
+
+    // Hover hit-testing for individual CircuitBreaker branch terminal lugs (CB-1..CB-6 right edge)
+    let hovered_breaker_lug: Option<(NodeId, u8, Pos2)> = if power_interactive {
+        pointer_pos.and_then(|mp| {
+            let mut best: Option<(NodeId, u8, Pos2, f32)> = None;
+            let hit_r = (10.5 * state.zoom).clamp(8.0, 14.0);
+            for (nid, r) in node_rects.iter().rev() {
+                if sim.device(*nid).is_some_and(|d| d.kind == NodeKind::CircuitBreaker) {
+                    let (_, _, lugs) = breaker_panel_layout(*r, state.zoom);
+                    for (idx, &lug_pos) in lugs.iter().enumerate() {
+                        let d = mp.distance(lug_pos);
+                        if d <= hit_r && best.is_none_or(|(_, _, _, bd)| d < bd) {
+                            best = Some((*nid, idx as u8 + 1, lug_pos, d));
+                        }
+                    }
+                }
+            }
+            best.map(|(nid, slot, p, _)| (nid, slot, p))
+        })
+    } else {
+        None
+    };
+
+    // Hover hit-testing for clickable Main Breaker & CB-1..CB-6 switches on CircuitBreaker panels
+    let hovered_breaker_toggle: Option<(NodeId, Option<u8>)> = if tool_mode == ToolMode::Select
+        && state.zoom >= 0.45
+        && hovered_breaker_lug.is_none()
+        && hovered_power_socket.is_none()
+    {
+        pointer_pos.and_then(|mp| {
+            let nid = hovered_node?;
+            let dev = sim.device(nid)?;
+            if dev.kind != NodeKind::CircuitBreaker {
+                return None;
+            }
+            let r = node_rect_map.get(&nid)?;
+            let (main_rect, rows, _) = breaker_panel_layout(*r, state.zoom);
+            if main_rect.contains(mp) {
+                return Some((nid, None));
+            }
+            for (idx, row_r) in rows.iter().enumerate() {
+                if row_r.contains(mp) {
+                    return Some((nid, Some(idx as u8 + 1)));
+                }
+            }
+            None
+        })
+    } else {
+        None
+    };
 
     let hovered_rack: Option<RackId> = pointer_pos.and_then(|mp| {
         rack_ids
@@ -1151,9 +1363,98 @@ pub fn show_canvas(
             None
         };
 
+    // Hit-test Sticky Notes (rendered above zones/cables) & Floor Zones (rendered behind racks/cables)
+    let hovered_note: Option<NoteId> = if hovered_port.is_none()
+        && hovered_power_socket.is_none()
+        && hovered_breaker_lug.is_none()
+        && hovered_waypoint.is_none()
+        && hovered_midpoint.is_none()
+        && hovered_power_waypoint.is_none()
+        && hovered_power_midpoint.is_none()
+    {
+        pointer_pos.and_then(|mp| {
+            note_ids
+                .iter()
+                .rev()
+                .find(|nid| note_rects.get(nid).is_some_and(|r| r.contains(mp)))
+                .copied()
+        })
+    } else {
+        None
+    };
+
+    let bg_free_for_zone = hovered_note.is_none()
+        && hovered_node.is_none()
+        && hovered_rack.is_none()
+        && hovered_link.is_none()
+        && hovered_power_link.is_none()
+        && hovered_port.is_none()
+        && hovered_power_socket.is_none()
+        && hovered_breaker_lug.is_none()
+        && hovered_waypoint.is_none()
+        && hovered_midpoint.is_none()
+        && hovered_power_waypoint.is_none()
+        && hovered_power_midpoint.is_none();
+
+    let hovered_zone_resize: Option<ZoneId> = if bg_free_for_zone {
+        pointer_pos.and_then(|mp| {
+            zone_ids
+                .iter()
+                .rev()
+                .find(|zid| {
+                    zone_rects
+                        .get(zid)
+                        .is_some_and(|r| zone_resize_handle_rect(*r, state.zoom).contains(mp))
+                })
+                .copied()
+        })
+    } else {
+        None
+    };
+
+    let hovered_zone_header: Option<ZoneId> =
+        if bg_free_for_zone && hovered_zone_resize.is_none() {
+            pointer_pos.and_then(|mp| {
+                zone_ids
+                    .iter()
+                    .rev()
+                    .find(|zid| {
+                        zone_rects
+                            .get(zid)
+                            .is_some_and(|r| zone_header_rect(*r, state.zoom).contains(mp))
+                    })
+                    .copied()
+            })
+        } else {
+            None
+        };
+
+    let hovered_zone_body: Option<ZoneId> = if bg_free_for_zone {
+        pointer_pos.and_then(|mp| {
+            zone_ids
+                .iter()
+                .rev()
+                .find(|zid| zone_rects.get(zid).is_some_and(|r| r.contains(mp)))
+                .copied()
+        })
+    } else {
+        None
+    };
+
+    // Cursor hint for interactive zone resize / drag handles
+    if state.resizing_zone.is_some() || hovered_zone_resize.is_some() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+    } else if state.dragging_zone.is_some() || state.dragging_note.is_some() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    } else if tool_mode == ToolMode::Select
+        && (hovered_zone_header.is_some() || hovered_note.is_some())
+    {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
+
     // 5. Handle Pointer Interactions
     let popup_open = state.port_picker.is_some();
-    if !popup_open && dragging_palette.is_none() {
+    if !popup_open && dragging_palette.is_none() && state.dragging_template.is_none() {
         let modifiers = ui.input(|i| i.modifiers);
         let shift_or_cmd = modifiers.shift || modifiers.command;
 
@@ -1184,7 +1485,11 @@ pub fn show_canvas(
                 }
             } else if let Some(mp) = pointer_pos {
                 // If right-clicking an unselected item, select it first (preserving multi-selection if already selected!)
-                if let Some(nid) = hovered_node {
+                if let Some(nid) = hovered_note {
+                    if state.selected_note != Some(nid) {
+                        state.select_single_note(nid);
+                    }
+                } else if let Some(nid) = hovered_node {
                     if !state.is_node_selected(nid) {
                         state.select_single_node(nid);
                     }
@@ -1199,6 +1504,10 @@ pub fn show_canvas(
                 } else if let Some((plid, _)) = hovered_power_link {
                     if state.selected_power_link != Some(plid) {
                         state.select_single_power_link(plid);
+                    }
+                } else if let Some(zid) = hovered_zone_header.or(hovered_zone_body) {
+                    if state.selected_zone != Some(zid) {
+                        state.select_single_zone(zid);
                     }
                 }
                 state.context_menu = Some(CanvasContextMenu {
@@ -1216,7 +1525,7 @@ pub fn show_canvas(
                 if let Some((lid, wp_idx)) = hovered_waypoint {
                     state.dragging_cable_waypoint = Some((lid, wp_idx));
                 } else if let Some((lid, seg_idx)) = hovered_midpoint {
-                    let world = state.screen_to_world(rect, mp);
+                    let world = snap_world_pos(state.screen_to_world(rect, mp), grid_snap);
                     if let Some(link) = sim.links.get_mut(&lid) {
                         let insert_at = seg_idx.min(link.waypoints.len());
                         link.waypoints
@@ -1226,7 +1535,7 @@ pub fn show_canvas(
                 } else if let Some((plid, wp_idx)) = hovered_power_waypoint {
                     state.dragging_power_waypoint = Some((plid, wp_idx));
                 } else if let Some((plid, seg_idx)) = hovered_power_midpoint {
-                    let world = state.screen_to_world(rect, mp);
+                    let world = snap_world_pos(state.screen_to_world(rect, mp), grid_snap);
                     if let Some(pl) = sim.power_links.get_mut(&plid) {
                         let insert_at = seg_idx.min(pl.waypoints.len());
                         pl.waypoints
@@ -1237,8 +1546,16 @@ pub fn show_canvas(
                     && hovered_port.is_none()
                     && hovered_power_socket.is_none()
                 {
-                    if let Some((lid, seg_idx)) = hovered_link {
-                        let world = state.screen_to_world(rect, mp);
+                    if let Some(nid) = hovered_note {
+                        let world_mouse = state.screen_to_world(rect, mp);
+                        let note_pos = sim.notes[&nid].position;
+                        state.select_single_note(nid);
+                        state.dragging_note = Some((
+                            nid,
+                            Vec2::new(note_pos.x - world_mouse.x, note_pos.y - world_mouse.y),
+                        ));
+                    } else if let Some((lid, seg_idx)) = hovered_link {
+                        let world = snap_world_pos(state.screen_to_world(rect, mp), grid_snap);
                         state.select_single_link(lid);
                         if let Some(link) = sim.links.get_mut(&lid) {
                             let insert_at = seg_idx.min(link.waypoints.len());
@@ -1247,7 +1564,7 @@ pub fn show_canvas(
                             state.dragging_cable_waypoint = Some((lid, insert_at));
                         }
                     } else if let Some((plid, seg_idx)) = hovered_power_link {
-                        let world = state.screen_to_world(rect, mp);
+                        let world = snap_world_pos(state.screen_to_world(rect, mp), grid_snap);
                         state.select_single_power_link(plid);
                         if let Some(pl) = sim.power_links.get_mut(&plid) {
                             let insert_at = seg_idx.min(pl.waypoints.len());
@@ -1320,8 +1637,19 @@ pub fn show_canvas(
                             ));
                             state.select_single_rack(rid);
                         }
+                    } else if let Some(zid) = hovered_zone_resize {
+                        state.select_single_zone(zid);
+                        state.resizing_zone = Some(zid);
+                    } else if let Some(zid) = hovered_zone_header {
+                        let world_mouse = state.screen_to_world(rect, mp);
+                        let zpos = sim.zones[&zid].position;
+                        state.select_single_zone(zid);
+                        state.dragging_zone = Some((
+                            zid,
+                            Vec2::new(zpos.x - world_mouse.x, zpos.y - world_mouse.y),
+                        ));
                     } else {
-                        // Left-drag on empty canvas -> Drag Box Select (Marquee)!
+                        // Left-drag on empty canvas (or empty zone interior) -> Drag Box Select (Marquee)!
                         state.box_select = Some(BoxSelectState {
                             start_screen: mp,
                             current_screen: mp,
@@ -1342,9 +1670,21 @@ pub fn show_canvas(
                 if let Some(mp) = pointer_pos {
                     let world_mouse = state.screen_to_world(rect, mp);
                     if let Some(md) = state.dragging_multi.as_mut() {
-                        let delta = world_mouse - md.last_world;
-                        md.last_world = world_mouse;
+                        let raw_delta = world_mouse - md.last_world;
+                        let delta = if grid_snap {
+                            Vec2::new(
+                                (raw_delta.x / GRID_SNAP_STEP).round() * GRID_SNAP_STEP,
+                                (raw_delta.y / GRID_SNAP_STEP).round() * GRID_SNAP_STEP,
+                            )
+                        } else {
+                            raw_delta
+                        };
                         if delta != Vec2::ZERO {
+                            if grid_snap {
+                                md.last_world += delta;
+                            } else {
+                                md.last_world = world_mouse;
+                            }
                             let moving_racks = md.racks.clone();
                             let moving_floors = md.floor_nodes.clone();
                             translate_selection_group(sim, &moving_racks, &moving_floors, delta);
@@ -1353,7 +1693,7 @@ pub fn show_canvas(
                 }
             } else if let Some((lid, wp_idx)) = state.dragging_cable_waypoint {
                 if let Some(mp) = pointer_pos {
-                    let world = state.screen_to_world(rect, mp);
+                    let world = snap_world_pos(state.screen_to_world(rect, mp), grid_snap);
                     if let Some(link) = sim.links.get_mut(&lid) {
                         if let Some(wp) = link.waypoints.get_mut(wp_idx) {
                             wp.x = world.x;
@@ -1363,7 +1703,7 @@ pub fn show_canvas(
                 }
             } else if let Some((plid, wp_idx)) = state.dragging_power_waypoint {
                 if let Some(mp) = pointer_pos {
-                    let world = state.screen_to_world(rect, mp);
+                    let world = snap_world_pos(state.screen_to_world(rect, mp), grid_snap);
                     if let Some(pl) = sim.power_links.get_mut(&plid) {
                         if let Some(wp) = pl.waypoints.get_mut(wp_idx) {
                             wp.x = world.x;
@@ -1374,8 +1714,8 @@ pub fn show_canvas(
             } else if let Some((rid, offset)) = state.dragging_rack {
                 if let Some(mp) = pointer_pos {
                     let world_mouse = state.screen_to_world(rect, mp);
-                    let new_x = world_mouse.x + offset.x;
-                    let new_y = world_mouse.y + offset.y;
+                    let new_x = snap_scalar(world_mouse.x + offset.x, grid_snap);
+                    let new_y = snap_scalar(world_mouse.y + offset.y, grid_snap);
                     let delta = sim
                         .rack(rid)
                         .map(|r| Vec2::new(new_x - r.position.x, new_y - r.position.y))
@@ -1388,8 +1728,38 @@ pub fn show_canvas(
                 if let Some(mp) = pointer_pos {
                     let world_mouse = state.screen_to_world(rect, mp);
                     if let Some(dev) = sim.device_mut(nid) {
-                        dev.position.x = world_mouse.x + offset.x;
-                        dev.position.y = world_mouse.y + offset.y;
+                        dev.position.x = snap_scalar(world_mouse.x + offset.x, grid_snap);
+                        dev.position.y = snap_scalar(world_mouse.y + offset.y, grid_snap);
+                    }
+                }
+            } else if let Some((zid, offset)) = state.dragging_zone {
+                if let Some(mp) = pointer_pos {
+                    let world_mouse = state.screen_to_world(rect, mp);
+                    if let Some(zone) = sim.zones.get_mut(&zid) {
+                        zone.position.x = snap_scalar(world_mouse.x + offset.x, grid_snap);
+                        zone.position.y = snap_scalar(world_mouse.y + offset.y, grid_snap);
+                    }
+                }
+            } else if let Some(zid) = state.resizing_zone {
+                if let Some(mp) = pointer_pos {
+                    let br = snap_world_pos(state.screen_to_world(rect, mp), grid_snap);
+                    if let Some(zone) = sim.zones.get_mut(&zid) {
+                        let top_left_x = zone.position.x - zone.size.x * 0.5;
+                        let top_left_y = zone.position.y - zone.size.y * 0.5;
+                        let new_w = (br.x - top_left_x).max(ZONE_MIN_W);
+                        let new_h = (br.y - top_left_y).max(ZONE_MIN_H);
+                        zone.size.x = new_w;
+                        zone.size.y = new_h;
+                        zone.position.x = top_left_x + new_w * 0.5;
+                        zone.position.y = top_left_y + new_h * 0.5;
+                    }
+                }
+            } else if let Some((nid, offset)) = state.dragging_note {
+                if let Some(mp) = pointer_pos {
+                    let world_mouse = state.screen_to_world(rect, mp);
+                    if let Some(note) = sim.notes.get_mut(&nid) {
+                        note.position.x = snap_scalar(world_mouse.x + offset.x, grid_snap);
+                        note.position.y = snap_scalar(world_mouse.y + offset.y, grid_snap);
                     }
                 }
             }
@@ -1431,9 +1801,15 @@ pub fn show_canvas(
                 || state.dragging_rack.is_some()
                 || state.dragging_floor_node.is_some()
                 || state.dragging_rack_node.is_some();
+            let moved_annotation = state.dragging_zone.is_some()
+                || state.resizing_zone.is_some()
+                || state.dragging_note.is_some();
             state.dragging_multi = None;
             state.dragging_cable_waypoint = None;
             state.dragging_power_waypoint = None;
+            state.dragging_zone = None;
+            state.resizing_zone = None;
+            state.dragging_note = None;
             if let Some(nid) = state.dragging_rack_node.take() {
                 if let Some((rid, slot_u, _h, valid)) = snap_candidate {
                     if valid {
@@ -1462,6 +1838,9 @@ pub fn show_canvas(
             if moved_anything {
                 sim.recompute_power_grid(false);
             }
+            if moved_annotation {
+                outcome.topology_changed = true;
+            }
         }
 
         // Left Click
@@ -1471,18 +1850,47 @@ pub fn show_canvas(
             } else {
                 match tool_mode {
                     ToolMode::Select => {
-                        if let Some((nid, _)) = hovered_power_socket {
-                            handle_power_click(sim, state, nid, now_secs);
+                        if let Some((nid, slot, _)) = hovered_breaker_lug {
+                            handle_power_click_with_circuit(sim, state, nid, Some(slot), now_secs);
+                            outcome.topology_changed = true;
+                        } else if let Some((nid, _)) = hovered_power_socket {
+                            handle_power_click_with_circuit(sim, state, nid, None, now_secs);
+                            outcome.topology_changed = true;
+                        } else if let Some((nid, slot_opt)) = hovered_breaker_toggle {
+                            let msg = match slot_opt {
+                                None => sim.toggle_main_breaker(nid),
+                                Some(slot) => sim.toggle_breaker_circuit(nid, slot),
+                            };
+                            if let Some(m) = msg {
+                                let col = if m.contains("OFF") {
+                                    theme::ACCENT_AMBER
+                                } else {
+                                    theme::ACCENT_GREEN
+                                };
+                                state.set_toast(m, col, now_secs);
+                                outcome.topology_changed = true;
+                            }
+                            state.select_single_node(nid);
+                            state.cable_from = None;
+                            state.power_from = None;
+                            state.power_from_circuit = None;
                         } else if let Some((nid, pid, _)) = hovered_port {
                             handle_port_click(sim, state, nid, pid, active_cable_color, now_secs);
+                        } else if let Some(nid) = hovered_note {
+                            state.select_single_note(nid);
+                            state.cable_from = None;
+                            state.power_from = None;
+                            state.power_from_circuit = None;
                         } else if let Some((lid, _)) = hovered_link {
                             state.select_single_link(lid);
                             state.cable_from = None;
                             state.power_from = None;
+                            state.power_from_circuit = None;
                         } else if let Some((plid, _)) = hovered_power_link {
                             state.select_single_power_link(plid);
                             state.cable_from = None;
                             state.power_from = None;
+                            state.power_from_circuit = None;
                         } else if let Some(nid) = hovered_node {
                             if shift_or_cmd {
                                 state.toggle_node_in_selection(nid);
@@ -1491,6 +1899,7 @@ pub fn show_canvas(
                             }
                             state.cable_from = None;
                             state.power_from = None;
+                            state.power_from_circuit = None;
                         } else if let Some(rid) = hovered_rack {
                             if shift_or_cmd {
                                 state.toggle_rack_in_selection(rid);
@@ -1499,10 +1908,19 @@ pub fn show_canvas(
                             }
                             state.cable_from = None;
                             state.power_from = None;
+                            state.power_from_circuit = None;
+                        } else if let Some(zid) =
+                            hovered_zone_header.or(hovered_zone_resize).or(hovered_zone_body)
+                        {
+                            state.select_single_zone(zid);
+                            state.cable_from = None;
+                            state.power_from = None;
+                            state.power_from_circuit = None;
                         } else {
                             state.clear_selection();
                             state.cable_from = None;
                             state.power_from = None;
+                            state.power_from_circuit = None;
                         }
                     }
                     ToolMode::PatchCable => {
@@ -1522,10 +1940,15 @@ pub fn show_canvas(
                         }
                     }
                     ToolMode::PowerCord => {
-                        if let Some((nid, _)) = hovered_power_socket {
-                            handle_power_click(sim, state, nid, now_secs);
+                        if let Some((nid, slot, _)) = hovered_breaker_lug {
+                            handle_power_click_with_circuit(sim, state, nid, Some(slot), now_secs);
+                            outcome.topology_changed = true;
+                        } else if let Some((nid, _)) = hovered_power_socket {
+                            handle_power_click_with_circuit(sim, state, nid, None, now_secs);
+                            outcome.topology_changed = true;
                         } else if let Some(nid) = hovered_node {
-                            handle_power_click(sim, state, nid, now_secs);
+                            handle_power_click_with_circuit(sim, state, nid, None, now_secs);
+                            outcome.topology_changed = true;
                         } else if let Some((plid, _)) = hovered_power_link {
                             state.select_single_power_link(plid);
                         } else {
@@ -1579,6 +2002,31 @@ pub fn show_canvas(
                 }
             }
         }
+    }
+
+    // 5.8. Draw Floor Zones FIRST (right after background grid, BEFORE racks & cables)
+    for &zid in &zone_ids {
+        let Some(zone) = sim.zones.get(&zid) else {
+            continue;
+        };
+        let z_rect = zone_screen_rect(rect, state, zone);
+        let is_selected = state.selected_zone == Some(zid);
+        let is_hovered = hovered_zone_body == Some(zid)
+            || hovered_zone_header == Some(zid)
+            || hovered_zone_resize == Some(zid);
+        let is_header_hot =
+            hovered_zone_header == Some(zid) || state.dragging_zone.is_some_and(|(id, _)| id == zid);
+        let is_resize_hot = hovered_zone_resize == Some(zid) || state.resizing_zone == Some(zid);
+        draw_floor_zone(
+            &painter,
+            z_rect,
+            zone,
+            state.zoom,
+            is_selected,
+            is_hovered,
+            is_header_hot,
+            is_resize_hot,
+        );
     }
 
     // 6. Draw 19-inch Rack Cabinets (always 100% readable)
@@ -1671,6 +2119,32 @@ pub fn show_canvas(
                 h_port,
                 c_port,
             );
+        } else if dev.kind == NodeKind::CircuitBreaker {
+            let h_toggle = hovered_breaker_toggle
+                .filter(|(hn, _)| *hn == *nid)
+                .map(|(_, s)| s);
+            let h_lug = hovered_breaker_lug
+                .filter(|(hn, _, _)| *hn == *nid)
+                .map(|(_, s, _)| s);
+            let src_lug = if state.power_from == Some(*nid) {
+                state.power_from_circuit
+            } else {
+                None
+            };
+            draw_breaker_panel_cabinet(
+                &painter,
+                *r,
+                sim,
+                dev,
+                outlets_used,
+                state.zoom,
+                is_selected,
+                is_hovered,
+                h_toggle,
+                h_lug,
+                src_lug,
+                if tool_mode == ToolMode::PowerCord { 1.0 } else { power_alpha },
+            );
         } else {
             draw_floor_device_card(
                 &painter,
@@ -1745,13 +2219,23 @@ pub fn show_canvas(
             let is_selected = state.selected_power_link == Some(pl.id);
             let is_hovered = hovered_power_link.is_some_and(|(id, _)| id == pl.id);
             let eff_alpha = if is_selected { 1.0 } else { p_alpha };
-            let (live, on_bat) = sim
+            let live = sim.power_link_is_live(pl.id);
+            let on_bat = sim
                 .device(pl.source_node)
-                .map(|d| (d.is_powered(), d.power.on_battery))
-                .unwrap_or((false, false));
+                .is_some_and(|d| d.power.on_battery);
+            let branch_tripped = sim
+                .device(pl.source_node)
+                .filter(|d| d.kind == NodeKind::CircuitBreaker)
+                .and_then(|d| {
+                    let s = pl.source_circuit?;
+                    d.power.circuits.iter().find(|c| c.slot == s)
+                })
+                .is_some_and(|c| c.tripped);
 
             let core_col = if is_selected {
                 Color32::WHITE
+            } else if branch_tripped {
+                theme::ACCENT_RED
             } else if !live {
                 theme::ACCENT_POWER_DEAD
             } else if on_bat {
@@ -1840,14 +2324,33 @@ pub fn show_canvas(
                     .device(pl.target_node)
                     .map(|d| d.name.as_str())
                     .unwrap_or("?");
-                let w = sim
-                    .device(pl.target_node)
-                    .map(|d| d.power.current_load_watts)
-                    .unwrap_or(0);
+                let w = if live {
+                    sim.device(pl.target_node)
+                        .map(|d| d.power.current_load_watts)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let cb_tag = sim
+                    .device(pl.source_node)
+                    .filter(|d| d.kind == NodeKind::CircuitBreaker)
+                    .and_then(|d| {
+                        let s = pl.source_circuit?;
+                        d.power.circuits.iter().find(|c| c.slot == s).map(|c| {
+                            if c.tripped {
+                                format!(" [{} TRIP]", c.label)
+                            } else if !c.enabled {
+                                format!(" [{} OFF]", c.label)
+                            } else {
+                                format!(" [{}]", c.label)
+                            }
+                        })
+                    })
+                    .unwrap_or_default();
                 draw_pill_label(
                     &painter,
                     curve.eval(0.5),
-                    &format!("⚡ {sname} -> {dname} ({w}W)"),
+                    &format!("⚡ {sname}{cb_tag} -> {dname} ({w}W)"),
                     core_col,
                 );
             }
@@ -2167,9 +2670,25 @@ pub fn show_canvas(
         }
     }
     if let Some(from_pwr) = state.power_from {
-        if let (Some(&start), Some(end)) = (power_anchors.get(&from_pwr), pointer_pos) {
-            let snap_end = hovered_power_socket
-                .map(|(_, p)| p)
+        let start_opt = if let (Some(slot), Some(&src_rect)) =
+            (state.power_from_circuit, node_rect_map.get(&from_pwr))
+        {
+            if sim
+                .device(from_pwr)
+                .is_some_and(|d| d.kind == NodeKind::CircuitBreaker)
+                && (1..=6).contains(&slot)
+            {
+                Some(breaker_panel_layout(src_rect, state.zoom).2[(slot - 1) as usize])
+            } else {
+                power_anchors.get(&from_pwr).copied()
+            }
+        } else {
+            power_anchors.get(&from_pwr).copied()
+        };
+        if let (Some(start), Some(end)) = (start_opt, pointer_pos) {
+            let snap_end = hovered_breaker_lug
+                .map(|(_, _, p)| p)
+                .or_else(|| hovered_power_socket.map(|(_, p)| p))
                 .or_else(|| hovered_node.and_then(|hn| power_anchors.get(&hn).copied()))
                 .unwrap_or(end);
             draw_dashed_line(
@@ -2179,6 +2698,14 @@ pub fn show_canvas(
                 Stroke::new(2.6_f32, theme::ACCENT_POWER_LIVE),
             );
             painter.circle_filled(start, 5.0, theme::ACCENT_POWER_LIVE);
+            if let Some(slot) = state.power_from_circuit {
+                draw_pill_label(
+                    &painter,
+                    Pos2::new((start.x + snap_end.x) * 0.5, (start.y + snap_end.y) * 0.5 - 14.0),
+                    &format!("⚡ Circuit CB-{slot}"),
+                    theme::ACCENT_POWER_LIVE,
+                );
+            }
         }
     }
     if tool_mode == ToolMode::Ping {
@@ -2286,7 +2813,7 @@ pub fn show_canvas(
         );
 
         let badge_pos = Pos2::new(r.center().x, r.top() - 16.0 - t * 18.0);
-        let label = format!("✕ {}", drop_ev.reason);
+        let label = format!("× {}", drop_ev.reason);
         let galley = painter.layout_no_wrap(label, FontId::proportional(11.0), Color32::WHITE);
         let pill_rect = Rect::from_center_size(badge_pos, galley.size() + Vec2::new(14.0, 7.0));
         painter.rect(
@@ -2303,10 +2830,24 @@ pub fn show_canvas(
         );
     }
 
-    // 13. Ghost preview when dragging from palette OR re-racking a mounted chassis
+    // 12.5. Draw Sticky Notes (crisp dark-card annotations on top of zones/cables, below HUD/menus)
+    for &nid in &note_ids {
+        let Some(note) = sim.notes.get(&nid) else {
+            continue;
+        };
+        let n_rect = note_screen_rect(rect, state, note);
+        let is_selected = state.selected_note == Some(nid);
+        let is_hovered =
+            hovered_note == Some(nid) || state.dragging_note.is_some_and(|(id, _)| id == nid);
+        draw_sticky_note(&painter, n_rect, note, state.zoom, is_selected, is_hovered);
+    }
+
+    // 13. Ghost preview when dragging from palette, template, OR re-racking a mounted chassis
     if let Some(mp) = interact_pos {
         if rect.contains(mp) {
-            if let Some(item) = *dragging_palette {
+            if let Some(ref tpl) = state.dragging_template {
+                draw_template_ghost(&painter, mp, tpl, state.zoom);
+            } else if let Some(item) = *dragging_palette {
                 draw_palette_ghost(&painter, mp, item, state.zoom, snap_candidate);
             } else if let Some(nid) = state.dragging_rack_node {
                 if let Some(dev) = sim.device(nid) {
@@ -2450,9 +2991,10 @@ pub fn show_canvas(
         }
     }
 
-    // 16. Canvas Overlay HUD + Interactive Bottom-Left Color-Coded Wire Opacity Mixer
+    // 16. Canvas Overlay HUD + Interactive Wire Opacity Mixer + Corner Minimap HUD
     draw_canvas_hud(&painter, rect, state, tool_mode, active_cable_color, now_secs);
     show_wire_opacity_hud(ui.ctx(), rect, wire_opacity);
+    show_minimap_hud(ui.ctx(), rect, sim, state, now_secs);
 
     outcome
 }
@@ -2460,24 +3002,30 @@ pub fn show_canvas(
 /// Floating bottom-left canvas HUD with per-color opacity sliders strictly for wires
 /// (each Cat6/Fiber patch cable jacket color + AC power cords). Hardware always stays 100% opaque.
 fn show_wire_opacity_hud(ctx: &egui::Context, canvas_rect: Rect, wires: &mut WireOpacity) {
-    let hud_h = if wires.expanded { 90.0 } else { 36.0 };
-    let pos = Pos2::new(canvas_rect.left() + 12.0, canvas_rect.bottom() - hud_h - 10.0);
+    let hud_h = if wires.expanded { 84.0_f32 } else { 32.0_f32 };
+    let pos = Pos2::new(
+        canvas_rect.left() + 10.0,
+        (canvas_rect.bottom() - hud_h - 10.0).max(canvas_rect.top() + 8.0),
+    );
 
     egui::Area::new(egui::Id::new("wire_opacity_hud"))
         .fixed_pos(pos)
+        .constrain_to(canvas_rect)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             egui::Frame::new()
                 .fill(Color32::from_rgba_unmultiplied(17, 24, 39, 238))
                 .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
                 .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::symmetric(10, 6))
+                .inner_margin(egui::Margin::symmetric(8, 5))
                 .show(ui, |ui| {
                     ui.spacing_mut().slider_width = 48.0;
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
 
                     // Header row
                     ui.horizontal(|ui| {
-                        let arrow = if wires.expanded { "▼" } else { "▲" };
+                        let arrow = if wires.expanded { "v" } else { ">" };
                         if ui
                             .small_button(
                                 RichText::new(format!("{arrow} WIRE OPACITY"))
@@ -2491,38 +3039,60 @@ fn show_wire_opacity_hud(ctx: &egui::Context, canvas_rect: Rect, wires: &mut Wir
                             wires.expanded = !wires.expanded;
                         }
 
+                        let all_full = wires.is_all_full();
+                        let all_full_txt = if all_full {
+                            RichText::new("All 100%")
+                                .size(10.5)
+                                .strong()
+                                .color(Color32::WHITE)
+                        } else {
+                            RichText::new("All 100%")
+                                .size(10.5)
+                                .color(theme::TEXT_SECONDARY)
+                        };
                         if ui
-                            .selectable_label(wires.is_all_full(), "All 100%")
+                            .selectable_label(all_full, all_full_txt)
                             .on_hover_text("Reset all wire colors to 100% opacity")
                             .clicked()
                         {
                             wires.set_all(1.0);
                         }
                         if ui
-                            .small_button("Dim All")
+                            .small_button(
+                                RichText::new("Dim All")
+                                    .size(10.5)
+                                    .color(theme::TEXT_SECONDARY),
+                            )
                             .on_hover_text("Dim all wires to 15% opacity")
                             .clicked()
                         {
                             wires.set_all(0.15);
                         }
                         let all_hidden = wires.is_all_hidden();
-                        let (hide_label, hide_tip) = if all_hidden {
-                            (
-                                RichText::new("Show All").color(theme::ACCENT_CYAN).strong(),
-                                "Show all wires (100% opacity)",
+                        if all_hidden {
+                            if ui
+                                .selectable_label(
+                                    true,
+                                    RichText::new("Show All")
+                                        .size(10.5)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .on_hover_text("Show all wires (100% opacity)")
+                                .clicked()
+                            {
+                                wires.set_all(1.0);
+                            }
+                        } else if ui
+                            .small_button(
+                                RichText::new("Hide All")
+                                    .size(10.5)
+                                    .color(theme::TEXT_SECONDARY),
                             )
-                        } else {
-                            (
-                                RichText::new("Hide All"),
-                                "Hide all wires (0% opacity)",
-                            )
-                        };
-                        if ui
-                            .small_button(hide_label)
-                            .on_hover_text(hide_tip)
+                            .on_hover_text("Hide all wires (0% opacity)")
                             .clicked()
                         {
-                            wires.set_all(if all_hidden { 1.0 } else { 0.0 });
+                            wires.set_all(0.0);
                         }
                     });
 
@@ -2530,7 +3100,7 @@ fn show_wire_opacity_hud(ctx: &egui::Context, canvas_rect: Rect, wires: &mut Wir
                         return;
                     }
 
-                    ui.add_space(4.0);
+                    ui.add_space(2.0);
 
                     // Row 1: LAN, Uplink, Mgmt, Power (each sorted by cable type & color-coded)
                     ui.horizontal(|ui| {
@@ -2597,7 +3167,7 @@ fn wire_color_slider(ui: &mut egui::Ui, wires: &mut WireOpacity, color: CableCol
     if ui
         .selectable_label(
             is_solo,
-            RichText::new(format!("● {}", color.short_type()))
+            RichText::new(format!("• {}", color.short_type()))
                 .size(10.5)
                 .strong()
                 .color(if is_solo { Color32::WHITE } else { c32 }),
@@ -2625,38 +3195,41 @@ fn wire_color_slider(ui: &mut egui::Ui, wires: &mut WireOpacity, color: CableCol
     }
 }
 
-fn handle_power_click(
+fn handle_power_click_with_circuit(
     sim: &mut Simulation,
     state: &mut CanvasState,
     node_id: NodeId,
+    clicked_circuit: Option<u8>,
     now_secs: f64,
 ) {
     if let Some(from_node) = state.power_from {
         if from_node == node_id {
             state.power_from = None;
+            state.power_from_circuit = None;
             return;
         }
+        let from_circuit = state.power_from_circuit;
         let both_relay = sim.devices[&from_node].kind.can_supply_power()
             && sim.devices[&from_node].kind.requires_power_input()
             && sim.devices[&node_id].kind.can_supply_power()
             && sim.devices[&node_id].kind.requires_power_input();
 
-        let (mut src, mut dst) = if sim.devices[&from_node].kind.can_supply_power()
+        let (mut src, mut dst, mut slot) = if sim.devices[&from_node].kind.can_supply_power()
             && sim.devices[&node_id].kind.requires_power_input()
         {
-            (from_node, node_id)
+            (from_node, node_id, from_circuit)
         } else if sim.devices[&node_id].kind.can_supply_power()
             && sim.devices[&from_node].kind.requires_power_input()
         {
-            (node_id, from_node)
+            (node_id, from_node, clicked_circuit)
         } else {
-            (from_node, node_id)
+            (from_node, node_id, from_circuit)
         };
 
         // If connecting two pass-through power devices (e.g. ATS <-> UPS/Breaker) and the first
-        // direction fails because `dst` already has a full input while `src` is an ATS accepting
-        // a second redundant feed, try the reverse direction seamlessly.
-        let mut res = sim.connect_power(src, dst);
+        // direction fails because `dst` already has a full input while `src` accepts another feed,
+        // try the reverse direction seamlessly.
+        let mut res = sim.connect_power_on_circuit(src, dst, slot);
         if res.is_err()
             && both_relay
             && sim.devices[&src].kind == NodeKind::Ats
@@ -2664,7 +3237,12 @@ fn handle_power_click(
             && sim.power_input_link(dst).is_some()
         {
             std::mem::swap(&mut src, &mut dst);
-            res = sim.connect_power(src, dst);
+            slot = if src == node_id {
+                clicked_circuit
+            } else {
+                from_circuit
+            };
+            res = sim.connect_power_on_circuit(src, dst, slot);
         }
 
         match res {
@@ -2672,6 +3250,12 @@ fn handle_power_click(
                 state.select_single_power_link(plid);
                 let sname = sim.devices[&src].name.clone();
                 let dname = sim.devices[&dst].name.clone();
+                let cb_suffix = sim
+                    .power_links
+                    .get(&plid)
+                    .and_then(|pl| pl.source_circuit)
+                    .map(|s| format!(" [CB-{s}]"))
+                    .unwrap_or_default();
                 let ats_feed_count = if sim.devices[&dst].kind == NodeKind::Ats {
                     sim.power_links
                         .values()
@@ -2681,15 +3265,16 @@ fn handle_power_click(
                     0
                 };
                 let msg = if ats_feed_count >= 2 {
-                    format!("⚡ Dual-feed ATS connected: {sname} -> {dname} (A/B Redundant)")
+                    format!("⚡ Dual-feed ATS connected: {sname}{cb_suffix} -> {dname} (A/B Redundant)")
                 } else {
-                    format!("⚡ Power cord plugged: {sname} -> {dname}")
+                    format!("⚡ Power cord plugged: {sname}{cb_suffix} -> {dname}")
                 };
                 state.set_toast(msg, theme::ACCENT_POWER_LIVE, now_secs);
             }
             Err(err) => state.set_toast(err, theme::ACCENT_RED, now_secs),
         }
         state.power_from = None;
+        state.power_from_circuit = None;
     } else {
         if sim.devices[&node_id].kind == NodeKind::Cloud {
             state.set_toast(
@@ -2722,6 +3307,7 @@ fn handle_power_click(
             return;
         }
         state.power_from = Some(node_id);
+        state.power_from_circuit = clicked_circuit;
         state.select_single_node(node_id);
     }
 }
@@ -2833,9 +3419,36 @@ fn find_rack_slot_under_cursor(
 
 fn floor_node_world_size(kind: NodeKind) -> Vec2 {
     match kind {
+        NodeKind::CircuitBreaker => Vec2::new(196.0, 218.0),
         NodeKind::Cloud => Vec2::new(146.0, 90.0),
         _ => Vec2::new(138.0, 90.0),
     }
+}
+
+/// Shared exact screen-space geometry for the 6-pole `CircuitBreaker` electrical load center:
+/// returns `(main_breaker_rect, [cb1..cb6 row rects], [cb1..cb6 right-edge terminal lugs])`.
+fn breaker_panel_layout(rect: Rect, zoom: f32) -> (Rect, [Rect; 6], [Pos2; 6]) {
+    let pad_x = 9.0 * zoom;
+    let main_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + pad_x, rect.top() + 26.0 * zoom),
+        Pos2::new(rect.right() - pad_x, rect.top() + 50.0 * zoom),
+    );
+    let rows_top = rect.top() + 56.0 * zoom;
+    let rows_bottom = rect.bottom() - 21.0 * zoom;
+    let gap = 2.6 * zoom;
+    let row_h = ((rows_bottom - rows_top - gap * 5.0) / 6.0).max(4.0);
+    let mut rows = [Rect::NOTHING; 6];
+    let mut lugs = [Pos2::ZERO; 6];
+    for i in 0..6 {
+        let y0 = rows_top + i as f32 * (row_h + gap);
+        let r = Rect::from_min_max(
+            Pos2::new(rect.left() + pad_x, y0),
+            Pos2::new(rect.right() - pad_x, y0 + row_h),
+        );
+        rows[i] = r;
+        lugs[i] = Pos2::new(rect.right(), r.center().y);
+    }
+    (main_rect, rows, lugs)
 }
 
 fn device_screen_rect(
@@ -2914,10 +3527,11 @@ fn power_socket_screen_pos(
             return Pos2::new(r_rect.left() + 6.0 * zoom, dev_rect.center().y);
         }
     }
-    if matches!(
-        dev.kind,
-        NodeKind::PowerSource | NodeKind::DieselGenerator | NodeKind::CircuitBreaker
-    ) {
+    if dev.kind == NodeKind::CircuitBreaker {
+        // Incoming Mains/Generator feed enters the left side of the Main Breaker
+        let (main_rect, _, _) = breaker_panel_layout(dev_rect, zoom);
+        Pos2::new(dev_rect.left(), main_rect.center().y)
+    } else if matches!(dev.kind, NodeKind::PowerSource | NodeKind::DieselGenerator) {
         Pos2::new(dev_rect.right(), dev_rect.center().y)
     } else {
         Pos2::new(dev_rect.left() + dev_rect.width() * 0.16, dev_rect.bottom())
@@ -3508,15 +4122,24 @@ fn compute_power_cord_path(
     let mount_b = dev_b.and_then(|d| d.rack_mount);
     let lane_off = (lane % 5) as f32 * 5.5 * zoom;
 
-    let power_exit = |nid: NodeId, p: Pos2, mount: Option<sim_core::RackMount>, kind: Option<NodeKind>| -> Pos2 {
+    let power_exit = |nid: NodeId, p: Pos2, mount: Option<sim_core::RackMount>, kind: Option<NodeKind>, is_source: bool| -> Pos2 {
         if let Some(m) = mount {
             if let Some(&r_rect) = rack_rects.get(&m.rack_id) {
                 return Pos2::new(r_rect.left() - (11.0 + lane_off) * zoom, p.y);
             }
         }
+        if kind == Some(NodeKind::CircuitBreaker) {
+            if let Some(&d_rect) = node_rects.get(&nid) {
+                return if is_source {
+                    Pos2::new(d_rect.right() + (10.0 + lane_off) * zoom, p.y)
+                } else {
+                    Pos2::new(d_rect.left() - (10.0 + lane_off) * zoom, p.y)
+                };
+            }
+        }
         if matches!(
             kind,
-            Some(NodeKind::PowerSource | NodeKind::DieselGenerator | NodeKind::CircuitBreaker)
+            Some(NodeKind::PowerSource | NodeKind::DieselGenerator)
         ) {
             if let Some(&d_rect) = node_rects.get(&nid) {
                 return Pos2::new(d_rect.right() + (9.0 + lane_off) * zoom, p.y);
@@ -3528,8 +4151,8 @@ fn compute_power_cord_path(
         p
     };
 
-    let exit_a = power_exit(pl.source_node, pa, mount_a, dev_a.map(|d| d.kind));
-    let exit_b = power_exit(pl.target_node, pb, mount_b, dev_b.map(|d| d.kind));
+    let exit_a = power_exit(pl.source_node, pa, mount_a, dev_a.map(|d| d.kind), true);
+    let exit_b = power_exit(pl.target_node, pb, mount_b, dev_b.map(|d| d.kind), false);
 
     // Same-rack power cords share the rack's dedicated left AC bus straight between sockets
     if let (Some(ma), Some(mb)) = (mount_a, mount_b) {
@@ -5729,6 +6352,406 @@ fn draw_rack_mounted_device(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
+fn draw_breaker_panel_cabinet(
+    painter: &egui::Painter,
+    rect: Rect,
+    sim: &Simulation,
+    dev: &Device,
+    outlets_used: usize,
+    zoom: f32,
+    is_selected: bool,
+    is_hovered: bool,
+    hovered_toggle: Option<Option<u8>>,
+    hovered_lug: Option<u8>,
+    source_lug: Option<u8>,
+    power_alpha: f32,
+) {
+    let is_powered = dev.is_powered();
+    let any_branch_tripped = dev.power.circuits.iter().any(|c| c.tripped);
+    let accent = if dev.power.tripped {
+        theme::ACCENT_RED
+    } else if any_branch_tripped {
+        theme::ACCENT_AMBER
+    } else if is_powered {
+        theme::device_accent_for(dev)
+    } else {
+        Color32::from_rgb(75, 85, 102)
+    };
+
+    // Drop shadow
+    painter.rect_filled(
+        rect.translate(Vec2::new(0.0, 4.0 * zoom)),
+        CornerRadius::same(7),
+        Color32::from_rgba_unmultiplied(0, 0, 0, 105),
+    );
+
+    // Outer NEMA steel enclosure
+    let border_col = if is_selected {
+        Color32::WHITE
+    } else if dev.power.tripped {
+        theme::ACCENT_RED
+    } else if is_hovered {
+        accent
+    } else {
+        Color32::from_rgb(78, 92, 114)
+    };
+    painter.rect(
+        rect,
+        CornerRadius::same(6),
+        Color32::from_rgb(24, 31, 44),
+        Stroke::new(if is_selected { 2.0_f32 } else { 1.3_f32 }, border_col),
+        StrokeKind::Middle,
+    );
+
+    // Top industrial breaker stripe
+    let top_strip = Rect::from_min_max(
+        Pos2::new(rect.left() + 2.0, rect.top() + 1.0),
+        Pos2::new(rect.right() - 2.0, rect.top() + (4.2 * zoom).max(2.5)),
+    );
+    painter.rect_filled(top_strip, CornerRadius::same(2), accent);
+
+    // Header row: Name on left + Panel Status badge on right
+    if zoom >= 0.42 {
+        let header_y = rect.top() + 15.0 * zoom;
+        let left_x = rect.left() + 9.0 * zoom;
+        let right_x = rect.right() - 9.0 * zoom;
+        let (status_txt, status_col) = if dev.power.tripped {
+            ("MAIN TRIP".to_string(), theme::ACCENT_RED)
+        } else if !dev.power.power_switch {
+            ("MAIN OFF".to_string(), theme::TEXT_MUTED)
+        } else if !is_powered {
+            ("NO FEED".to_string(), theme::ACCENT_AMBER)
+        } else if any_branch_tripped {
+            ("TRIPPED!".to_string(), theme::ACCENT_RED)
+        } else {
+            (format!("{}W MAX", dev.power.max_watts), theme::ACCENT_POWER_LIVE)
+        };
+        let badge_w = draw_fitted_text(
+            painter,
+            Pos2::new(right_x, header_y),
+            Align2::RIGHT_CENTER,
+            &status_txt,
+            FontId::monospace((8.2 * zoom).clamp(4.8, 11.0)),
+            status_col,
+            (rect.width() * 0.46).max(16.0),
+        );
+        draw_fitted_text(
+            painter,
+            Pos2::new(left_x, header_y),
+            Align2::LEFT_CENTER,
+            &dev.name,
+            FontId::proportional((11.0 * zoom).clamp(5.2, 15.0)),
+            if is_powered {
+                theme::TEXT_PRIMARY
+            } else {
+                theme::TEXT_MUTED
+            },
+            (right_x - left_x - badge_w - 6.0 * zoom).max(12.0),
+        );
+    }
+
+    let (main_rect, rows, lugs) = breaker_panel_layout(rect, zoom);
+
+    // 1. Main Breaker module (clickable)
+    let main_hot = hovered_toggle == Some(None);
+    let main_bg = if dev.power.tripped {
+        Color32::from_rgba_unmultiplied(239, 68, 68, 42)
+    } else if main_hot {
+        Color32::from_rgb(36, 48, 68)
+    } else {
+        Color32::from_rgb(15, 21, 33)
+    };
+    let main_stroke = if main_hot {
+        theme::ACCENT_CYAN
+    } else if dev.power.tripped {
+        theme::ACCENT_RED
+    } else if is_powered {
+        theme::ACCENT_POWER_LIVE
+    } else {
+        theme::BORDER_SUBTLE
+    };
+    painter.rect(
+        main_rect,
+        CornerRadius::same(4),
+        main_bg,
+        Stroke::new(if main_hot { 1.5_f32 } else { 1.0_f32 }, main_stroke),
+        StrokeKind::Middle,
+    );
+
+    // Subtle live load bar along bottom of Main Breaker
+    if is_powered && dev.power.max_watts > 0 {
+        let frac = (dev.power.current_load_watts as f32 / dev.power.max_watts as f32).clamp(0.0, 1.0);
+        let fill_col = if frac > 0.88 {
+            theme::ACCENT_RED
+        } else if frac > 0.72 {
+            theme::ACCENT_AMBER
+        } else {
+            theme::ACCENT_POWER_LIVE
+        };
+        let bar = Rect::from_min_max(
+            Pos2::new(main_rect.left() + 2.0, main_rect.bottom() - (2.6 * zoom).max(1.5)),
+            Pos2::new(
+                main_rect.left() + 2.0 + ((main_rect.width() - 4.0) * frac).max(0.0),
+                main_rect.bottom() - 1.0,
+            ),
+        );
+        painter.rect_filled(bar, CornerRadius::same(1), fill_col);
+    }
+
+    // Tactile Main Breaker toggle paddle on right side of main_rect
+    let sw_w = (32.0 * zoom).clamp(16.0, 44.0);
+    let sw_h = (main_rect.height() - 6.0 * zoom).max(6.0);
+    let main_sw = Rect::from_min_size(
+        Pos2::new(main_rect.right() - sw_w - 4.0 * zoom, main_rect.center().y - sw_h * 0.5),
+        Vec2::new(sw_w, sw_h),
+    );
+    draw_breaker_toggle_switch(
+        painter,
+        main_sw,
+        dev.power.power_switch,
+        dev.power.tripped,
+        is_powered,
+        zoom,
+    );
+
+    if zoom >= 0.42 {
+        let main_txt = format!("MAIN  {}W", dev.power.current_load_watts);
+        draw_fitted_text(
+            painter,
+            Pos2::new(main_rect.left() + 6.0 * zoom, main_rect.center().y - 0.5 * zoom),
+            Align2::LEFT_CENTER,
+            &main_txt,
+            FontId::monospace((8.8 * zoom).clamp(4.6, 12.0)),
+            if dev.power.tripped {
+                theme::ACCENT_RED
+            } else if is_powered {
+                theme::TEXT_PRIMARY
+            } else {
+                theme::TEXT_MUTED
+            },
+            (main_sw.left() - main_rect.left() - 10.0 * zoom).max(12.0),
+        );
+    }
+
+    // 2. Six individual Branch Circuit Breaker rows (CB-1..CB-6)
+    for idx in 0..6 {
+        let slot = idx as u8 + 1;
+        let row_r = rows[idx];
+        let lug_pos = lugs[idx];
+        let circuit = dev.power.circuits.iter().find(|c| c.slot == slot);
+        let (label, enabled, tripped, load_w, max_w, amps) = match circuit {
+            Some(c) => (
+                c.label.as_str(),
+                c.enabled,
+                c.tripped,
+                c.current_load_watts,
+                c.max_watts,
+                c.amps_approx(),
+            ),
+            None => ("CB", true, false, 0, 1800, 15),
+        };
+
+        let wired_target = sim
+            .power_links
+            .values()
+            .find(|pl| pl.source_node == dev.id && pl.source_circuit == Some(slot))
+            .is_some();
+        let row_hot = hovered_toggle == Some(Some(slot));
+        let row_live = is_powered && enabled && !tripped;
+
+        let row_bg = if tripped {
+            Color32::from_rgba_unmultiplied(239, 68, 68, 38)
+        } else if row_hot {
+            Color32::from_rgb(35, 47, 68)
+        } else if row_live && wired_target {
+            Color32::from_rgb(17, 26, 40)
+        } else {
+            Color32::from_rgb(13, 18, 29)
+        };
+        let row_border = if row_hot {
+            theme::ACCENT_CYAN
+        } else if tripped {
+            theme::ACCENT_RED
+        } else if row_live && wired_target {
+            Color32::from_rgb(56, 76, 102)
+        } else {
+            Color32::from_rgb(34, 44, 62)
+        };
+        painter.rect(
+            row_r,
+            CornerRadius::same(3),
+            row_bg,
+            Stroke::new(if row_hot { 1.3_f32 } else { 0.9_f32 }, row_border),
+            StrokeKind::Middle,
+        );
+
+        // Per-circuit load fill bar along bottom of row
+        if row_live && max_w > 0 && load_w > 0 {
+            let frac = (load_w as f32 / max_w as f32).clamp(0.0, 1.0);
+            let fcol = if frac > 0.85 {
+                theme::ACCENT_AMBER
+            } else {
+                theme::ACCENT_GREEN
+            };
+            let bar = Rect::from_min_max(
+                Pos2::new(row_r.left() + 1.5, row_r.bottom() - (2.0 * zoom).max(1.2)),
+                Pos2::new(
+                    row_r.left() + 1.5 + ((row_r.width() - 3.0) * frac).max(0.0),
+                    row_r.bottom() - 0.5,
+                ),
+            );
+            painter.rect_filled(bar, CornerRadius::same(1), fcol);
+        }
+
+        // Physical branch toggle switch on right side of row
+        let bsw_w = (28.0 * zoom).clamp(14.0, 38.0);
+        let bsw_h = (row_r.height() - 5.0 * zoom).max(5.5);
+        let bsw_r = Rect::from_min_size(
+            Pos2::new(row_r.right() - bsw_w - 3.5 * zoom, row_r.center().y - bsw_h * 0.5),
+            Vec2::new(bsw_w, bsw_h),
+        );
+        draw_breaker_toggle_switch(painter, bsw_r, enabled, tripped, row_live, zoom);
+
+        if zoom >= 0.45 {
+            let load_str = if tripped {
+                "TRIP".to_string()
+            } else if !enabled {
+                "OFF".to_string()
+            } else if wired_target {
+                format!("{load_w}W")
+            } else {
+                format!("{amps}A")
+            };
+            let load_col = if tripped {
+                theme::ACCENT_RED
+            } else if !enabled {
+                theme::TEXT_MUTED
+            } else if wired_target && row_live {
+                theme::ACCENT_POWER_LIVE
+            } else {
+                theme::TEXT_MUTED
+            };
+            let load_w_px = draw_fitted_text(
+                painter,
+                Pos2::new(bsw_r.left() - 4.5 * zoom, row_r.center().y),
+                Align2::RIGHT_CENTER,
+                &load_str,
+                FontId::monospace((7.6 * zoom).clamp(4.4, 10.5)),
+                load_col,
+                (row_r.width() * 0.28).max(10.0),
+            );
+            let name_max_w = (bsw_r.left() - row_r.left() - load_w_px - 11.0 * zoom).max(10.0);
+            draw_fitted_text(
+                painter,
+                Pos2::new(row_r.left() + 5.0 * zoom, row_r.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::monospace((8.2 * zoom).clamp(4.6, 11.2)),
+                if tripped {
+                    theme::ACCENT_RED
+                } else if row_live {
+                    theme::TEXT_PRIMARY
+                } else {
+                    theme::TEXT_MUTED
+                },
+                name_max_w,
+            );
+        }
+
+        // Right-edge per-circuit AC output terminal lug (CB-1..CB-6)
+        if power_alpha > 0.01 {
+            let is_lug_hot = hovered_lug == Some(slot);
+            let is_lug_src = source_lug == Some(slot);
+            let lug_r = (4.2 * zoom).clamp(2.8, 6.2);
+            let lug_col = if tripped {
+                theme::ACCENT_RED
+            } else if !enabled {
+                theme::ACCENT_POWER_DEAD
+            } else if row_live && wired_target {
+                theme::ACCENT_POWER_LIVE
+            } else if row_live {
+                Color32::from_rgb(160, 140, 75)
+            } else {
+                theme::ACCENT_POWER_DEAD
+            };
+            if is_lug_hot || is_lug_src {
+                painter.circle_filled(
+                    lug_pos,
+                    lug_r * 1.9,
+                    Color32::from_rgba_unmultiplied(250, 204, 21, 90),
+                );
+            }
+            painter.circle_filled(
+                lug_pos,
+                lug_r + 1.1,
+                fade_color(theme::BG_CANVAS, power_alpha),
+            );
+            painter.circle_filled(lug_pos, lug_r, fade_color(lug_col, power_alpha));
+            if is_lug_hot || is_lug_src {
+                painter.circle_stroke(lug_pos, lug_r + 1.8, Stroke::new(1.4_f32, Color32::WHITE));
+            }
+        }
+    }
+
+    // Footer status line
+    if zoom >= 0.48 {
+        let foot = format!("{outlets_used}/6 CIRCUITS • CLICK TO FLIP");
+        draw_fitted_text(
+            painter,
+            Pos2::new(rect.center().x, rect.bottom() - 10.5 * zoom),
+            Align2::CENTER_CENTER,
+            &foot,
+            FontId::monospace((7.2 * zoom).clamp(4.2, 9.8)),
+            theme::TEXT_MUTED,
+            (rect.width() - 14.0 * zoom).max(16.0),
+        );
+    }
+}
+
+/// Draw a miniature physical molded-case circuit breaker toggle switch (`ON` / `TRIP` / `OFF`).
+fn draw_breaker_toggle_switch(
+    painter: &egui::Painter,
+    sw: Rect,
+    enabled: bool,
+    tripped: bool,
+    live: bool,
+    zoom: f32,
+) {
+    painter.rect(
+        sw,
+        CornerRadius::same(2),
+        Color32::from_rgb(8, 12, 20),
+        Stroke::new(0.9_f32, Color32::from_rgb(52, 65, 86)),
+        StrokeKind::Middle,
+    );
+    let pad = 1.6 * zoom;
+    let inner = sw.shrink(pad.min(sw.height() * 0.25));
+    let handle_w = (inner.width() * 0.46).max(3.0);
+    let (hx0, handle_col) = if tripped {
+        // Center-tripped orange/red handle!
+        (inner.center().x - handle_w * 0.5, theme::ACCENT_RED)
+    } else if enabled {
+        // Closed ON handle shifted left (toward busbar)
+        (
+            inner.left(),
+            if live {
+                theme::ACCENT_GREEN
+            } else {
+                Color32::from_rgb(65, 115, 85)
+            },
+        )
+    } else {
+        // Open OFF handle shifted right
+        (inner.right() - handle_w, Color32::from_rgb(71, 85, 105))
+    };
+    let handle = Rect::from_min_max(
+        Pos2::new(hx0, inner.top()),
+        Pos2::new(hx0 + handle_w, inner.bottom()),
+    );
+    painter.rect_filled(handle, CornerRadius::same(1), handle_col);
+}
+
 fn draw_floor_device_card(
     painter: &egui::Painter,
     rect: Rect,
@@ -6470,7 +7493,7 @@ fn draw_floor_device_card(
         );
     } else if dev.kind == NodeKind::CoolingUnit && zoom >= 0.55 {
         let (tag, col) = if is_powered {
-            ("❄ 18°C", theme::ACCENT_CYAN)
+            ("COOL 18°C", theme::ACCENT_CYAN)
         } else {
             ("CRAC OFF", theme::ACCENT_RED)
         };
@@ -6613,6 +7636,604 @@ fn draw_floor_device_card(
             );
         }
     }
+}
+
+fn snap_scalar(v: f32, enabled: bool) -> f32 {
+    if enabled {
+        (v / GRID_SNAP_STEP).round() * GRID_SNAP_STEP
+    } else {
+        v
+    }
+}
+
+fn snap_world_pos(p: Pos2, enabled: bool) -> Pos2 {
+    Pos2::new(snap_scalar(p.x, enabled), snap_scalar(p.y, enabled))
+}
+
+fn zone_screen_rect(canvas_rect: Rect, state: &CanvasState, zone: &FloorZone) -> Rect {
+    let center = state.world_to_screen(canvas_rect, Pos2::new(zone.position.x, zone.position.y));
+    let size = Vec2::new(zone.size.x.max(ZONE_MIN_W), zone.size.y.max(ZONE_MIN_H)) * state.zoom;
+    Rect::from_center_size(center, size)
+}
+
+fn zone_header_rect(z_rect: Rect, zoom: f32) -> Rect {
+    let h = (ZONE_HEADER_H * zoom)
+        .clamp(14.0, 34.0)
+        .min(z_rect.height() * 0.45);
+    Rect::from_min_size(z_rect.min, Vec2::new(z_rect.width(), h))
+}
+
+fn zone_resize_handle_rect(z_rect: Rect, zoom: f32) -> Rect {
+    let sz = (18.0 * zoom)
+        .clamp(12.0, 24.0)
+        .min(z_rect.width() * 0.35)
+        .min(z_rect.height() * 0.35);
+    Rect::from_min_max(
+        Pos2::new(z_rect.right() - sz, z_rect.bottom() - sz),
+        z_rect.max,
+    )
+}
+
+fn note_screen_rect(canvas_rect: Rect, state: &CanvasState, note: &StickyNote) -> Rect {
+    let center = state.world_to_screen(canvas_rect, Pos2::new(note.position.x, note.position.y));
+    let size = Vec2::new(NOTE_WORLD_W, NOTE_WORLD_H) * state.zoom;
+    Rect::from_center_size(center, size)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_floor_zone(
+    painter: &egui::Painter,
+    rect: Rect,
+    zone: &FloorZone,
+    zoom: f32,
+    is_selected: bool,
+    is_hovered: bool,
+    is_header_hot: bool,
+    is_resize_hot: bool,
+) {
+    let accent = zone_accent_color(zone.color);
+    let r_px = (9.0 * zoom).clamp(4.0, 12.0) as u8;
+    let rounding = CornerRadius::same(r_px);
+
+    // Subtle outer glow when selected
+    if is_selected {
+        painter.rect_stroke(
+            rect.expand(3.0),
+            CornerRadius::same(r_px.saturating_add(2)),
+            Stroke::new(
+                3.0_f32,
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 55),
+            ),
+            StrokeKind::Middle,
+        );
+    }
+
+    // Translucent tinted body fill
+    let fill_alpha: u8 = if is_selected {
+        32
+    } else if is_hovered {
+        26
+    } else {
+        22
+    };
+    let border_alpha: u8 = if is_selected {
+        235
+    } else if is_hovered {
+        175
+    } else {
+        118
+    };
+    let border_col = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), border_alpha);
+    let border_w: f32 = if is_selected { 2.0_f32 } else { 1.5_f32 };
+
+    painter.rect(
+        rect,
+        rounding,
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), fill_alpha),
+        Stroke::new(border_w, border_col),
+        StrokeKind::Middle,
+    );
+
+    // Solid tinted header strip with bold uppercase title
+    let header_r = zone_header_rect(rect, zoom);
+    let header_alpha: u8 = if is_selected || is_header_hot { 82 } else { 54 };
+    painter.rect_filled(
+        header_r,
+        CornerRadius {
+            nw: r_px,
+            ne: r_px,
+            sw: 0,
+            se: 0,
+        },
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), header_alpha),
+    );
+    painter.line_segment(
+        [header_r.left_bottom(), header_r.right_bottom()],
+        Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 130),
+        ),
+    );
+
+    // Accent dot + bold uppercase zone title
+    let dot_r = (3.2 * zoom).clamp(2.0, 4.5);
+    let dot_x = header_r.left() + (10.0 * zoom).clamp(6.0, 14.0);
+    painter.circle_filled(Pos2::new(dot_x, header_r.center().y), dot_r, accent);
+
+    let title_upper = if zone.title.trim().is_empty() {
+        "FLOOR ZONE".to_string()
+    } else {
+        zone.title.to_uppercase()
+    };
+    let text_left = dot_x + dot_r + (6.0 * zoom).clamp(4.0, 8.0);
+    let max_title_w = (header_r.right() - text_left - 8.0 * zoom).max(0.0);
+    if max_title_w > 12.0 {
+        draw_fitted_text(
+            painter,
+            Pos2::new(text_left, header_r.center().y),
+            Align2::LEFT_CENTER,
+            &title_upper,
+            FontId::monospace((11.0 * zoom).clamp(7.5, 14.0)),
+            Color32::from_rgba_unmultiplied(240, 246, 255, if is_selected { 255 } else { 235 }),
+            max_title_w,
+        );
+    }
+
+    // Bottom-right resize grip triangle when hovered or selected
+    if is_hovered || is_selected || is_resize_hot {
+        let grip = zone_resize_handle_rect(rect, zoom);
+        let pad = (3.0 * zoom).clamp(2.0, 4.0);
+        let br = Pos2::new(grip.right() - pad, grip.bottom() - pad);
+        let tr = Pos2::new(grip.right() - pad, grip.top() + pad);
+        let bl = Pos2::new(grip.left() + pad, grip.bottom() - pad);
+        let grip_col = if is_resize_hot { Color32::WHITE } else { accent };
+        painter.add(egui::Shape::convex_polygon(
+            vec![tr, br, bl],
+            Color32::from_rgba_unmultiplied(
+                grip_col.r(),
+                grip_col.g(),
+                grip_col.b(),
+                if is_resize_hot { 175 } else { 105 },
+            ),
+            Stroke::new(1.0_f32, grip_col),
+        ));
+    }
+}
+
+fn draw_sticky_note(
+    painter: &egui::Painter,
+    rect: Rect,
+    note: &StickyNote,
+    zoom: f32,
+    is_selected: bool,
+    is_hovered: bool,
+) {
+    let accent = zone_accent_color(note.color);
+    let r_px = (7.0 * zoom).clamp(3.0, 10.0) as u8;
+    let rounding = CornerRadius::same(r_px);
+
+    // Drop shadow
+    painter.rect_filled(
+        rect.translate(Vec2::new(0.0, 4.0 * zoom)),
+        rounding,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 115),
+    );
+
+    if is_selected {
+        painter.rect_stroke(
+            rect.expand(3.0),
+            CornerRadius::same(r_px.saturating_add(2)),
+            Stroke::new(
+                3.0_f32,
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 70),
+            ),
+            StrokeKind::Middle,
+        );
+    }
+
+    // Crisp dark note card background
+    let border_col = if is_selected {
+        accent
+    } else if is_hovered {
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 195)
+    } else {
+        theme::BORDER_STRONG
+    };
+    painter.rect(
+        rect,
+        rounding,
+        Color32::from_rgb(20, 28, 43),
+        Stroke::new(if is_selected { 2.0_f32 } else { 1.2_f32 }, border_col),
+        StrokeKind::Middle,
+    );
+
+    // Colored top pin strip
+    let pin_h = (NOTE_PIN_H * zoom).clamp(4.0, 10.0);
+    let pin_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), pin_h));
+    painter.rect_filled(
+        pin_rect,
+        CornerRadius {
+            nw: r_px,
+            ne: r_px,
+            sw: 0,
+            se: 0,
+        },
+        accent,
+    );
+
+    if zoom < 0.38 {
+        return;
+    }
+
+    let pad_x = (8.0 * zoom).clamp(4.0, 12.0);
+    let title_y = pin_rect.bottom() + (10.0 * zoom).clamp(6.0, 14.0);
+    let title_text = if note.title.trim().is_empty() {
+        "Sticky Note"
+    } else {
+        note.title.as_str()
+    };
+    draw_fitted_text(
+        painter,
+        Pos2::new(rect.left() + pad_x, title_y),
+        Align2::LEFT_CENTER,
+        title_text,
+        FontId::proportional((11.5 * zoom).clamp(7.0, 15.0)),
+        theme::TEXT_PRIMARY,
+        (rect.width() - pad_x * 2.0).max(8.0),
+    );
+
+    // Wrapped muted body text clipped inside card
+    if zoom >= 0.48 && !note.body.trim().is_empty() {
+        let body_top = title_y + (9.0 * zoom).clamp(5.0, 13.0);
+        let body_rect = Rect::from_min_max(
+            Pos2::new(rect.left() + pad_x, body_top),
+            Pos2::new(rect.right() - pad_x, rect.bottom() - (6.0 * zoom).clamp(3.0, 9.0)),
+        );
+        if body_rect.width() > 12.0 && body_rect.height() > 8.0 {
+            let clipped = painter.with_clip_rect(body_rect);
+            let galley = clipped.layout(
+                note.body.clone(),
+                FontId::proportional((10.0 * zoom).clamp(6.5, 13.0)),
+                theme::TEXT_SECONDARY,
+                body_rect.width(),
+            );
+            clipped.galley(body_rect.min, galley, theme::TEXT_SECONDARY);
+        }
+    }
+}
+
+fn draw_template_ghost(
+    painter: &egui::Painter,
+    pos: Pos2,
+    tpl: &TemplateRef,
+    zoom: f32,
+) {
+    let size = Vec2::new(220.0, 112.0) * zoom.clamp(0.7, 1.25);
+    let r = Rect::from_center_size(pos, size);
+    painter.rect(
+        r,
+        CornerRadius::same(9),
+        Color32::from_rgba_unmultiplied(167, 139, 250, 34),
+        Stroke::new(2.0_f32, theme::ACCENT_VIOLET),
+        StrokeKind::Middle,
+    );
+    let label = match tpl {
+        TemplateRef::Builtin(id) => match *id {
+            "core_rack" => "Core Network Rack (8U)".to_string(),
+            "branch_closet" => "Branch PoE Closet (6U)".to_string(),
+            "storage_pod" => "Storage & SAN Pod (8U)".to_string(),
+            "ai_gpu_pod" => "8×GPU AI Cluster Pod (10U)".to_string(),
+            "redundant_power" => "Redundant A/B Power Plant".to_string(),
+            other => other.to_string(),
+        },
+        TemplateRef::Custom(path) => path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Custom Template")
+            .to_string(),
+    };
+    draw_fitted_text(
+        painter,
+        Pos2::new(r.center().x, r.center().y - 10.0),
+        Align2::CENTER_CENTER,
+        "Drop Template Here",
+        FontId::monospace(12.0),
+        Color32::WHITE,
+        (r.width() - 16.0).max(20.0),
+    );
+    draw_fitted_text(
+        painter,
+        Pos2::new(r.center().x, r.center().y + 10.0),
+        Align2::CENTER_CENTER,
+        &label,
+        FontId::proportional(11.0),
+        theme::ACCENT_VIOLET,
+        (r.width() - 16.0).max(20.0),
+    );
+}
+
+fn show_minimap_hud(
+    ctx: &egui::Context,
+    canvas_rect: Rect,
+    sim: &Simulation,
+    state: &mut CanvasState,
+    now_secs: f64,
+) {
+    let (outer_w, outer_h, margin_x, margin_y, anchor_x, anchor_y) = if state.show_minimap {
+        (
+            198.0_f32,
+            148.0_f32,
+            6_i8,
+            5_i8,
+            canvas_rect.right() - 208.0,
+            canvas_rect.bottom() - 158.0,
+        )
+    } else {
+        (
+            84.0_f32,
+            26.0_f32,
+            6_i8,
+            2_i8,
+            canvas_rect.right() - 94.0,
+            canvas_rect.bottom() - 36.0,
+        )
+    };
+    let inner_w = outer_w - (margin_x as f32 * 2.0) - 2.0;
+    let inner_h = outer_h - (margin_y as f32 * 2.0) - 2.0;
+
+    let min_x_pos = canvas_rect.left() + 8.0;
+    let max_x_pos = (canvas_rect.right() - outer_w - 8.0).max(min_x_pos);
+    let min_y_pos = canvas_rect.top() + 8.0;
+    let max_y_pos = (canvas_rect.bottom() - outer_h - 8.0).max(min_y_pos);
+    let pos = Pos2::new(
+        anchor_x.clamp(min_x_pos, max_x_pos),
+        anchor_y.clamp(min_y_pos, max_y_pos),
+    );
+
+    egui::Area::new(egui::Id::new("canvas_minimap_hud"))
+        .fixed_pos(pos)
+        .constrain_to(canvas_rect)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(17, 24, 39, 238))
+                .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(margin_x, margin_y))
+                .show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
+                    ui.set_height(inner_h);
+                    ui.set_max_height(inner_h);
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(inner_w, 20.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new("MAP")
+                                    .monospace()
+                                    .strong()
+                                    .size(10.0)
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let toggle_lbl = if state.show_minimap { "–" } else { "+" };
+                                    let tip = if state.show_minimap {
+                                        "Collapse minimap (M)"
+                                    } else {
+                                        "Expand minimap (M)"
+                                    };
+                                    let btn = egui::Button::new(
+                                        RichText::new(toggle_lbl)
+                                            .monospace()
+                                            .strong()
+                                            .size(11.0)
+                                            .color(theme::TEXT_PRIMARY),
+                                    )
+                                    .min_size(Vec2::new(20.0, 18.0));
+                                    if ui.add(btn).on_hover_text(tip).clicked() {
+                                        state.show_minimap = !state.show_minimap;
+                                    }
+                                },
+                            );
+                        },
+                    );
+
+                    if !state.show_minimap {
+                        return;
+                    }
+
+                    let (map_rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(184.0, 112.0), Sense::click_and_drag());
+                    let mp = ui.painter_at(map_rect);
+                    mp.rect(
+                        map_rect,
+                        CornerRadius::same(5),
+                        theme::BG_CANVAS,
+                        Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                        StrokeKind::Middle,
+                    );
+
+                    // Compute world bounding box covering all zones, racks, devices, notes, and current viewport
+                    let view_tl = state.screen_to_world(canvas_rect, canvas_rect.min);
+                    let view_br = state.screen_to_world(canvas_rect, canvas_rect.max);
+                    let mut min_x = view_tl.x.min(view_br.x);
+                    let mut max_x = view_tl.x.max(view_br.x);
+                    let mut min_y = view_tl.y.min(view_br.y);
+                    let mut max_y = view_tl.y.max(view_br.y);
+
+                    for z in sim.zones.values() {
+                        min_x = min_x.min(z.position.x - z.size.x * 0.5);
+                        max_x = max_x.max(z.position.x + z.size.x * 0.5);
+                        min_y = min_y.min(z.position.y - z.size.y * 0.5);
+                        max_y = max_y.max(z.position.y + z.size.y * 0.5);
+                    }
+                    for r in sim.racks.values() {
+                        let hw = RACK_WIDTH * 0.5;
+                        let hh = rack_world_height(r.u_slots) * 0.5;
+                        min_x = min_x.min(r.position.x - hw);
+                        max_x = max_x.max(r.position.x + hw);
+                        min_y = min_y.min(r.position.y - hh);
+                        max_y = max_y.max(r.position.y + hh);
+                    }
+                    for d in sim.devices.values() {
+                        if d.rack_mount.is_none() {
+                            let sz = floor_node_world_size(d.kind) * 0.5;
+                            min_x = min_x.min(d.position.x - sz.x);
+                            max_x = max_x.max(d.position.x + sz.x);
+                            min_y = min_y.min(d.position.y - sz.y);
+                            max_y = max_y.max(d.position.y + sz.y);
+                        }
+                    }
+                    for n in sim.notes.values() {
+                        min_x = min_x.min(n.position.x - NOTE_WORLD_W * 0.5);
+                        max_x = max_x.max(n.position.x + NOTE_WORLD_W * 0.5);
+                        min_y = min_y.min(n.position.y - NOTE_WORLD_H * 0.5);
+                        max_y = max_y.max(n.position.y + NOTE_WORLD_H * 0.5);
+                    }
+
+                    let pad_x = ((max_x - min_x) * 0.10).max(80.0);
+                    let pad_y = ((max_y - min_y) * 0.10).max(80.0);
+                    min_x -= pad_x;
+                    max_x += pad_x;
+                    min_y -= pad_y;
+                    max_y += pad_y;
+
+                    let world_w = (max_x - min_x).max(200.0);
+                    let world_h = (max_y - min_y).max(160.0);
+                    let inner = map_rect.shrink(4.0);
+                    let scale = (inner.width() / world_w).min(inner.height() / world_h);
+                    let world_cx = (min_x + max_x) * 0.5;
+                    let world_cy = (min_y + max_y) * 0.5;
+                    let map_center = inner.center();
+
+                    let to_map = |wx: f32, wy: f32| -> Pos2 {
+                        Pos2::new(
+                            map_center.x + (wx - world_cx) * scale,
+                            map_center.y + (wy - world_cy) * scale,
+                        )
+                    };
+
+                    // 1. Floor Zones
+                    for z in sim.zones.values() {
+                        let c = to_map(z.position.x, z.position.y);
+                        let sz = Vec2::new((z.size.x * scale).max(4.0), (z.size.y * scale).max(4.0));
+                        let zr = Rect::from_center_size(c, sz);
+                        let col = zone_accent_color(z.color);
+                        mp.rect(
+                            zr,
+                            CornerRadius::same(2),
+                            Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 48),
+                            Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 150),
+                            ),
+                            StrokeKind::Middle,
+                        );
+                    }
+
+                    // 2. Racks
+                    for (&rid, r) in &sim.racks {
+                        let c = to_map(r.position.x, r.position.y);
+                        let sz = Vec2::new(
+                            (RACK_WIDTH * scale).max(4.0),
+                            (rack_world_height(r.u_slots) * scale).max(5.0),
+                        );
+                        let rr = Rect::from_center_size(c, sz);
+                        let sel = state.is_rack_selected(rid);
+                        mp.rect(
+                            rr,
+                            CornerRadius::same(1),
+                            Color32::from_rgba_unmultiplied(
+                                148,
+                                163,
+                                184,
+                                if sel { 185 } else { 115 },
+                            ),
+                            Stroke::new(
+                                1.0_f32,
+                                if sel {
+                                    theme::ACCENT_CYAN
+                                } else {
+                                    Color32::from_rgb(176, 192, 214)
+                                },
+                            ),
+                            StrokeKind::Middle,
+                        );
+                    }
+
+                    // 3. Sticky Notes
+                    for n in sim.notes.values() {
+                        let c = to_map(n.position.x, n.position.y);
+                        let sz = Vec2::new(
+                            (NOTE_WORLD_W * scale).max(3.5),
+                            (NOTE_WORLD_H * scale).max(2.5),
+                        );
+                        let col = zone_accent_color(n.color);
+                        mp.rect_filled(
+                            Rect::from_center_size(c, sz),
+                            CornerRadius::same(1),
+                            Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 180),
+                        );
+                    }
+
+                    // 4. Devices (accent dots; pulsing red dot if tripped or unpowered!)
+                    let pulse = ((now_secs * 5.0).sin() * 0.5 + 0.5) as f32;
+                    let mut has_fault_dot = false;
+                    for (&nid, dev) in &sim.devices {
+                        let wp = sim.device_world_pos(nid);
+                        let pt = to_map(wp.x, wp.y);
+                        let has_branch_trip = dev.kind == NodeKind::CircuitBreaker
+                            && dev.power.circuits.iter().any(|c| c.tripped);
+                        let unpowered = !dev.is_powered()
+                            && !dev.kind.is_passive()
+                            && dev.kind != NodeKind::Cloud;
+                        let fault = dev.power.tripped || has_branch_trip || unpowered;
+                        if fault {
+                            has_fault_dot = true;
+                            let halo_r = 3.2 + pulse * 2.4;
+                            let halo_a = ((1.0 - pulse * 0.5) * 145.0) as u8;
+                            mp.circle_filled(
+                                pt,
+                                halo_r,
+                                Color32::from_rgba_unmultiplied(239, 68, 68, halo_a),
+                            );
+                            mp.circle_filled(pt, 2.4, theme::ACCENT_RED);
+                        } else {
+                            let dot_col = theme::device_accent_for(dev);
+                            mp.circle_filled(pt, 2.1, dot_col);
+                        }
+                    }
+                    if has_fault_dot {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(80));
+                    }
+
+                    // 5. Current Camera Viewport Rectangle
+                    let vp_min = to_map(view_tl.x, view_tl.y);
+                    let vp_max = to_map(view_br.x, view_br.y);
+                    let vp_rect = Rect::from_two_pos(vp_min, vp_max).intersect(map_rect);
+                    mp.rect(
+                        vp_rect,
+                        CornerRadius::same(2),
+                        Color32::from_rgba_unmultiplied(56, 189, 248, 22),
+                        Stroke::new(1.5_f32, theme::ACCENT_CYAN),
+                        StrokeKind::Middle,
+                    );
+
+                    // 6. Click or drag inside minimap immediately pans camera
+                    if resp.clicked() || resp.dragged() {
+                        if let Some(p) = resp.interact_pointer_pos() {
+                            let target_wx = world_cx + (p.x - map_center.x) / scale.max(1e-5);
+                            let target_wy = world_cy + (p.y - map_center.y) / scale.max(1e-5);
+                            state.pan = Vec2::new(-target_wx, -target_wy);
+                        }
+                    }
+                });
+        });
 }
 
 fn draw_palette_ghost(
@@ -6784,25 +8405,30 @@ fn draw_canvas_hud(
         }
     };
 
-    let galley = painter.layout_no_wrap(hint, FontId::proportional(11.5), col);
+    let galley = painter.layout_no_wrap(hint, FontId::proportional(10.0), col);
     let hud_rect = Rect::from_min_size(
-        rect.min + Vec2::new(12.0, 10.0),
-        galley.size() + Vec2::new(18.0, 10.0),
+        rect.min + Vec2::new(10.0, 8.0),
+        galley.size() + Vec2::new(14.0, 7.0),
     );
     painter.rect(
         hud_rect,
-        CornerRadius::same(8),
-        Color32::from_rgba_unmultiplied(17, 24, 39, 215),
-        Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+        CornerRadius::same(6),
+        Color32::from_rgba_unmultiplied(15, 22, 36, 172),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(51, 65, 85, 135)),
         StrokeKind::Middle,
     );
-    painter.galley(hud_rect.min + Vec2::new(9.0, 5.0), galley, col);
+    painter.galley(hud_rect.min + Vec2::new(7.0, 3.5), galley, col);
 
     let zoom_txt = format!("{:.0}%", state.zoom * 100.0);
-    let zg = painter.layout_no_wrap(zoom_txt, FontId::monospace(11.0), theme::TEXT_MUTED);
+    let zg = painter.layout_no_wrap(zoom_txt, FontId::monospace(10.5), theme::TEXT_MUTED);
+    let zsize = zg.size() + Vec2::new(14.0, 8.0);
+    let minimap_reserve = if state.show_minimap { 216.0 } else { 102.0 };
     let zrect = Rect::from_min_size(
-        Pos2::new(rect.right() - zg.size().x - 24.0, rect.bottom() - 30.0),
-        zg.size() + Vec2::new(14.0, 8.0),
+        Pos2::new(
+            (rect.right() - minimap_reserve - zsize.x).max(rect.left() + 10.0),
+            (rect.bottom() - zsize.y - 10.0).max(rect.top() + 8.0),
+        ),
+        zsize,
     );
     painter.rect(
         zrect,
@@ -7008,6 +8634,187 @@ pub fn translate_selection_group(
     }
 }
 
+/// Align or evenly distribute multi-selected racks and floor-standing devices.
+pub fn apply_align(sim: &mut Simulation, state: &CanvasState, op: AlignOp) -> bool {
+    apply_align_selection(sim, &state.selected_racks, &state.selected_nodes, op)
+}
+
+/// Align or distribute a given set of racks and floor devices (also used by Inspector).
+pub fn apply_align_selection(
+    sim: &mut Simulation,
+    selected_racks: &BTreeSet<RackId>,
+    selected_nodes: &BTreeSet<NodeId>,
+    op: AlignOp,
+) -> bool {
+    #[derive(Clone, Copy)]
+    enum Target {
+        Rack(RackId),
+        FloorNode(NodeId),
+    }
+
+    struct Entry {
+        target: Target,
+        cx: f32,
+        cy: f32,
+        hw: f32,
+        hh: f32,
+    }
+
+    let mut entries: Vec<Entry> = Vec::new();
+    for &rid in selected_racks {
+        if let Some(r) = sim.rack(rid) {
+            entries.push(Entry {
+                target: Target::Rack(rid),
+                cx: r.position.x,
+                cy: r.position.y,
+                hw: RACK_WIDTH * 0.5,
+                hh: rack_world_height(r.u_slots) * 0.5,
+            });
+        }
+    }
+    for &nid in selected_nodes {
+        if let Some(d) = sim.device(nid) {
+            if d.rack_mount.is_none() {
+                let half = floor_node_world_size(d.kind) * 0.5;
+                entries.push(Entry {
+                    target: Target::FloorNode(nid),
+                    cx: d.position.x,
+                    cy: d.position.y,
+                    hw: half.x,
+                    hh: half.y,
+                });
+            }
+        }
+    }
+
+    if entries.len() < 2 {
+        return false;
+    }
+
+    let mut deltas: Vec<(Target, Vec2)> = Vec::with_capacity(entries.len());
+
+    match op {
+        AlignOp::Left => {
+            let min_left = entries
+                .iter()
+                .map(|e| e.cx - e.hw)
+                .fold(f32::INFINITY, f32::min);
+            for e in &entries {
+                let dx = (min_left + e.hw) - e.cx;
+                deltas.push((e.target, Vec2::new(dx, 0.0)));
+            }
+        }
+        AlignOp::Top => {
+            let min_top = entries
+                .iter()
+                .map(|e| e.cy - e.hh)
+                .fold(f32::INFINITY, f32::min);
+            for e in &entries {
+                let dy = (min_top + e.hh) - e.cy;
+                deltas.push((e.target, Vec2::new(0.0, dy)));
+            }
+        }
+        AlignOp::CenterX => {
+            let min_left = entries
+                .iter()
+                .map(|e| e.cx - e.hw)
+                .fold(f32::INFINITY, f32::min);
+            let max_right = entries
+                .iter()
+                .map(|e| e.cx + e.hw)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let target_cx = (min_left + max_right) * 0.5;
+            for e in &entries {
+                deltas.push((e.target, Vec2::new(target_cx - e.cx, 0.0)));
+            }
+        }
+        AlignOp::CenterY => {
+            let min_top = entries
+                .iter()
+                .map(|e| e.cy - e.hh)
+                .fold(f32::INFINITY, f32::min);
+            let max_bottom = entries
+                .iter()
+                .map(|e| e.cy + e.hh)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let target_cy = (min_top + max_bottom) * 0.5;
+            for e in &entries {
+                deltas.push((e.target, Vec2::new(0.0, target_cy - e.cy)));
+            }
+        }
+        AlignOp::DistributeH => {
+            if entries.len() < 3 {
+                return false;
+            }
+            entries.sort_by(|a, b| a.cx.total_cmp(&b.cx));
+            let first = &entries[0];
+            let last = &entries[entries.len() - 1];
+            let total_w: f32 = entries.iter().map(|e| e.hw * 2.0).sum();
+            let span = (last.cx + last.hw) - (first.cx - first.hw);
+            let total_gap = span - total_w;
+            if total_gap >= 0.0 {
+                let gap = total_gap / (entries.len() - 1) as f32;
+                let mut cursor = first.cx - first.hw;
+                for e in &entries {
+                    let target_cx = cursor + e.hw;
+                    deltas.push((e.target, Vec2::new(target_cx - e.cx, 0.0)));
+                    cursor += e.hw * 2.0 + gap;
+                }
+            } else {
+                let start_cx = first.cx;
+                let step = (last.cx - start_cx) / (entries.len() - 1) as f32;
+                for (i, e) in entries.iter().enumerate() {
+                    let target_cx = start_cx + step * i as f32;
+                    deltas.push((e.target, Vec2::new(target_cx - e.cx, 0.0)));
+                }
+            }
+        }
+        AlignOp::DistributeV => {
+            if entries.len() < 3 {
+                return false;
+            }
+            entries.sort_by(|a, b| a.cy.total_cmp(&b.cy));
+            let first = &entries[0];
+            let last = &entries[entries.len() - 1];
+            let total_h: f32 = entries.iter().map(|e| e.hh * 2.0).sum();
+            let span = (last.cy + last.hh) - (first.cy - first.hh);
+            let total_gap = span - total_h;
+            if total_gap >= 0.0 {
+                let gap = total_gap / (entries.len() - 1) as f32;
+                let mut cursor = first.cy - first.hh;
+                for e in &entries {
+                    let target_cy = cursor + e.hh;
+                    deltas.push((e.target, Vec2::new(0.0, target_cy - e.cy)));
+                    cursor += e.hh * 2.0 + gap;
+                }
+            } else {
+                let start_cy = first.cy;
+                let step = (last.cy - start_cy) / (entries.len() - 1) as f32;
+                for (i, e) in entries.iter().enumerate() {
+                    let target_cy = start_cy + step * i as f32;
+                    deltas.push((e.target, Vec2::new(0.0, target_cy - e.cy)));
+                }
+            }
+        }
+    }
+
+    let mut moved = false;
+    for (target, delta) in deltas {
+        if delta.length_sq() <= 1e-4 {
+            continue;
+        }
+        moved = true;
+        match target {
+            Target::Rack(rid) => translate_selection_group(sim, &[rid], &[], delta),
+            Target::FloorNode(nid) => translate_selection_group(sim, &[], &[nid], delta),
+        }
+    }
+    if moved {
+        sim.recompute_power_grid(false);
+    }
+    moved
+}
+
 /// Determine which racks and devices fall inside a screen-space drag box (`sel_rect`).
 /// Selecting a rack's header, ≥45% of its cabinet, or an empty rack selects the rack itself;
 /// dragging strictly across specific mounted devices inside a rack selects those devices.
@@ -7074,8 +8881,8 @@ fn show_context_menu(
     caps: CanvasCapabilities,
 ) -> Option<CanvasContextAction> {
     let mut chosen: Option<CanvasContextAction> = None;
-    let menu_w = 224.0;
-    let approx_h = 310.0;
+    let menu_w = 232.0;
+    let approx_h = 415.0;
     let pos = Pos2::new(
         menu.screen_pos
             .x
@@ -7123,6 +8930,16 @@ fn show_context_menu(
                         "PATCH CABLE".into()
                     } else if state.selected_power_link.is_some() {
                         "AC POWER CORD".into()
+                    } else if let Some(zid) = state.selected_zone {
+                        sim.zones
+                            .get(&zid)
+                            .map(|z| format!("ZONE: {}", z.title))
+                            .unwrap_or_else(|| "FLOOR ZONE".into())
+                    } else if let Some(nid) = state.selected_note {
+                        sim.notes
+                            .get(&nid)
+                            .map(|n| format!("NOTE: {}", n.title))
+                            .unwrap_or_else(|| "STICKY NOTE".into())
                     } else {
                         "CANVAS".into()
                     };
@@ -7170,6 +8987,65 @@ fn show_context_menu(
                         theme::TEXT_PRIMARY,
                     ) {
                         chosen = Some(CanvasContextAction::Duplicate);
+                    }
+                    if has_copyable
+                        && context_menu_row(
+                            ui,
+                            "Save Selection as Template",
+                            "",
+                            true,
+                            theme::ACCENT_VIOLET,
+                        )
+                    {
+                        chosen = Some(CanvasContextAction::SaveSelectionAsTemplate);
+                    }
+
+                    if state.is_multi_selection() {
+                        ui.separator();
+                        ui.label(
+                            RichText::new("ALIGN...")
+                                .monospace()
+                                .strong()
+                                .size(9.5)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                            for (lbl, op) in [
+                                ("Left", AlignOp::Left),
+                                ("Top", AlignOp::Top),
+                                ("Center X", AlignOp::CenterX),
+                                ("Center Y", AlignOp::CenterY),
+                                ("Dist H", AlignOp::DistributeH),
+                                ("Dist V", AlignOp::DistributeV),
+                            ] {
+                                if ui.small_button(lbl).clicked() {
+                                    chosen = Some(CanvasContextAction::AlignSelection(op));
+                                }
+                            }
+                        });
+                    }
+
+                    ui.separator();
+
+                    let click_w = sim_core::Vec2::new(menu.world_pos.x, menu.world_pos.y);
+                    if context_menu_row(
+                        ui,
+                        "Add Floor Zone Here",
+                        "",
+                        true,
+                        theme::ACCENT_CYAN,
+                    ) {
+                        chosen = Some(CanvasContextAction::AddZoneAt(click_w));
+                    }
+                    if context_menu_row(
+                        ui,
+                        "Add Sticky Note Here",
+                        "",
+                        true,
+                        theme::ACCENT_AMBER,
+                    ) {
+                        chosen = Some(CanvasContextAction::AddNoteAt(click_w));
                     }
 
                     ui.separator();
@@ -7322,4 +9198,92 @@ fn context_menu_row(
     }
 
     enabled && resp.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimap_and_wire_opacity_huds_stay_bounded_inside_canvas() {
+        let ctx = egui::Context::default();
+        theme::apply_dark_theme(&ctx);
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0)));
+        let canvas_rect = Rect::from_min_max(Pos2::new(220.0, 44.0), Pos2::new(1120.0, 860.0));
+        let sim = Simulation::with_starter_topology();
+        let mut state = CanvasState::default();
+        let mut wires = WireOpacity::all_full();
+
+        let minimap_id = egui::Id::new("canvas_minimap_hud");
+        let wire_id = egui::Id::new("wire_opacity_hud");
+
+        // 1. Expanded minimap & expanded wire opacity HUD
+        state.show_minimap = true;
+        wires.expanded = true;
+        for _ in 0..8 {
+            let _ = ctx.run(raw.clone(), |ctx| {
+                show_wire_opacity_hud(ctx, canvas_rect, &mut wires);
+                show_minimap_hud(ctx, canvas_rect, &sim, &mut state, 1.0);
+            });
+        }
+        let mm_exp = ctx
+            .memory(|m| m.area_rect(minimap_id))
+            .expect("expanded minimap rect");
+        assert!(
+            (mm_exp.width() - 198.0).abs() <= 2.0 && (mm_exp.height() - 148.0).abs() <= 2.0,
+            "expanded minimap should be ~198x148, got {:?}",
+            mm_exp
+        );
+        assert!(
+            canvas_rect.contains_rect(mm_exp),
+            "expanded minimap {:?} escaped canvas {:?}",
+            mm_exp,
+            canvas_rect
+        );
+
+        let wo_exp = ctx
+            .memory(|m| m.area_rect(wire_id))
+            .expect("expanded wire opacity rect");
+        assert!(
+            canvas_rect.contains_rect(wo_exp),
+            "expanded wire opacity HUD {:?} escaped canvas {:?}",
+            wo_exp,
+            canvas_rect
+        );
+
+        // 2. Collapsed minimap & collapsed wire opacity HUD
+        state.show_minimap = false;
+        wires.expanded = false;
+        for _ in 0..8 {
+            let _ = ctx.run(raw.clone(), |ctx| {
+                show_wire_opacity_hud(ctx, canvas_rect, &mut wires);
+                show_minimap_hud(ctx, canvas_rect, &sim, &mut state, 2.0);
+            });
+        }
+        let mm_col = ctx
+            .memory(|m| m.area_rect(minimap_id))
+            .expect("collapsed minimap rect");
+        assert!(
+            (mm_col.width() - 84.0).abs() <= 2.0 && (mm_col.height() - 26.0).abs() <= 2.0,
+            "collapsed minimap should be ~84x26, got {:?}",
+            mm_col
+        );
+        assert!(
+            canvas_rect.contains_rect(mm_col),
+            "collapsed minimap {:?} escaped canvas {:?}",
+            mm_col,
+            canvas_rect
+        );
+
+        let wo_col = ctx
+            .memory(|m| m.area_rect(wire_id))
+            .expect("collapsed wire opacity rect");
+        assert!(
+            canvas_rect.contains_rect(wo_col),
+            "collapsed wire opacity HUD {:?} escaped canvas {:?}",
+            wo_col,
+            canvas_rect
+        );
+    }
 }

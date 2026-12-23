@@ -1,3 +1,4 @@
+use crate::templates::{self, TemplateEntry, TemplateRef};
 use crate::theme;
 use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use sim_core::{NodeKind, ServerRole};
@@ -36,10 +37,23 @@ impl PaletteItemKind {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteAction {
     None,
     StartDrag(PaletteItemKind),
     SpawnDefault(PaletteItemKind),
+    SpawnTemplate(TemplateRef),
+    StartDragTemplate(TemplateRef),
+    SaveSelectionAsTemplate,
+    AddFloorZone,
+    AddStickyNote,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PaletteTab {
+    #[default]
+    Devices,
+    Templates,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -94,11 +108,27 @@ impl PaletteFilter {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct PaletteState {
     pub search_query: String,
     pub active_filter: PaletteFilter,
     pub collapsed_categories: HashSet<&'static str>,
+    pub active_tab: PaletteTab,
+    pub custom_templates: Vec<TemplateEntry>,
+    pub templates_dirty: bool,
+}
+
+impl Default for PaletteState {
+    fn default() -> Self {
+        Self {
+            search_query: String::new(),
+            active_filter: PaletteFilter::All,
+            collapsed_categories: HashSet::new(),
+            active_tab: PaletteTab::Devices,
+            custom_templates: Vec::new(),
+            templates_dirty: true,
+        }
+    }
 }
 
 const TAG_NETWORK: u8 = 1 << 0;
@@ -346,7 +376,7 @@ const SECURITY_FIREWALLS: &[PaletteEntry] = &[
     PaletteEntry {
         item: PaletteItemKind::Device(NodeKind::DdosWaf),
         title: "DDoS Scrubber / WAF",
-        subtitle: "wan0→clean0 • ACL 190W",
+        subtitle: "wan0->clean0 • ACL 190W",
         accent: Color32::from_rgb(244, 63, 94),
         pill: PillKind::U2,
         tags: TAG_NETWORK | TAG_SECURITY | TAG_WAN_RF,
@@ -655,7 +685,7 @@ const POE_SOURCING: &[PaletteEntry] = &[
     PaletteEntry {
         item: PaletteItemKind::Device(NodeKind::PoeInjector),
         title: "PoE++ Injector",
-        subtitle: "data0→poe0 • 60W Midspan",
+        subtitle: "data0->poe0 • 60W Midspan",
         accent: Color32::from_rgb(245, 158, 11),
         pill: PillKind::Floor,
         tags: TAG_NETWORK | TAG_POWER | TAG_POE,
@@ -1029,22 +1059,96 @@ pub fn show_palette(ui: &mut egui::Ui, state: &mut PaletteState) -> PaletteActio
 
     let total_count: usize = CATEGORIES.iter().map(|c| c.entries.len()).sum();
 
-    // Header
-    ui.add_space(2.0);
-    ui.label(
-        RichText::new("HARDWARE PALETTE")
-            .size(11.5)
-            .strong()
-            .color(theme::TEXT_SECONDARY),
-    );
-    ui.label(
-        RichText::new("Click to place or drag onto canvas / rack")
-            .size(10.0)
-            .color(theme::TEXT_MUTED),
-    );
+    // Single compact top header row: title on left, [+]/[-] expand/collapse on right
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(
+            RichText::new("HARDWARE PALETTE")
+                .size(11.0)
+                .strong()
+                .color(theme::TEXT_SECONDARY),
+        )
+        .on_hover_text("Click to place or drag onto canvas / rack");
+
+        if state.active_tab == PaletteTab::Devices {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                if ui
+                    .add_sized(
+                        [20.0, 18.0],
+                        egui::Button::new(
+                            RichText::new("-")
+                                .monospace()
+                                .strong()
+                                .size(11.0)
+                                .color(theme::TEXT_SECONDARY),
+                        )
+                        .fill(theme::BG_CARD)
+                        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(4)),
+                    )
+                    .on_hover_text("Collapse all categories")
+                    .clicked()
+                {
+                    for cat in CATEGORIES {
+                        state.collapsed_categories.insert(cat.id);
+                    }
+                }
+                if ui
+                    .add_sized(
+                        [20.0, 18.0],
+                        egui::Button::new(
+                            RichText::new("+")
+                                .monospace()
+                                .strong()
+                                .size(11.0)
+                                .color(theme::TEXT_SECONDARY),
+                        )
+                        .fill(theme::BG_CARD)
+                        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(4)),
+                    )
+                    .on_hover_text("Expand all categories")
+                    .clicked()
+                {
+                    state.collapsed_categories.clear();
+                }
+            });
+        }
+    });
+    ui.add_space(4.0);
+
+    // Segmented Tab Bar: Hardware (75) | Templates
+    render_palette_tab_bar(ui, state, total_count);
     ui.add_space(5.0);
 
-    // Live Search Bar with inline clear button
+    if state.active_tab == PaletteTab::Templates {
+        render_templates_tab(ui, state, &mut action);
+        return action;
+    }
+
+    // Pre-count matches so live count badge in search bar stays immediate when filtering
+    let (pre_shown_count, pre_is_filtering) = {
+        let q = state.search_query.trim().to_ascii_lowercase();
+        let toks: Vec<&str> = q.split_ascii_whitespace().collect();
+        let active_filter = state.active_filter;
+        let filtering = !toks.is_empty() || active_filter != PaletteFilter::All;
+        let mut count = 0usize;
+        if filtering {
+            for cat in CATEGORIES {
+                for e in cat.entries {
+                    if e.matches_filter(active_filter) && e.matches_query(cat.heading, &toks) {
+                        count += 1;
+                    }
+                }
+            }
+        } else {
+            count = total_count;
+        }
+        (count, filtering)
+    };
+
+    // Live Search Bar with inline match count (only when filtering) + inline × clear button
     let search_frame = egui::Frame::new()
         .fill(theme::BG_INPUT)
         .stroke(Stroke::new(
@@ -1055,24 +1159,30 @@ pub fn show_palette(ui: &mut egui::Ui, state: &mut PaletteState) -> PaletteActio
                 theme::BORDER_SUBTLE
             },
         ))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(6, 4));
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(egui::Margin::symmetric(6, 3));
 
     search_frame.show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
+            let count_txt = if pre_is_filtering {
+                Some(format!("{pre_shown_count}/{total_count}"))
+            } else {
+                None
+            };
+            let count_w = if count_txt.is_some() { 38.0 } else { 0.0 };
             let clear_w = if state.search_query.is_empty() {
                 0.0
             } else {
-                20.0
+                18.0
             };
-            let edit_w = (ui.available_width() - clear_w).max(60.0);
+            let edit_w = (ui.available_width() - count_w - clear_w - 4.0).max(60.0);
             let search_resp = ui.add_sized(
                 [edit_w, 18.0],
                 egui::TextEdit::singleline(&mut state.search_query)
                     .frame(false)
                     .hint_text(
-                        RichText::new("Search hardware, 1U, fiber, PoE...")
+                        RichText::new(format!("Search {total_count} items..."))
                             .size(11.0)
                             .color(theme::TEXT_PLACEHOLDER),
                     ),
@@ -1081,10 +1191,18 @@ pub fn show_palette(ui: &mut egui::Ui, state: &mut PaletteState) -> PaletteActio
                 state.search_query.clear();
                 search_resp.surrender_focus();
             }
+            if let Some(badge) = count_txt {
+                ui.label(
+                    RichText::new(badge)
+                        .monospace()
+                        .size(9.5)
+                        .color(theme::ACCENT_CYAN),
+                );
+            }
             if !state.search_query.is_empty() {
                 let clear_btn = ui
                     .add_sized(
-                        [18.0, 18.0],
+                        [16.0, 18.0],
                         egui::Button::new(
                             RichText::new("×")
                                 .size(13.0)
@@ -1101,39 +1219,49 @@ pub fn show_palette(ui: &mut egui::Ui, state: &mut PaletteState) -> PaletteActio
         });
     });
 
-    ui.add_space(5.0);
+    ui.add_space(4.0);
 
-    // Quick Filter Chips
+    // Subtle, calm Filter Chips
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
         for chip in PaletteFilter::ALL {
             let selected = state.active_filter == chip;
             let accent = chip.accent();
             let fill = if selected {
-                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 42)
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 44)
             } else {
                 theme::BG_CARD
             };
             let stroke = if selected {
-                Stroke::new(1.1_f32, accent)
+                Stroke::new(1.0_f32, accent)
             } else {
                 Stroke::new(1.0_f32, theme::BORDER_SUBTLE)
             };
             let text_col = if selected {
-                accent
+                Color32::WHITE
             } else {
                 theme::TEXT_SECONDARY
             };
-            let btn = egui::Button::new(RichText::new(chip.label()).size(10.0).strong().color(text_col))
-                .fill(fill)
-                .stroke(stroke)
-                .corner_radius(CornerRadius::same(10))
-                .min_size(Vec2::new(0.0, 20.0));
+            let btn = egui::Button::new(
+                RichText::new(chip.label())
+                    .size(10.0)
+                    .strong()
+                    .color(text_col),
+            )
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(4))
+            .min_size(Vec2::new(0.0, 19.0));
             if ui.add(btn).clicked() {
                 state.active_filter = chip;
             }
         }
     });
+
+    ui.add_space(4.0);
+
+    // Sleek dark-card Zone / Note quick actions
+    render_annotation_quick_row(ui, &mut action);
 
     // Compute filtered matches across all categories
     let query_lower = state.search_query.trim().to_ascii_lowercase();
@@ -1142,7 +1270,6 @@ pub fn show_palette(ui: &mut egui::Ui, state: &mut PaletteState) -> PaletteActio
 
     let mut matched_groups: Vec<(&PaletteCategory, Vec<&PaletteEntry>)> =
         Vec::with_capacity(CATEGORIES.len());
-    let mut shown_count = 0usize;
 
     for cat in CATEGORIES {
         let mut items: Vec<&PaletteEntry> = Vec::new();
@@ -1154,72 +1281,13 @@ pub fn show_palette(ui: &mut egui::Ui, state: &mut PaletteState) -> PaletteActio
             }
         }
         if !items.is_empty() {
-            shown_count += items.len();
             matched_groups.push((cat, items));
         }
     }
 
-    ui.add_space(5.0);
-
-    // Count badge + Expand / Collapse controls
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let badge_color = if is_filtering {
-            theme::ACCENT_CYAN
-        } else {
-            theme::TEXT_MUTED
-        };
-        ui.label(
-            RichText::new(format!("Showing {shown_count} / {total_count}"))
-                .size(10.0)
-                .strong()
-                .color(badge_color),
-        );
-
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new("Collapse")
-                            .size(9.5)
-                            .color(theme::TEXT_SECONDARY),
-                    )
-                    .fill(theme::BG_CARD)
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(4))
-                    .min_size(Vec2::new(0.0, 18.0)),
-                )
-                .on_hover_text("Collapse all categories")
-                .clicked()
-            {
-                for cat in CATEGORIES {
-                    state.collapsed_categories.insert(cat.id);
-                }
-            }
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new("Expand")
-                            .size(9.5)
-                            .color(theme::TEXT_SECONDARY),
-                    )
-                    .fill(theme::BG_CARD)
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(4))
-                    .min_size(Vec2::new(0.0, 18.0)),
-                )
-                .on_hover_text("Expand all categories")
-                .clicked()
-            {
-                state.collapsed_categories.clear();
-            }
-        });
-    });
-
     ui.add_space(4.0);
     ui.separator();
-    ui.add_space(4.0);
+    ui.add_space(3.0);
 
     egui::ScrollArea::vertical()
         .id_salt("hardware_palette_scroll")
@@ -1298,6 +1366,598 @@ pub fn show_palette(ui: &mut egui::Ui, state: &mut PaletteState) -> PaletteActio
     action
 }
 
+fn render_palette_tab_bar(ui: &mut egui::Ui, state: &mut PaletteState, total_count: usize) {
+    let frame = egui::Frame::new()
+        .fill(theme::BG_INPUT)
+        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::same(2));
+
+    frame.show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let tab_w = ((ui.available_width() - 3.0) * 0.5).max(70.0);
+
+            let tabs = [
+                (
+                    PaletteTab::Devices,
+                    format!("Hardware ({total_count})"),
+                    theme::ACCENT_CYAN,
+                ),
+                (PaletteTab::Templates, "Templates".into(), theme::ACCENT_VIOLET),
+            ];
+
+            for (tab, label, accent) in tabs {
+                let selected = state.active_tab == tab;
+                let fill = if selected {
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 48)
+                } else {
+                    Color32::TRANSPARENT
+                };
+                let stroke = if selected {
+                    Stroke::new(1.0_f32, accent)
+                } else {
+                    Stroke::NONE
+                };
+                let text_col = if selected {
+                    Color32::WHITE
+                } else {
+                    theme::TEXT_SECONDARY
+                };
+                let btn = egui::Button::new(
+                    RichText::new(label).size(10.5).strong().color(text_col),
+                )
+                .fill(fill)
+                .stroke(stroke)
+                .corner_radius(CornerRadius::same(4));
+                if ui.add_sized([tab_w, 22.0], btn).clicked() {
+                    state.active_tab = tab;
+                    if tab == PaletteTab::Templates {
+                        state.templates_dirty = true;
+                    }
+                }
+            }
+        });
+    });
+}
+
+fn render_annotation_quick_row(ui: &mut egui::Ui, action: &mut PaletteAction) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        let btn_w = ((ui.available_width() - 5.0) * 0.5).max(60.0);
+
+        let mut zone_job = egui::text::LayoutJob::default();
+        zone_job.append(
+            "• ",
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::proportional(12.5),
+                color: theme::ACCENT_TEAL,
+                ..Default::default()
+            },
+        );
+        zone_job.append(
+            "Zone",
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::proportional(10.5),
+                color: theme::TEXT_PRIMARY,
+                ..Default::default()
+            },
+        );
+        let zone_btn = egui::Button::new(zone_job)
+            .fill(theme::BG_CARD)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(5));
+        if ui
+            .add_sized([btn_w, 22.0], zone_btn)
+            .on_hover_text("Add a colored Floor Zone region to group racks & areas")
+            .clicked()
+        {
+            *action = PaletteAction::AddFloorZone;
+        }
+
+        let mut note_job = egui::text::LayoutJob::default();
+        note_job.append(
+            "• ",
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::proportional(12.5),
+                color: theme::ACCENT_AMBER,
+                ..Default::default()
+            },
+        );
+        note_job.append(
+            "Note",
+            0.0,
+            egui::TextFormat {
+                font_id: egui::FontId::proportional(10.5),
+                color: theme::TEXT_PRIMARY,
+                ..Default::default()
+            },
+        );
+        let note_btn = egui::Button::new(note_job)
+            .fill(theme::BG_CARD)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(5));
+        if ui
+            .add_sized([btn_w, 22.0], note_btn)
+            .on_hover_text("Add a Sticky Note annotation onto the canvas")
+            .clicked()
+        {
+            *action = PaletteAction::AddStickyNote;
+        }
+    });
+}
+
+fn render_templates_tab(
+    ui: &mut egui::Ui,
+    state: &mut PaletteState,
+    action: &mut PaletteAction,
+) {
+    if state.templates_dirty {
+        state.custom_templates = templates::list_custom_templates();
+        state.templates_dirty = false;
+    }
+
+    // Top CTA: Save Selection as Template
+    let save_btn = egui::Button::new(
+        RichText::new("+ Save Selection as Template")
+            .size(11.0)
+            .strong()
+            .color(theme::ACCENT_CYAN),
+    )
+    .fill(Color32::from_rgba_unmultiplied(56, 189, 248, 28))
+    .stroke(Stroke::new(1.1_f32, theme::ACCENT_CYAN))
+    .corner_radius(CornerRadius::same(6));
+    if ui
+        .add_sized([ui.available_width(), 28.0], save_btn)
+        .on_hover_text("Save currently selected racks, devices & cables as a reusable template")
+        .clicked()
+    {
+        *action = PaletteAction::SaveSelectionAsTemplate;
+    }
+
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(4.0);
+
+    let builtins = templates::builtin_templates();
+    let mut delete_target: Option<std::path::PathBuf> = None;
+
+    egui::ScrollArea::vertical()
+        .id_salt("templates_palette_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            // Section 1: Built-in Prefabs
+            render_template_section_header(
+                ui,
+                &format!("BUILT-IN PREFABS ({})", builtins.len()),
+                false,
+            );
+            ui.add_space(4.0);
+            for entry in &builtins {
+                render_template_card(ui, entry, action, &mut delete_target);
+                ui.add_space(4.0);
+            }
+
+            ui.add_space(6.0);
+
+            // Section 2: User-Saved Custom Templates
+            let refresh_clicked = render_template_section_header(
+                ui,
+                &format!("MY TEMPLATES ({})", state.custom_templates.len()),
+                true,
+            );
+            if refresh_clicked {
+                state.templates_dirty = true;
+            }
+            ui.add_space(4.0);
+
+            if state.custom_templates.is_empty() {
+                egui::Frame::new()
+                    .fill(theme::BG_INPUT)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(10.0)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("No custom templates yet")
+                                .size(11.0)
+                                .strong()
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(
+                                "Select racks or devices on the canvas and click '+ Save Selection as Template' to save reusable prefabs.",
+                            )
+                            .size(9.8)
+                            .color(theme::TEXT_MUTED),
+                        );
+                    });
+            } else {
+                for entry in &state.custom_templates {
+                    render_template_card(ui, entry, action, &mut delete_target);
+                    ui.add_space(4.0);
+                }
+            }
+        });
+
+    if let Some(path) = delete_target {
+        if templates::delete_custom_template(&path).is_ok() {
+            state.templates_dirty = true;
+        }
+    }
+}
+
+fn render_template_section_header(ui: &mut egui::Ui, heading: &str, show_refresh: bool) -> bool {
+    let mut refresh = false;
+    let desired = Vec2::new(ui.available_width(), 22.0);
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+
+    let p = ui.painter();
+    p.rect(
+        rect,
+        CornerRadius::same(4),
+        Color32::from_rgb(20, 29, 46),
+        Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+        egui::StrokeKind::Middle,
+    );
+
+    let right_reserve = if show_refresh { 24.0 } else { 6.0 };
+    let text_max_w = (rect.width() - right_reserve - 8.0).max(20.0);
+    let galley = egui::WidgetText::from(
+        RichText::new(heading)
+            .size(10.0)
+            .strong()
+            .color(theme::TEXT_SECONDARY),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        text_max_w,
+        egui::TextStyle::Body,
+    );
+    p.galley(
+        Pos2::new(rect.left() + 7.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        theme::TEXT_SECONDARY,
+    );
+
+    if show_refresh {
+        let btn_rect = Rect::from_min_size(
+            Pos2::new(rect.right() - 21.0, rect.top() + 2.0),
+            Vec2::new(18.0, 18.0),
+        );
+        let btn_resp = ui
+            .interact(btn_rect, ui.id().with(("tpl_refresh", heading)), Sense::click())
+            .on_hover_text("Rescan Templates folder");
+        if btn_resp.hovered() {
+            p.rect_filled(btn_rect, CornerRadius::same(3), theme::BG_CARD_HOVER);
+        }
+        // Painted vector refresh icon (zero tofu)
+        let icon_col = if btn_resp.hovered() {
+            theme::ACCENT_CYAN
+        } else {
+            theme::TEXT_MUTED
+        };
+        let c = btn_rect.center();
+        let rad = 4.6_f32;
+        let mut arc_pts = Vec::with_capacity(11);
+        for step in 0..=10 {
+            let a = -0.3_f32 + (step as f32 / 10.0) * (std::f32::consts::TAU * 0.78);
+            arc_pts.push(c + Vec2::new(a.cos() * rad, a.sin() * rad));
+        }
+        p.add(egui::Shape::line(arc_pts, Stroke::new(1.3_f32, icon_col)));
+        let tip = c + Vec2::new((-0.3_f32).cos() * rad, (-0.3_f32).sin() * rad);
+        p.line_segment([tip, tip + Vec2::new(-3.2, -0.8)], Stroke::new(1.3_f32, icon_col));
+        p.line_segment([tip, tip + Vec2::new(-0.4, -3.2)], Stroke::new(1.3_f32, icon_col));
+        if btn_resp.clicked() {
+            refresh = true;
+        }
+    }
+
+    refresh
+}
+
+fn template_accent(entry: &TemplateEntry) -> Color32 {
+    match &entry.id {
+        TemplateRef::Builtin("core_rack") => theme::ACCENT_CYAN,
+        TemplateRef::Builtin("branch_closet") => theme::ACCENT_EMERALD,
+        TemplateRef::Builtin("storage_pod") => Color32::from_rgb(251, 146, 60),
+        TemplateRef::Builtin("ai_gpu_pod") => Color32::from_rgb(163, 230, 53),
+        TemplateRef::Builtin("redundant_power") => theme::ACCENT_POWER_LIVE,
+        TemplateRef::Builtin(_) => theme::ACCENT_VIOLET,
+        TemplateRef::Custom(_) => theme::ACCENT_INDIGO,
+    }
+}
+
+fn render_template_card(
+    ui: &mut egui::Ui,
+    entry: &TemplateEntry,
+    action: &mut PaletteAction,
+    delete_target: &mut Option<std::path::PathBuf>,
+) {
+    let accent = template_accent(entry);
+    let desired = Vec2::new(ui.available_width(), 48.0);
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+
+    // Split non-overlapping hit targets so clicking the subtle `×` delete button never spawns the template
+    let delete_w = if entry.is_custom { 22.0 } else { 0.0 };
+    let body_rect = Rect::from_min_max(rect.min, Pos2::new(rect.right() - delete_w, rect.bottom()));
+    let delete_rect = if entry.is_custom {
+        Some(Rect::from_min_size(
+            Pos2::new(rect.right() - 21.0, rect.top() + 5.0),
+            Vec2::new(17.0, 17.0),
+        ))
+    } else {
+        None
+    };
+
+    let card_id = ui.id().with(("tpl_card", &entry.name, entry.is_custom));
+    let response = ui.interact(body_rect, card_id, Sense::click_and_drag());
+
+    let delete_resp = delete_rect.map(|dr| {
+        ui.interact(
+            dr,
+            ui.id().with(("tpl_del", &entry.name)),
+            Sense::click(),
+        )
+        .on_hover_text("Delete custom template")
+    });
+
+    let hovered = response.hovered() || response.dragged();
+    let bg = if hovered {
+        theme::BG_CARD_HOVER
+    } else {
+        theme::BG_CARD
+    };
+    let border = if hovered {
+        Stroke::new(1.2_f32, accent)
+    } else {
+        Stroke::new(1.0_f32, theme::BORDER_SUBTLE)
+    };
+
+    let p = ui.painter();
+    p.rect(
+        rect,
+        CornerRadius::same(7),
+        bg,
+        border,
+        egui::StrokeKind::Middle,
+    );
+
+    // Left accent strip
+    let strip = Rect::from_min_size(
+        Pos2::new(rect.left() + 1.0, rect.top() + 5.0),
+        Vec2::new(3.5, rect.height() - 10.0),
+    );
+    p.rect_filled(strip, CornerRadius::same(2), accent);
+
+    // Mini vector prefab icon
+    let icon_center = Pos2::new(rect.left() + 21.5, rect.center().y);
+    draw_mini_template_icon(p, icon_center, &entry.id, accent);
+
+    // Optional subtle `×` delete button on top-right for custom templates
+    if let (Some(dr), Some(dresp)) = (delete_rect, &delete_resp) {
+        if dresp.hovered() {
+            p.rect_filled(
+                dr,
+                CornerRadius::same(4),
+                Color32::from_rgba_unmultiplied(239, 68, 68, 42),
+            );
+        }
+        let x_col = if dresp.hovered() {
+            theme::ACCENT_RED
+        } else {
+            theme::TEXT_MUTED
+        };
+        let x_galley = egui::WidgetText::from(RichText::new("×").size(12.5).strong().color(x_col))
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::TextStyle::Body,
+            );
+        p.galley(
+            Pos2::new(
+                dr.center().x - x_galley.size().x * 0.5,
+                dr.center().y - x_galley.size().y * 0.5,
+            ),
+            x_galley,
+            x_col,
+        );
+    }
+
+    // Right-aligned badge pill
+    let badge_galley = egui::WidgetText::from(
+        RichText::new(&entry.badge)
+            .size(8.8)
+            .strong()
+            .monospace()
+            .color(accent),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Monospace,
+    );
+    let badge_w = badge_galley.size().x + 8.0;
+    let badge_h = 15.0;
+    let badge_right = if entry.is_custom {
+        rect.right() - 24.0
+    } else {
+        rect.right() - 6.0
+    };
+    let badge_rect = Rect::from_min_size(
+        Pos2::new(badge_right - badge_w, rect.top() + 6.0),
+        Vec2::new(badge_w, badge_h),
+    );
+    p.rect(
+        badge_rect,
+        CornerRadius::same(4),
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 26),
+        Stroke::new(
+            0.9_f32,
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 125),
+        ),
+        egui::StrokeKind::Middle,
+    );
+    p.galley(
+        Pos2::new(
+            badge_rect.center().x - badge_galley.size().x * 0.5,
+            badge_rect.center().y - badge_galley.size().y * 0.5,
+        ),
+        badge_galley,
+        accent,
+    );
+
+    // Truncated Title
+    let text_left = rect.left() + 39.0;
+    let title_max_w = (badge_rect.left() - text_left - 5.0).max(24.0);
+    let title_galley = egui::WidgetText::from(
+        RichText::new(&entry.name)
+            .size(11.3)
+            .strong()
+            .color(theme::TEXT_PRIMARY),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        title_max_w,
+        egui::TextStyle::Body,
+    );
+    p.galley(
+        Pos2::new(text_left, rect.top() + 14.0 - title_galley.size().y * 0.5),
+        title_galley,
+        theme::TEXT_PRIMARY,
+    );
+
+    // Truncated Subtitle
+    let sub_max_w = (rect.right() - text_left - 7.0).max(24.0);
+    let sub_galley = egui::WidgetText::from(
+        RichText::new(&entry.subtitle)
+            .size(9.6)
+            .color(theme::TEXT_MUTED),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        sub_max_w,
+        egui::TextStyle::Body,
+    );
+    p.galley(
+        Pos2::new(text_left, rect.top() + 33.0 - sub_galley.size().y * 0.5),
+        sub_galley,
+        theme::TEXT_MUTED,
+    );
+
+    let hover_tip = format!(
+        "{}\n{}\nClick to stamp or drag onto canvas",
+        entry.name, entry.subtitle
+    );
+    let response = response.on_hover_text(hover_tip);
+
+    if let Some(dresp) = delete_resp {
+        if dresp.clicked() {
+            if let TemplateRef::Custom(path) = &entry.id {
+                *delete_target = Some(path.clone());
+            }
+            return;
+        }
+    }
+
+    if response.drag_started() {
+        *action = PaletteAction::StartDragTemplate(entry.id.clone());
+    } else if response.clicked() {
+        *action = PaletteAction::SpawnTemplate(entry.id.clone());
+    }
+}
+
+fn draw_mini_template_icon(painter: &egui::Painter, c: Pos2, id: &TemplateRef, accent: Color32) {
+    let s = Stroke::new(1.4_f32, accent);
+    let thin = Stroke::new(1.0_f32, accent);
+    match id {
+        TemplateRef::Builtin("core_rack") => {
+            draw_mini_rack_icon(painter, c, accent);
+            painter.circle_filled(c + Vec2::new(5.5, -7.5), 2.0, theme::ACCENT_YELLOW);
+        }
+        TemplateRef::Builtin("branch_closet") => {
+            let rack = Rect::from_center_size(c + Vec2::new(-4.5, 0.0), Vec2::new(11.0, 20.0));
+            painter.rect_stroke(rack, CornerRadius::same(2), s, egui::StrokeKind::Middle);
+            for dy in [-5.0, 0.0, 5.0] {
+                painter.line_segment(
+                    [c + Vec2::new(-7.5, dy), c + Vec2::new(-1.5, dy)],
+                    thin,
+                );
+            }
+            // Mini PoE AP + Cam dots to the right
+            painter.circle_filled(c + Vec2::new(6.5, -4.5), 2.4, theme::ACCENT_CYAN);
+            painter.circle_filled(c + Vec2::new(6.5, 4.5), 2.4, theme::ACCENT_ROSE);
+            painter.line_segment([c + Vec2::new(1.0, -4.5), c + Vec2::new(4.2, -4.5)], thin);
+            painter.line_segment([c + Vec2::new(1.0, 4.5), c + Vec2::new(4.2, 4.5)], thin);
+        }
+        TemplateRef::Builtin("storage_pod") => {
+            let r = Rect::from_center_size(c, Vec2::new(18.0, 22.0));
+            painter.rect_stroke(r, CornerRadius::same(2), s, egui::StrokeKind::Middle);
+            for dy in [-6.0, -1.5, 3.0, 7.5] {
+                let bay = Rect::from_center_size(c + Vec2::new(0.0, dy), Vec2::new(13.0, 2.5));
+                painter.rect_filled(
+                    bay,
+                    CornerRadius::same(1),
+                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 150),
+                );
+            }
+        }
+        TemplateRef::Builtin("ai_gpu_pod") => {
+            let r = Rect::from_center_size(c, Vec2::new(18.0, 22.0));
+            painter.rect_stroke(r, CornerRadius::same(2), s, egui::StrokeKind::Middle);
+            for dy in [-5.5, 0.0, 5.5] {
+                for dx in [-4.5, 0.0, 4.5] {
+                    painter.rect_filled(
+                        Rect::from_center_size(c + Vec2::new(dx, dy), Vec2::new(2.8, 3.5)),
+                        CornerRadius::same(1),
+                        accent,
+                    );
+                }
+            }
+        }
+        TemplateRef::Builtin("redundant_power") => {
+            // Dual A/B lightning bolt feed into rack
+            let bolt = Stroke::new(1.5_f32, accent);
+            painter.line_segment([c + Vec2::new(1.0, -9.0), c + Vec2::new(-4.5, 0.5)], bolt);
+            painter.line_segment([c + Vec2::new(-4.5, 0.5), c + Vec2::new(2.5, 0.5)], bolt);
+            painter.line_segment([c + Vec2::new(2.5, 0.5), c + Vec2::new(-2.0, 9.0)], bolt);
+            painter.circle_filled(c + Vec2::new(6.5, -5.0), 2.0, theme::ACCENT_GREEN);
+            painter.circle_filled(c + Vec2::new(6.5, 5.0), 2.0, theme::ACCENT_AMBER);
+        }
+        TemplateRef::Builtin(_) | TemplateRef::Custom(_) => {
+            // Layered prefab blueprint cards
+            let back = Rect::from_center_size(c + Vec2::new(2.0, -2.0), Vec2::new(15.0, 15.0));
+            let front = Rect::from_center_size(c + Vec2::new(-2.0, 2.0), Vec2::new(15.0, 15.0));
+            painter.rect_stroke(back, CornerRadius::same(2), thin, egui::StrokeKind::Middle);
+            painter.rect(
+                front,
+                CornerRadius::same(2),
+                theme::BG_PANEL,
+                s,
+                egui::StrokeKind::Middle,
+            );
+            painter.circle_filled(front.center() + Vec2::new(-3.0, 0.0), 1.6, accent);
+            painter.circle_filled(front.center() + Vec2::new(3.0, 0.0), 1.6, theme::ACCENT_CYAN);
+            painter.line_segment(
+                [
+                    front.center() + Vec2::new(-1.2, 0.0),
+                    front.center() + Vec2::new(1.2, 0.0),
+                ],
+                thin,
+            );
+        }
+    }
+}
+
 fn render_category_header(
     ui: &mut egui::Ui,
     heading: &str,
@@ -1320,30 +1980,43 @@ fn render_category_header(
         egui::StrokeKind::Middle,
     );
 
-    let arrow = if is_collapsed { "▸" } else { "▾" };
-    let label_txt = format!("{arrow} {heading} ({count})");
-    let text_max_w = (rect.width() - 12.0).max(20.0);
-    let galley = egui::WidgetText::from(
-        RichText::new(label_txt)
-            .size(10.2)
-            .strong()
-            .color(if response.hovered() {
-                theme::TEXT_PRIMARY
-            } else {
-                theme::TEXT_SECONDARY
-            }),
-    )
-    .into_galley(
-        ui,
-        Some(egui::TextWrapMode::Truncate),
-        text_max_w,
-        egui::TextStyle::Body,
-    );
+    let fg = if response.hovered() {
+        theme::TEXT_PRIMARY
+    } else {
+        theme::TEXT_SECONDARY
+    };
+
+    // Painted crisp vector chevron triangle (zero tofu)
+    let tc = Pos2::new(rect.left() + 10.5, rect.center().y);
+    let tri = if is_collapsed {
+        vec![
+            tc + Vec2::new(-2.2, -3.4),
+            tc + Vec2::new(3.0, 0.0),
+            tc + Vec2::new(-2.2, 3.4),
+        ]
+    } else {
+        vec![
+            tc + Vec2::new(-3.4, -2.0),
+            tc + Vec2::new(3.4, -2.0),
+            tc + Vec2::new(0.0, 3.0),
+        ]
+    };
+    p.add(egui::Shape::convex_polygon(tri, fg, Stroke::NONE));
+
+    let label_txt = format!("{heading} ({count})");
+    let text_max_w = (rect.width() - 24.0).max(20.0);
+    let galley = egui::WidgetText::from(RichText::new(label_txt).size(10.0).strong().color(fg))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            text_max_w,
+            egui::TextStyle::Body,
+        );
     let text_pos = Pos2::new(
-        rect.left() + 6.0,
+        rect.left() + 19.0,
         rect.center().y - galley.size().y * 0.5,
     );
-    p.galley(text_pos, galley, theme::TEXT_SECONDARY);
+    p.galley(text_pos, galley, fg);
 
     response.clicked()
 }
@@ -2465,5 +3138,14 @@ mod tests {
                 "missing TAG_WAN_RF on {expected:?}"
             );
         }
+    }
+
+    #[test]
+    fn palette_state_defaults_to_devices_tab_and_dirty_templates() {
+        let state = PaletteState::default();
+        assert_eq!(state.active_tab, PaletteTab::Devices);
+        assert!(state.templates_dirty);
+        assert!(state.custom_templates.is_empty());
+        assert_eq!(state.active_filter, PaletteFilter::All);
     }
 }

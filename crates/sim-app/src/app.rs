@@ -1,14 +1,21 @@
 use crate::canvas::{
-    show_canvas, translate_selection_group, CanvasCapabilities, CanvasContextAction, CanvasState,
-    ToolMode, WireOpacity,
+    apply_align, show_canvas, translate_selection_group, CanvasCapabilities, CanvasContextAction,
+    CanvasState, ToolMode, WireOpacity,
 };
 use crate::event_log::{show_event_log_drawer, EventLogState};
 use crate::file_dialog::{default_packet_forge_dir, FileBrowserDialog, FileDialogAction};
 use crate::inspector::{InspectorAction, InspectorState};
-use crate::palette::{show_palette, PaletteAction, PaletteItemKind, PaletteState};
+use crate::palette::{show_palette, PaletteAction, PaletteItemKind, PaletteState, PaletteTab};
+use crate::quick_jump::{QuickJumpAction, QuickJumpDialog};
+use crate::templates::{self, TemplateRef};
 use crate::theme;
-use egui::{Color32, CornerRadius, Key, KeyboardShortcut, Modifiers, RichText, Stroke};
-use sim_core::{CableColor, ClipboardData, NodeId, RackId, Simulation, TopologySnapshot};
+use egui::{
+    Align2, Color32, CornerRadius, Key, KeyboardShortcut, Modifiers, Order, RichText, Sense,
+    Stroke, TextEdit,
+};
+use sim_core::{
+    CableColor, ClipboardData, NodeId, RackId, Simulation, TopologySnapshot, ZoneColor,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -36,6 +43,7 @@ const SHORTCUT_LOAD: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND
 const SHORTCUT_NEW: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
 const SHORTCUT_RESET_VIEW: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Num0);
 const SHORTCUT_FIT_VIEW: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Num1);
+const SHORTCUT_QUICK_JUMP: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::K);
 
 pub struct PacketForgeApp {
     sim: Simulation,
@@ -54,6 +62,9 @@ pub struct PacketForgeApp {
     dragging_palette: Option<PaletteItemKind>,
 
     file_browser: FileBrowserDialog,
+    quick_jump: QuickJumpDialog,
+    save_template_modal: Option<String>,
+    save_template_focus_once: bool,
     current_file: Option<PathBuf>,
     untitled_label: &'static str,
     last_dialog_dir: PathBuf,
@@ -108,6 +119,9 @@ impl PacketForgeApp {
             palette_state: PaletteState::default(),
             dragging_palette: None,
             file_browser: FileBrowserDialog::default(),
+            quick_jump: QuickJumpDialog::default(),
+            save_template_modal: None,
+            save_template_focus_once: false,
             current_file: None,
             untitled_label: "Starter Rack",
             last_dialog_dir: default_packet_forge_dir(),
@@ -578,6 +592,12 @@ impl PacketForgeApp {
             self.sim.disconnect_link(lid);
         } else if let Some(plid) = self.canvas.selected_power_link.take() {
             self.sim.disconnect_power(plid);
+        } else if let Some(zid) = self.canvas.selected_zone.take() {
+            self.sim.remove_zone(zid);
+            self.inspector.invalidate_buffers();
+        } else if let Some(nid) = self.canvas.selected_note.take() {
+            self.sim.remove_note(nid);
+            self.inspector.invalidate_buffers();
         }
     }
 
@@ -589,11 +609,477 @@ impl PacketForgeApp {
             .collect();
         if !racks.is_empty() || !floor_nodes.is_empty() {
             translate_selection_group(&mut self.sim, &racks, &floor_nodes, delta);
+        } else if let Some(zid) = self.canvas.selected_zone {
+            if let Some(zone) = self.sim.zone_mut(zid) {
+                zone.position.x += delta.x;
+                zone.position.y += delta.y;
+            }
+        } else if let Some(nid) = self.canvas.selected_note {
+            if let Some(note) = self.sim.note_mut(nid) {
+                note.position.x += delta.x;
+                note.position.y += delta.y;
+            }
+        }
+    }
+
+    fn viewport_center_world(&self) -> sim_core::Vec2 {
+        let p = self
+            .canvas
+            .screen_to_world(self.canvas.last_canvas_rect, self.canvas.last_canvas_rect.center());
+        sim_core::Vec2::new(p.x, p.y)
+    }
+
+    fn snap_world_if_enabled(&self, pos: sim_core::Vec2) -> sim_core::Vec2 {
+        if self.canvas.snap_to_grid {
+            sim_core::Vec2::new((pos.x / 20.0).round() * 20.0, (pos.y / 20.0).round() * 20.0)
+        } else {
+            pos
+        }
+    }
+
+    fn add_floor_zone_at(&mut self, world_pos: sim_core::Vec2, now_secs: f64) {
+        let idx = self.sim.zones.len();
+        let title = format!("ZONE {}", idx + 1);
+        let color = ZoneColor::ALL[idx % ZoneColor::ALL.len()];
+        let pos = self.snap_world_if_enabled(world_pos);
+        let zid = self
+            .sim
+            .add_zone(title.clone(), pos, sim_core::Vec2::new(420.0, 280.0), color);
+        self.canvas.select_single_zone(zid);
+        self.inspector.invalidate_buffers();
+        self.canvas
+            .set_toast(format!("Added Floor Zone \"{title}\""), theme::ACCENT_CYAN, now_secs);
+    }
+
+    fn add_sticky_note_at(&mut self, world_pos: sim_core::Vec2, now_secs: f64) {
+        let idx = self.sim.notes.len();
+        let title = format!("Note {}", idx + 1);
+        let pos = self.snap_world_if_enabled(world_pos);
+        let nid = self
+            .sim
+            .add_note(title.clone(), "", pos, ZoneColor::Amber);
+        self.canvas.select_single_note(nid);
+        self.inspector.invalidate_buffers();
+        self.canvas.set_toast(
+            format!("Added Sticky Note \"{title}\""),
+            theme::ACCENT_AMBER,
+            now_secs,
+        );
+    }
+
+    fn stamp_template_at(
+        &mut self,
+        tpl: &TemplateRef,
+        target_world: Option<sim_core::Vec2>,
+        now_secs: f64,
+    ) {
+        let clip = match templates::load_template_clipboard(tpl) {
+            Ok(c) => c,
+            Err(e) => {
+                self.canvas
+                    .set_toast(format!("Template load failed: {e}"), theme::ACCENT_RED, now_secs);
+                return;
+            }
+        };
+        let world = self.snap_world_if_enabled(
+            target_world.unwrap_or_else(|| self.viewport_center_world()),
+        );
+        let delta = sim_core::Vec2::new(world.x - clip.anchor.x, world.y - clip.anchor.y);
+        let pasted = self.sim.paste_clipboard(&clip, delta, None);
+        if pasted.racks.is_empty() && pasted.all_nodes.is_empty() {
+            self.canvas.set_toast(
+                "Template could not be stamped (no valid items or open rack slots)",
+                theme::ACCENT_AMBER,
+                now_secs,
+            );
+            return;
+        }
+        self.canvas
+            .set_multi_selection(pasted.racks.clone(), pasted.top_level_nodes.clone());
+        self.inspector.invalidate_buffers();
+        let msg = format_clipboard_summary(
+            "Stamped template:",
+            pasted.racks.len(),
+            pasted.all_nodes.len(),
+            pasted.links.len(),
+        );
+        self.canvas.set_toast(msg, theme::ACCENT_EMERALD, now_secs);
+    }
+
+    fn open_save_template_modal(&mut self, now_secs: f64) {
+        let (racks, nodes) = self.selected_racks_and_nodes();
+        if racks.is_empty() && nodes.is_empty() {
+            self.canvas.set_toast(
+                "Select one or more racks or devices to save as a template",
+                theme::ACCENT_AMBER,
+                now_secs,
+            );
+            return;
+        }
+        let default_name = if racks.len() == 1 && nodes.is_empty() {
+            self.sim
+                .racks
+                .get(&racks[0])
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| "Custom Rack".to_string())
+        } else if nodes.len() == 1 && racks.is_empty() {
+            self.sim
+                .devices
+                .get(&nodes[0])
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| "Custom Device".to_string())
+        } else {
+            "Custom Sub-Topology".to_string()
+        };
+        self.save_template_modal = Some(default_name);
+        self.save_template_focus_once = true;
+    }
+
+    fn node_world_pos(&self, nid: NodeId) -> Option<sim_core::Vec2> {
+        let dev = self.sim.devices.get(&nid)?;
+        if let Some(m) = dev.rack_mount {
+            if let Some(rack) = self.sim.racks.get(&m.rack_id) {
+                return Some(rack.position);
+            }
+        }
+        Some(dev.position)
+    }
+
+    fn handle_quick_jump_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: QuickJumpAction,
+        now_secs: f64,
+    ) {
+        match action {
+            QuickJumpAction::None => {}
+            QuickJumpAction::JumpToNode(nid) => {
+                if let Some(pos) = self.node_world_pos(nid) {
+                    let name = self
+                        .sim
+                        .devices
+                        .get(&nid)
+                        .map(|d| d.name.clone())
+                        .unwrap_or_else(|| format!("Node #{}", nid.0));
+                    self.canvas.select_single_node(nid);
+                    self.canvas
+                        .focus_world_pos(pos, Some(self.canvas.zoom.max(0.95)));
+                    self.inspector.invalidate_buffers();
+                    self.canvas
+                        .set_toast(format!("Jumped to {name}"), theme::ACCENT_CYAN, now_secs);
+                }
+            }
+            QuickJumpAction::JumpToRack(rid) => {
+                if let Some(rack) = self.sim.racks.get(&rid) {
+                    let pos = rack.position;
+                    let name = rack.name.clone();
+                    self.canvas.select_single_rack(rid);
+                    self.canvas
+                        .focus_world_pos(pos, Some(self.canvas.zoom.max(0.9)));
+                    self.inspector.invalidate_buffers();
+                    self.canvas
+                        .set_toast(format!("Jumped to {name}"), theme::ACCENT_CYAN, now_secs);
+                }
+            }
+            QuickJumpAction::JumpToLink(lid) => {
+                if let Some(link) = self.sim.links.get(&lid) {
+                    let pa = self.node_world_pos(link.node_a);
+                    let pb = self.node_world_pos(link.node_b);
+                    let focus = match (pa, pb) {
+                        (Some(a), Some(b)) => {
+                            sim_core::Vec2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5)
+                        }
+                        (Some(a), None) | (None, Some(a)) => a,
+                        (None, None) => sim_core::Vec2::new(0.0, 0.0),
+                    };
+                    let a_name = self
+                        .sim
+                        .devices
+                        .get(&link.node_a)
+                        .map(|d| d.name.as_str())
+                        .unwrap_or("?");
+                    let b_name = self
+                        .sim
+                        .devices
+                        .get(&link.node_b)
+                        .map(|d| d.name.as_str())
+                        .unwrap_or("?");
+                    let toast = format!("Jumped to cable {a_name} ↔ {b_name}");
+                    self.canvas.select_single_link(lid);
+                    self.canvas
+                        .focus_world_pos(focus, Some(self.canvas.zoom.max(0.9)));
+                    self.canvas.set_toast(toast, theme::ACCENT_CYAN, now_secs);
+                }
+            }
+            QuickJumpAction::JumpToZone(zid) => {
+                if let Some(zone) = self.sim.zones.get(&zid) {
+                    let pos = zone.position;
+                    let title = zone.title.clone();
+                    self.canvas.select_single_zone(zid);
+                    self.canvas
+                        .focus_world_pos(pos, Some(self.canvas.zoom.clamp(0.75, 1.2)));
+                    self.inspector.invalidate_buffers();
+                    self.canvas.set_toast(
+                        format!("Jumped to zone \"{title}\""),
+                        theme::ACCENT_CYAN,
+                        now_secs,
+                    );
+                }
+            }
+            QuickJumpAction::JumpToNote(nid) => {
+                if let Some(note) = self.sim.notes.get(&nid) {
+                    let pos = note.position;
+                    let title = note.title.clone();
+                    self.canvas.select_single_note(nid);
+                    self.canvas
+                        .focus_world_pos(pos, Some(self.canvas.zoom.max(0.95)));
+                    self.inspector.invalidate_buffers();
+                    self.canvas.set_toast(
+                        format!("Jumped to note \"{title}\""),
+                        theme::ACCENT_AMBER,
+                        now_secs,
+                    );
+                }
+            }
+            QuickJumpAction::AddFloorZone => {
+                self.add_floor_zone_at(self.viewport_center_world(), now_secs);
+            }
+            QuickJumpAction::AddStickyNote => {
+                self.add_sticky_note_at(self.viewport_center_world(), now_secs);
+            }
+            QuickJumpAction::ToggleGridSnap => {
+                self.canvas.snap_to_grid = !self.canvas.snap_to_grid;
+                self.canvas.set_toast(
+                    if self.canvas.snap_to_grid {
+                        "Grid Snap ON (20px — hold Alt to bypass)"
+                    } else {
+                        "Grid Snap OFF"
+                    },
+                    theme::ACCENT_CYAN,
+                    now_secs,
+                );
+            }
+            QuickJumpAction::ToggleMinimap => {
+                self.canvas.show_minimap = !self.canvas.show_minimap;
+                self.canvas.set_toast(
+                    if self.canvas.show_minimap {
+                        "Minimap shown"
+                    } else {
+                        "Minimap hidden"
+                    },
+                    theme::ACCENT_CYAN,
+                    now_secs,
+                );
+            }
+            QuickJumpAction::FitToScreen => {
+                self.canvas.fit_to_topology(&self.sim);
+            }
+            QuickJumpAction::ResetView => {
+                self.canvas.reset_view();
+            }
+            QuickJumpAction::OpenSaveAs => {
+                self.save_as_topology_dialog(ctx, now_secs);
+            }
+            QuickJumpAction::OpenLoad => {
+                self.load_topology_dialog(ctx, now_secs);
+            }
+            QuickJumpAction::SaveSelectionAsTemplate => {
+                self.open_save_template_modal(now_secs);
+            }
+        }
+    }
+
+    fn show_save_template_modal(&mut self, ctx: &egui::Context, now_secs: f64) {
+        let Some(mut name_buf) = self.save_template_modal.clone() else {
+            return;
+        };
+
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.save_template_modal = None;
+            self.save_template_focus_once = false;
+            return;
+        }
+
+        let (racks, nodes) = self.selected_racks_and_nodes();
+        let preview_clip = self.sim.copy_selection_options(&racks, &nodes, true);
+
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("packet_forge_save_template_backdrop"))
+            .order(Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(6, 10, 18, 155),
+                );
+                if resp.clicked() {
+                    self.save_template_modal = None;
+                    self.save_template_focus_once = false;
+                }
+            });
+
+        if self.save_template_modal.is_none() {
+            return;
+        }
+
+        let mut confirm_save = false;
+        let mut cancel = false;
+
+        egui::Area::new(egui::Id::new("packet_forge_save_template_modal"))
+            .order(Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(theme::BG_PANEL)
+                    .stroke(Stroke::new(1.2_f32, theme::BORDER_STRONG))
+                    .corner_radius(CornerRadius::same(10))
+                    .shadow(egui::Shadow {
+                        offset: [0, 10],
+                        blur: 28,
+                        spread: 2,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 180),
+                    })
+                    .inner_margin(egui::Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_width(390.0_f32.min(screen.width() - 32.0));
+
+                        ui.label(
+                            RichText::new("SAVE SELECTION AS TEMPLATE")
+                                .strong()
+                                .size(12.0)
+                                .color(theme::ACCENT_CYAN),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format_clipboard_summary(
+                                "Includes:",
+                                preview_clip.racks.len(),
+                                preview_clip.devices.len(),
+                                preview_clip.links.len(),
+                            ))
+                            .size(11.5)
+                            .color(theme::TEXT_SECONDARY),
+                        );
+                        ui.add_space(8.0);
+
+                        ui.label(
+                            RichText::new("Template Name")
+                                .size(11.0)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        ui.add_space(3.0);
+                        let resp = egui::Frame::new()
+                            .fill(theme::BG_INPUT)
+                            .stroke(Stroke::new(1.0_f32, theme::ACCENT_CYAN))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    TextEdit::singleline(&mut name_buf)
+                                        .hint_text("e.g. Edge DMZ Pod")
+                                        .frame(false)
+                                        .desired_width(f32::INFINITY),
+                                )
+                            })
+                            .inner;
+                        if self.save_template_focus_once {
+                            resp.request_focus();
+                            self.save_template_focus_once = false;
+                        }
+                        if resp.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter)) {
+                            confirm_save = true;
+                        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+                            confirm_save = true;
+                        }
+
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Saves to {}",
+                                templates::templates_dir().display()
+                            ))
+                            .monospace()
+                            .size(10.0)
+                            .color(theme::TEXT_MUTED),
+                        );
+
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let can_save =
+                                        !name_buf.trim().is_empty() && !preview_clip.is_empty();
+                                    if ui
+                                        .add_enabled(
+                                            can_save,
+                                            egui::Button::new(
+                                                RichText::new("Save Template")
+                                                    .strong()
+                                                    .color(theme::ACCENT_EMERALD),
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        confirm_save = true;
+                                    }
+                                    if ui.button("Cancel").clicked() {
+                                        cancel = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+            });
+
+        if cancel {
+            self.save_template_modal = None;
+            self.save_template_focus_once = false;
+        } else if confirm_save {
+            let trimmed = name_buf.trim();
+            if trimmed.is_empty() {
+                self.save_template_modal = Some(name_buf);
+            } else if preview_clip.is_empty() {
+                self.save_template_modal = None;
+                self.canvas.set_toast(
+                    "Nothing selected to save as template",
+                    theme::ACCENT_AMBER,
+                    now_secs,
+                );
+            } else {
+                match templates::save_custom_template(trimmed, &preview_clip) {
+                    Ok(_) => {
+                        self.palette_state.templates_dirty = true;
+                        self.palette_state.active_tab = PaletteTab::Templates;
+                        self.save_template_modal = None;
+                        self.canvas.set_toast(
+                            format!("Saved template \"{trimmed}\""),
+                            theme::ACCENT_EMERALD,
+                            now_secs,
+                        );
+                    }
+                    Err(e) => {
+                        self.save_template_modal = Some(name_buf);
+                        self.canvas.set_toast(
+                            format!("Template save failed: {e}"),
+                            theme::ACCENT_RED,
+                            now_secs,
+                        );
+                    }
+                }
+            }
+        } else {
+            self.save_template_modal = Some(name_buf);
         }
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.file_browser.open {
+        if self.file_browser.open
+            || self.quick_jump.open
+            || self.save_template_modal.is_some()
+        {
             return;
         }
         let now_secs = ctx.input(|i| i.time);
@@ -652,8 +1138,12 @@ impl PacketForgeApp {
                 self.canvas.dragging_rack = None;
                 self.canvas.dragging_floor_node = None;
                 self.canvas.dragging_rack_node = None;
+                self.canvas.dragging_zone = None;
+                self.canvas.resizing_zone = None;
+                self.canvas.dragging_note = None;
                 self.canvas.dragging_cable_waypoint = None;
                 self.canvas.dragging_power_waypoint = None;
+                self.canvas.dragging_template = None;
                 self.dragging_palette = None;
 
                 if !had_transient {
@@ -673,6 +1163,7 @@ impl PacketForgeApp {
 
         // Command-modified shortcuts (Ctrl/Cmd + ...)
         let (
+            quick_jump,
             redo,
             undo,
             copy_no_cables,
@@ -686,6 +1177,7 @@ impl PacketForgeApp {
             reset_view,
             fit_view,
         ) = ctx.input_mut(|i| {
+            let quick_jump = i.consume_shortcut(&SHORTCUT_QUICK_JUMP);
             let redo = i.consume_shortcut(&SHORTCUT_REDO_SHIFT_Z)
                 || i.consume_shortcut(&SHORTCUT_REDO_Y);
             let undo = !redo && i.consume_shortcut(&SHORTCUT_UNDO);
@@ -707,6 +1199,7 @@ impl PacketForgeApp {
             let reset_view = i.consume_shortcut(&SHORTCUT_RESET_VIEW);
             let fit_view = i.consume_shortcut(&SHORTCUT_FIT_VIEW);
             (
+                quick_jump,
                 redo,
                 undo,
                 copy_no_cables,
@@ -721,6 +1214,12 @@ impl PacketForgeApp {
                 fit_view,
             )
         });
+
+        if quick_jump {
+            self.canvas.context_menu = None;
+            self.quick_jump.open_all();
+            return;
+        }
 
         if undo {
             self.canvas.context_menu = None;
@@ -905,6 +1404,28 @@ impl PacketForgeApp {
                     .set_toast("Simulation runtime state reset", theme::TEXT_SECONDARY, now_secs);
             } else if i.key_pressed(Key::L) {
                 self.event_log.open = !self.event_log.open;
+            } else if i.key_pressed(Key::G) {
+                self.canvas.snap_to_grid = !self.canvas.snap_to_grid;
+                self.canvas.set_toast(
+                    if self.canvas.snap_to_grid {
+                        "Grid Snap ON (20px — hold Alt to bypass)"
+                    } else {
+                        "Grid Snap OFF"
+                    },
+                    theme::ACCENT_CYAN,
+                    now_secs,
+                );
+            } else if i.key_pressed(Key::M) {
+                self.canvas.show_minimap = !self.canvas.show_minimap;
+                self.canvas.set_toast(
+                    if self.canvas.show_minimap {
+                        "Minimap shown"
+                    } else {
+                        "Minimap hidden"
+                    },
+                    theme::ACCENT_CYAN,
+                    now_secs,
+                );
             }
         });
     }
@@ -1086,17 +1607,22 @@ impl PacketForgeApp {
                 egui::Frame::new()
                     .fill(theme::BG_PANEL)
                     .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                    .inner_margin(egui::Margin::symmetric(12, 6)),
+                    .inner_margin(egui::Margin::symmetric(10, 6)),
             )
             .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
+                ui.spacing_mut().interact_size.y = 24.0;
+
                 ui.horizontal_centered(|ui| {
+                    // 1. Brand + Playback
                     if let Some(tex) = &self.app_icon {
-                        ui.image((tex.id(), egui::vec2(24.0, 24.0)));
+                        ui.image((tex.id(), egui::vec2(22.0, 22.0)));
                     }
                     ui.label(
                         RichText::new("PACKET FORGE")
                             .strong()
-                            .size(14.0)
+                            .size(13.5)
                             .color(theme::ACCENT_CYAN),
                     );
                     if let Some(path) = &self.current_file {
@@ -1114,12 +1640,12 @@ impl PacketForgeApp {
                             .fill(theme::BG_INPUT)
                             .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
                             .corner_radius(CornerRadius::same(5))
-                            .inner_margin(egui::Margin::symmetric(7, 2))
+                            .inner_margin(egui::Margin::symmetric(6, 2))
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new(pill_txt)
                                         .monospace()
-                                        .size(11.0)
+                                        .size(10.5)
                                         .color(if is_dirty {
                                             theme::ACCENT_AMBER
                                         } else {
@@ -1129,16 +1655,20 @@ impl PacketForgeApp {
                                 .on_hover_text(path.display().to_string());
                             });
                     }
+
                     ui.separator();
 
-                    let play_label = if self.playing { "⏸ Pause" } else { "▶ Play" };
+                    let play_label = if self.playing { "Pause" } else { "Play" };
                     let play_col = if self.playing {
                         theme::ACCENT_EMERALD
                     } else {
                         theme::ACCENT_AMBER
                     };
                     if ui
-                        .button(RichText::new(play_label).strong().color(play_col))
+                        .add(
+                            egui::Button::new(RichText::new(play_label).strong().color(play_col))
+                                .min_size(egui::vec2(0.0, 24.0)),
+                        )
                         .on_hover_text("Play / Pause simulation (Space)")
                         .clicked()
                     {
@@ -1146,7 +1676,7 @@ impl PacketForgeApp {
                     }
 
                     if ui
-                        .button("⏭ Step")
+                        .add(egui::Button::new("Step").min_size(egui::vec2(0.0, 24.0)))
                         .on_hover_text("Advance simulation clock by exactly 1 tick (.)")
                         .clicked()
                     {
@@ -1155,40 +1685,47 @@ impl PacketForgeApp {
                         self.sim.step();
                     }
 
+                    ui.spacing_mut().slider_width = 56.0;
                     ui.add(
                         egui::Slider::new(&mut self.speed_multiplier, 0.25..=4.0)
-                            .text("Speed")
                             .suffix("x")
-                            .fixed_decimals(2),
-                    );
+                            .fixed_decimals(1),
+                    )
+                    .on_hover_text("Simulation speed multiplier");
 
                     egui::Frame::new()
                         .fill(theme::BG_INPUT)
                         .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
                         .corner_radius(CornerRadius::same(5))
-                        .inner_margin(egui::Margin::symmetric(8, 3))
+                        .inner_margin(egui::Margin::symmetric(7, 3))
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new(format!("T:{:05}", self.sim.current_tick))
                                     .monospace()
                                     .strong()
-                                    .size(11.5)
+                                    .size(11.0)
                                     .color(theme::ACCENT_CYAN),
                             );
                         });
 
                     ui.separator();
 
-                    // Undo / Redo buttons
+                    // 2. Edit & Tools
                     if ui
-                        .add_enabled(!self.undo_stack.is_empty(), egui::Button::new("↶"))
+                        .add_enabled(
+                            !self.undo_stack.is_empty(),
+                            egui::Button::new("Undo").min_size(egui::vec2(0.0, 24.0)),
+                        )
                         .on_hover_text(format!("Undo (Ctrl+Z) — {} step(s)", self.undo_stack.len()))
                         .clicked()
                     {
                         self.perform_undo(now_secs);
                     }
                     if ui
-                        .add_enabled(!self.redo_stack.is_empty(), egui::Button::new("↷"))
+                        .add_enabled(
+                            !self.redo_stack.is_empty(),
+                            egui::Button::new("Redo").min_size(egui::vec2(0.0, 24.0)),
+                        )
                         .on_hover_text(format!(
                             "Redo (Ctrl+Y / Ctrl+Shift+Z) — {} step(s)",
                             self.redo_stack.len()
@@ -1200,9 +1737,16 @@ impl PacketForgeApp {
 
                     ui.separator();
 
-                    // Cursor Tool Modes
+                    let is_select = self.tool_mode == ToolMode::Select;
                     if ui
-                        .selectable_label(self.tool_mode == ToolMode::Select, "↖ Select")
+                        .selectable_label(
+                            is_select,
+                            RichText::new("Select").color(if is_select {
+                                Color32::WHITE
+                            } else {
+                                theme::TEXT_PRIMARY
+                            }),
+                        )
                         .on_hover_text("Select, drag box select, & move items (1 or V)")
                         .clicked()
                     {
@@ -1210,16 +1754,16 @@ impl PacketForgeApp {
                         self.canvas.ping_source = None;
                         self.canvas.power_from = None;
                     }
+
+                    let is_patch = self.tool_mode == ToolMode::PatchCable;
                     if ui
                         .selectable_label(
-                            self.tool_mode == ToolMode::PatchCable,
-                            RichText::new("🔌 Patch").color(
-                                if self.tool_mode == ToolMode::PatchCable {
-                                    Color32::WHITE
-                                } else {
-                                    theme::cable_color(self.active_cable_color)
-                                },
-                            ),
+                            is_patch,
+                            RichText::new("Patch").color(if is_patch {
+                                Color32::WHITE
+                            } else {
+                                theme::cable_color(self.active_cable_color)
+                            }),
                         )
                         .on_hover_text("Connect RJ45 Ethernet patch cables (2 or C)")
                         .clicked()
@@ -1232,10 +1776,10 @@ impl PacketForgeApp {
                     // Semantic cable type selector (each cable type has real speed, latency, PoE & reach specs)
                     let active_spec = self.active_cable_color.spec();
                     egui::ComboBox::from_id_salt("toolbar_cable_type")
-                        .width(102.0)
+                        .width(96.0)
                         .selected_text(
                             RichText::new(format!(
-                                "● {} {}",
+                                "• {} {}",
                                 self.active_cable_color.short_type(),
                                 active_spec.speed_label.replace("bps", "")
                             ))
@@ -1250,7 +1794,7 @@ impl PacketForgeApp {
                                     .selectable_value(
                                         &mut self.active_cable_color,
                                         c,
-                                        RichText::new(format!("● {}", c.label())).color(col),
+                                        RichText::new(format!("• {}", c.label())).color(col),
                                     )
                                     .clicked()
                                 {
@@ -1261,18 +1805,19 @@ impl PacketForgeApp {
                             }
                         });
 
+                    let is_power = self.tool_mode == ToolMode::PowerCord;
                     if ui
                         .selectable_label(
-                            self.tool_mode == ToolMode::PowerCord,
-                            RichText::new("⚡ Power").color(
-                                if self.tool_mode == ToolMode::PowerCord {
-                                    Color32::WHITE
-                                } else {
-                                    theme::ACCENT_POWER_LIVE
-                                },
-                            ),
+                            is_power,
+                            RichText::new("⚡ Power").color(if is_power {
+                                Color32::WHITE
+                            } else {
+                                theme::ACCENT_POWER_LIVE
+                            }),
                         )
-                        .on_hover_text("Plug AC power cords from Wall Outlet / UPS / PDU to devices (3 or E)")
+                        .on_hover_text(
+                            "Plug AC power cords from Wall Outlet / UPS / PDU to devices (3 or E)",
+                        )
                         .clicked()
                     {
                         self.tool_mode = ToolMode::PowerCord;
@@ -1280,108 +1825,268 @@ impl PacketForgeApp {
                         self.canvas.ping_source = None;
                     }
 
-                    let ping_btn = ui
+                    let is_ping = self.tool_mode == ToolMode::Ping;
+                    if ui
                         .selectable_label(
-                            self.tool_mode == ToolMode::Ping,
-                            RichText::new("📡 Ping").color(if self.tool_mode == ToolMode::Ping {
+                            is_ping,
+                            RichText::new("Ping").color(if is_ping {
                                 Color32::WHITE
                             } else {
                                 theme::ACCENT_BLUE
                             }),
                         )
-                        .on_hover_text("Dispatch animated ICMP Ping between devices (4 or P)");
-                    if ping_btn.clicked() {
+                        .on_hover_text("Dispatch animated ICMP Ping between devices (4 or P)")
+                        .clicked()
+                    {
                         self.tool_mode = ToolMode::Ping;
                         self.canvas.cable_from = None;
                         self.canvas.power_from = None;
                     }
 
-                    // Right-aligned topology controls
+                    ui.separator();
+
+                    // 3. Canvas QoL & Telemetry
+                    let snap_on = self.canvas.snap_to_grid;
+                    if ui
+                        .selectable_label(
+                            snap_on,
+                            RichText::new("Snap").color(if snap_on {
+                                Color32::WHITE
+                            } else {
+                                theme::TEXT_SECONDARY
+                            }),
+                        )
+                        .on_hover_text(
+                            "Toggle 20px Grid Snap (G — hold Alt while dragging to bypass)",
+                        )
+                        .clicked()
+                    {
+                        self.canvas.snap_to_grid = !self.canvas.snap_to_grid;
+                    }
+
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Find").strong().color(theme::ACCENT_CYAN),
+                            )
+                            .min_size(egui::vec2(0.0, 24.0)),
+                        )
+                        .on_hover_text("Quick Jump & Commands (Ctrl+K)")
+                        .clicked()
+                    {
+                        self.quick_jump.open_all();
+                    }
+
+                    // Live Power & Health Pill
+                    let total_watts = self.sim.total_active_watts();
+                    let faults = self.sim.collect_faults();
+                    let has_critical = faults.iter().any(|f| f.is_critical);
+                    let (pill_text, pill_col, pill_bg, pill_tip) = if faults.is_empty() {
+                        (
+                            format!("⚡ {total_watts}W • OK"),
+                            theme::ACCENT_EMERALD,
+                            Color32::from_rgba_unmultiplied(52, 211, 153, 24),
+                            format!(
+                                "Total active load: {total_watts}W • All breakers, power feeds & links healthy (click to inspect)"
+                            ),
+                        )
+                    } else {
+                        let col = if has_critical {
+                            theme::ACCENT_RED
+                        } else {
+                            theme::ACCENT_AMBER
+                        };
+                        let bg = if has_critical {
+                            Color32::from_rgba_unmultiplied(239, 68, 68, 28)
+                        } else {
+                            Color32::from_rgba_unmultiplied(251, 191, 36, 26)
+                        };
+                        let preview: Vec<String> = faults
+                            .iter()
+                            .take(4)
+                            .map(|f| format!("• {}", f.title))
+                            .collect();
+                        let extra = if faults.len() > 4 {
+                            format!("\n... +{} more", faults.len() - 4)
+                        } else {
+                            String::new()
+                        };
+                        (
+                            format!("⚡ {total_watts}W • ! {}", faults.len()),
+                            col,
+                            bg,
+                            format!(
+                                "Total active load: {total_watts}W\n{} active fault(s) — click to jump:\n{}{}",
+                                faults.len(),
+                                preview.join("\n"),
+                                extra
+                            ),
+                        )
+                    };
+                    let health_resp = ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(pill_text)
+                                    .monospace()
+                                    .strong()
+                                    .size(11.0)
+                                    .color(pill_col),
+                            )
+                            .fill(pill_bg)
+                            .stroke(Stroke::new(1.0_f32, pill_col))
+                            .corner_radius(CornerRadius::same(5))
+                            .min_size(egui::vec2(0.0, 24.0)),
+                        )
+                        .on_hover_text(pill_tip);
+                    if health_resp.clicked() {
+                        self.quick_jump.open_faults();
+                    }
+
+                    // 4. Right-aligned File & View
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let help_open = self.show_shortcuts_modal;
                         if ui
-                            .selectable_label(self.show_shortcuts_modal, "?")
+                            .selectable_label(
+                                help_open,
+                                RichText::new("?").strong().color(if help_open {
+                                    Color32::WHITE
+                                } else {
+                                    theme::TEXT_SECONDARY
+                                }),
+                            )
                             .on_hover_text("Keyboard Shortcuts (? or F1)")
                             .clicked()
                         {
                             self.show_shortcuts_modal = !self.show_shortcuts_modal;
                         }
+
+                        ui.menu_button("View v", |ui| {
+                            ui.set_min_width(196.0);
+                            if ui.button("Fit / Center (F)").clicked() {
+                                self.canvas.fit_to_topology(&self.sim);
+                                ui.close_menu();
+                            }
+                            if ui.button("Reset Zoom (Ctrl+0)").clicked() {
+                                self.canvas.reset_view();
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            let snap_lbl = if self.canvas.snap_to_grid {
+                                "Toggle Grid Snap (G)  • ON"
+                            } else {
+                                "Toggle Grid Snap (G)  • OFF"
+                            };
+                            if ui.button(snap_lbl).clicked() {
+                                self.canvas.snap_to_grid = !self.canvas.snap_to_grid;
+                                self.canvas.set_toast(
+                                    if self.canvas.snap_to_grid {
+                                        "Grid Snap ON (20px — hold Alt to bypass)"
+                                    } else {
+                                        "Grid Snap OFF"
+                                    },
+                                    theme::ACCENT_CYAN,
+                                    now_secs,
+                                );
+                                ui.close_menu();
+                            }
+                            let map_lbl = if self.canvas.show_minimap {
+                                "Toggle Minimap (M)  • ON"
+                            } else {
+                                "Toggle Minimap (M)  • OFF"
+                            };
+                            if ui.button(map_lbl).clicked() {
+                                self.canvas.show_minimap = !self.canvas.show_minimap;
+                                self.canvas.set_toast(
+                                    if self.canvas.show_minimap {
+                                        "Minimap shown"
+                                    } else {
+                                        "Minimap hidden"
+                                    },
+                                    theme::ACCENT_CYAN,
+                                    now_secs,
+                                );
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("Keyboard Shortcuts (?)").clicked() {
+                                self.show_shortcuts_modal = !self.show_shortcuts_modal;
+                                ui.close_menu();
+                            }
+                        });
+
+                        ui.menu_button("File v", |ui| {
+                            ui.set_min_width(176.0);
+                            if ui.button("Save As... (Ctrl+Shift+S)").clicked() {
+                                self.save_as_topology_dialog(ctx, now_secs);
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("Starter Rack").clicked() {
+                                self.sim = Simulation::with_starter_topology();
+                                self.current_file = None;
+                                self.untitled_label = "Starter Rack";
+                                self.saved_snapshot = self.sim.snapshot();
+                                self.canvas.clear_selection();
+                                if let Some(rid) = self.sim.racks.keys().next().copied() {
+                                    self.canvas.select_single_rack(rid);
+                                }
+                                self.canvas.cable_from = None;
+                                self.canvas.power_from = None;
+                                self.canvas.ping_source = None;
+                                self.canvas.reset_view();
+                                self.inspector.invalidate_buffers();
+                                self.canvas.set_toast(
+                                    "Starter Rack loaded — try Ping Tool: PC-1 -> WEB-SRV!",
+                                    theme::ACCENT_CYAN,
+                                    now_secs,
+                                );
+                                ui.close_menu();
+                            }
+                            if ui.button("Reset Sim (R)").clicked() {
+                                self.sim.reset_runtime_state();
+                                self.tick_accumulator = 0.0;
+                                self.canvas.set_toast(
+                                    "Simulation runtime state reset",
+                                    theme::TEXT_SECONDARY,
+                                    now_secs,
+                                );
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui
+                                .button(RichText::new("Clear Canvas (Ctrl+N)").color(theme::ACCENT_ROSE))
+                                .clicked()
+                            {
+                                self.sim.clear_all();
+                                self.current_file = None;
+                                self.untitled_label = "Untitled";
+                                self.canvas.clear_selection();
+                                self.canvas.cable_from = None;
+                                self.canvas.power_from = None;
+                                self.canvas.ping_source = None;
+                                self.inspector.invalidate_buffers();
+                                ui.close_menu();
+                            }
+                        });
+
                         if ui
-                            .button("Load")
+                            .add(egui::Button::new("Load").min_size(egui::vec2(0.0, 24.0)))
                             .on_hover_text("Load topology .json (Ctrl+O, or drag & drop .json)")
                             .clicked()
                         {
                             self.load_topology_dialog(ctx, now_secs);
                         }
-                        if ui
-                            .button("Save As")
-                            .on_hover_text("Save topology to a new .json file (Ctrl+Shift+S)")
-                            .clicked()
-                        {
-                            self.save_as_topology_dialog(ctx, now_secs);
-                        }
+
                         let save_tip = match &self.current_file {
                             Some(p) => format!("Save to {} (Ctrl+S)", p.display()),
                             None => "Save topology .json (Ctrl+S)".to_string(),
                         };
                         if ui
-                            .button("Save")
+                            .add(egui::Button::new("Save").min_size(egui::vec2(0.0, 24.0)))
                             .on_hover_text(save_tip)
                             .clicked()
                         {
                             self.save_current_or_prompt(ctx, now_secs);
-                        }
-                        if ui
-                            .button("Clear")
-                            .on_hover_text("Remove all racks, devices, and patch cables (Ctrl+N)")
-                            .clicked()
-                        {
-                            self.sim.clear_all();
-                            self.current_file = None;
-                            self.untitled_label = "Untitled";
-                            self.canvas.clear_selection();
-                            self.canvas.cable_from = None;
-                            self.canvas.power_from = None;
-                            self.canvas.ping_source = None;
-                            self.inspector.invalidate_buffers();
-                        }
-                        if ui
-                            .button("Starter Rack")
-                            .on_hover_text("Reload pre-configured 10U Core Rack + 2 PCs")
-                            .clicked()
-                        {
-                            self.sim = Simulation::with_starter_topology();
-                            self.current_file = None;
-                            self.untitled_label = "Starter Rack";
-                            self.saved_snapshot = self.sim.snapshot();
-                            self.canvas.clear_selection();
-                            if let Some(rid) = self.sim.racks.keys().next().copied() {
-                                self.canvas.select_single_rack(rid);
-                            }
-                            self.canvas.cable_from = None;
-                            self.canvas.power_from = None;
-                            self.canvas.ping_source = None;
-                            self.canvas.reset_view();
-                            self.inspector.invalidate_buffers();
-                            self.canvas.set_toast(
-                                "Starter Rack loaded — try Ping Tool: PC-1 -> WEB-SRV!",
-                                theme::ACCENT_CYAN,
-                                now_secs,
-                            );
-                        }
-                        if ui
-                            .button("Reset Sim")
-                            .on_hover_text("Clear caches, logs, and in-flight packets (R)")
-                            .clicked()
-                        {
-                            self.sim.reset_runtime_state();
-                            self.tick_accumulator = 0.0;
-                        }
-                        if ui
-                            .button("Center")
-                            .on_hover_text("Reset canvas pan & zoom (Ctrl+0 / Home; F to Fit)")
-                            .clicked()
-                        {
-                            self.canvas.reset_view();
                         }
                     });
                 });
@@ -1424,6 +2129,21 @@ impl eframe::App for PacketForgeApp {
                 PaletteAction::SpawnDefault(item) => {
                     self.spawn_from_palette_click(item, now_secs);
                 }
+                PaletteAction::SpawnTemplate(tpl) => {
+                    self.stamp_template_at(&tpl, None, now_secs);
+                }
+                PaletteAction::StartDragTemplate(tpl) => {
+                    self.canvas.dragging_template = Some(tpl);
+                }
+                PaletteAction::SaveSelectionAsTemplate => {
+                    self.open_save_template_modal(now_secs);
+                }
+                PaletteAction::AddFloorZone => {
+                    self.add_floor_zone_at(self.viewport_center_world(), now_secs);
+                }
+                PaletteAction::AddStickyNote => {
+                    self.add_sticky_note_at(self.viewport_center_world(), now_secs);
+                }
             });
 
         // 4. Right Context-Aware Inspector Panel
@@ -1446,6 +2166,8 @@ impl eframe::App for PacketForgeApp {
                     self.canvas.selected_node,
                     self.canvas.selected_link,
                     self.canvas.selected_power_link,
+                    self.canvas.selected_zone,
+                    self.canvas.selected_note,
                     &self.canvas.selected_racks,
                     &self.canvas.selected_nodes,
                 ) {
@@ -1474,6 +2196,16 @@ impl eframe::App for PacketForgeApp {
                         self.sim.disconnect_power(plid);
                         self.canvas.selected_power_link = None;
                     }
+                    InspectorAction::DeleteZone(zid) => {
+                        self.sim.remove_zone(zid);
+                        self.canvas.clear_selection();
+                        self.inspector.invalidate_buffers();
+                    }
+                    InspectorAction::DeleteNote(nid) => {
+                        self.sim.remove_note(nid);
+                        self.canvas.clear_selection();
+                        self.inspector.invalidate_buffers();
+                    }
                     InspectorAction::StartPingFrom(nid) => {
                         self.tool_mode = ToolMode::Ping;
                         self.canvas.ping_source = Some(nid);
@@ -1496,6 +2228,12 @@ impl eframe::App for PacketForgeApp {
                     }
                     InspectorAction::ClearSelection => {
                         self.canvas.clear_selection();
+                    }
+                    InspectorAction::SaveSelectionAsTemplate => {
+                        self.open_save_template_modal(now_secs);
+                    }
+                    InspectorAction::Toast(msg, col) => {
+                        self.canvas.set_toast(msg, col, now_secs);
                     }
                 }
             });
@@ -1533,6 +2271,9 @@ impl eframe::App for PacketForgeApp {
                 }
                 if outcome.topology_changed {
                     self.inspector.invalidate_buffers();
+                }
+                if let Some((tpl, world_pos)) = outcome.drop_template {
+                    self.stamp_template_at(&tpl, Some(world_pos), now_secs);
                 }
                 if let Some(action) = outcome.context_action {
                     match action {
@@ -1613,11 +2354,35 @@ impl eframe::App for PacketForgeApp {
                         CanvasContextAction::ResetView => {
                             self.canvas.reset_view();
                         }
+                        CanvasContextAction::AddZoneAt(pos) => {
+                            self.add_floor_zone_at(pos, now_secs);
+                        }
+                        CanvasContextAction::AddNoteAt(pos) => {
+                            self.add_sticky_note_at(pos, now_secs);
+                        }
+                        CanvasContextAction::SaveSelectionAsTemplate => {
+                            self.open_save_template_modal(now_secs);
+                        }
+                        CanvasContextAction::AlignSelection(op) => {
+                            if apply_align(&mut self.sim, &self.canvas, op) {
+                                self.canvas.set_toast(
+                                    "Aligned selection",
+                                    theme::ACCENT_CYAN,
+                                    now_secs,
+                                );
+                            }
+                        }
                     }
                 }
             });
 
-        // 6. Floating Packet Forge Save As / Load File Browser & Shortcuts Windows
+        // 6. Floating Packet Forge Modals (Quick Jump, Save Template, File Browser, Shortcuts)
+        let qj_action = self.quick_jump.show(ctx, &self.sim);
+        if qj_action != QuickJumpAction::None {
+            self.handle_quick_jump_action(ctx, qj_action, now_secs);
+        }
+        self.show_save_template_modal(ctx, now_secs);
+
         match self.file_browser.show(ctx) {
             FileDialogAction::None | FileDialogAction::Cancelled => {}
             FileDialogAction::ConfirmSave(path) => {
@@ -1693,6 +2458,7 @@ impl PacketForgeApp {
                         &[
                             ("Left-Drag (empty canvas)", "Drag box select (Marquee)"),
                             ("Shift + Left-Drag", "Additive box select"),
+                            ("Alt + Drag", "Temporarily bypass Grid Snap while dragging"),
                             ("Shift / Ctrl + Click", "Toggle rack or device in multi-selection"),
                             ("Right-Click", "Context menu (Copy, Cut, Paste Here, Delete...)"),
                             ("Right-Drag / Middle-Drag", "Pan canvas"),
@@ -1719,6 +2485,9 @@ impl PacketForgeApp {
                         ui,
                         "FILE & VIEWPORT",
                         &[
+                            ("Ctrl+K", "Quick Jump & Command Palette (devices, IPs, faults, commands)"),
+                            ("G", "Toggle 20px Grid Snap"),
+                            ("M", "Toggle interactive corner Minimap"),
                             ("Ctrl+S", "Save topology (or Save As if untitled)"),
                             ("Ctrl+Shift+S", "Save topology as a new .json file"),
                             ("Ctrl+O", "Load topology (.json) — or drag & drop file"),

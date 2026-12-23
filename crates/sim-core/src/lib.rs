@@ -14,7 +14,9 @@ pub mod types;
 #[cfg(test)]
 mod tests;
 
-pub use device::{Device, NasConfig, NodeKind, Port, PowerState, RackMount, ServerRole};
+pub use device::{
+    BreakerCircuit, Device, NasConfig, NodeKind, Port, PowerState, RackMount, ServerRole,
+};
 pub use engine::{InFlightFrame, Simulation};
 pub use events::{SimAction, SimEvent, VisualDrop, VisualRipple};
 pub use packet::{
@@ -26,7 +28,9 @@ pub use tables::{
     MacTable, RouteEntry, RoutingTable,
 };
 pub use topology::{
-    CableColor, CableSpec, ClipboardData, Link, LinkHealth, PasteResult, PowerLink, Rack,
-    TopologyFile, TopologySnapshot,
+    CableColor, CableSpec, ClipboardData, FaultTarget, FloorZone, Link, LinkHealth, PasteResult,
+    PowerLink, Rack, SimFault, StickyNote, TopologyFile, TopologySnapshot, ZoneColor,
 };
-pub use types::{Ipv4Addr, LinkId, MacAddr, NodeId, PacketId, PortId, PowerLinkId, RackId, Vec2};
+pub use types::{
+    Ipv4Addr, LinkId, MacAddr, NodeId, NoteId, PacketId, PortId, PowerLinkId, RackId, Vec2, ZoneId,
+};

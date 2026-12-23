@@ -1,6 +1,6 @@
 use crate::device::{Device, NodeKind, ServerRole};
 use crate::engine::Simulation;
-use crate::types::{Ipv4Addr, LinkId, NodeId, PortId, PowerLinkId, RackId, Vec2};
+use crate::types::{Ipv4Addr, LinkId, NodeId, NoteId, PortId, PowerLinkId, RackId, Vec2, ZoneId};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -199,6 +199,86 @@ impl fmt::Display for CableColor {
     }
 }
 
+/// Accent palette for floorplan zones and sticky notes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ZoneColor {
+    #[default]
+    Cyan,
+    Emerald,
+    Amber,
+    Violet,
+    Rose,
+    Slate,
+}
+
+impl ZoneColor {
+    pub const ALL: [ZoneColor; 6] = [
+        ZoneColor::Cyan,
+        ZoneColor::Emerald,
+        ZoneColor::Amber,
+        ZoneColor::Violet,
+        ZoneColor::Rose,
+        ZoneColor::Slate,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ZoneColor::Cyan => "Cyan",
+            ZoneColor::Emerald => "Emerald",
+            ZoneColor::Amber => "Amber",
+            ZoneColor::Violet => "Violet",
+            ZoneColor::Rose => "Rose",
+            ZoneColor::Slate => "Slate",
+        }
+    }
+}
+
+impl fmt::Display for ZoneColor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.label())
+    }
+}
+
+/// Visual floorplan grouping zone in world coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FloorZone {
+    pub id: ZoneId,
+    pub title: String,
+    /// Center position in world coordinates.
+    pub position: Vec2,
+    /// Dimensions `(width, height)` in world coordinates.
+    pub size: Vec2,
+    #[serde(default)]
+    pub color: ZoneColor,
+}
+
+/// Canvas sticky note / engineering annotation pinned in world coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StickyNote {
+    pub id: NoteId,
+    pub title: String,
+    pub body: String,
+    pub position: Vec2,
+    #[serde(default)]
+    pub color: ZoneColor,
+}
+
+/// Entity referenced by a live simulation health diagnostic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FaultTarget {
+    Node(NodeId),
+    Link(LinkId),
+}
+
+/// Live electrical, physical-layer, or PoE diagnostic detected in the topology.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimFault {
+    pub target: FaultTarget,
+    pub title: String,
+    pub detail: String,
+    pub is_critical: bool,
+}
+
 /// A physical 19-inch server/network equipment cabinet holding rack-mountable devices in 1U..=u_slots.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Rack {
@@ -238,13 +318,16 @@ impl Link {
     }
 }
 
-/// A physical AC power cord feeding electrical power from `source_node` (Wall Outlet / UPS / PDU)
-/// into `target_node` (downstream UPS / PDU / Server / Switch / Router / Workstation).
+/// A physical AC power cord feeding electrical power from `source_node` (Wall Outlet / Breaker Panel / UPS / PDU / Generator)
+/// into `target_node` (downstream Breaker Panel / ATS / UPS / PDU / Server / Switch / Router / Workstation).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PowerLink {
     pub id: PowerLinkId,
     pub source_node: NodeId,
     pub target_node: NodeId,
+    /// Optional 1-based branch circuit breaker slot (`1..=6`) when `source_node` is a `CircuitBreaker`.
+    #[serde(default)]
+    pub source_circuit: Option<u8>,
     #[serde(default)]
     pub waypoints: Vec<Vec2>,
 }
@@ -259,6 +342,10 @@ pub struct TopologyFile {
     pub links: Vec<Link>,
     #[serde(default)]
     pub power_links: Vec<PowerLink>,
+    #[serde(default)]
+    pub zones: Vec<FloorZone>,
+    #[serde(default)]
+    pub notes: Vec<StickyNote>,
 }
 
 impl TopologyFile {
@@ -272,11 +359,15 @@ pub struct TopologySnapshot {
     pub devices: std::collections::BTreeMap<NodeId, Device>,
     pub links: std::collections::BTreeMap<LinkId, Link>,
     pub power_links: std::collections::BTreeMap<PowerLinkId, PowerLink>,
+    pub zones: std::collections::BTreeMap<ZoneId, FloorZone>,
+    pub notes: std::collections::BTreeMap<NoteId, StickyNote>,
     pub(crate) next_rack_id: u64,
     pub(crate) next_node_id: u64,
     pub(crate) next_port_id: u64,
     pub(crate) next_link_id: u64,
     pub(crate) next_power_link_id: u64,
+    pub(crate) next_zone_id: u64,
+    pub(crate) next_note_id: u64,
     pub(crate) next_mac_seq: u64,
 }
 
@@ -287,6 +378,8 @@ impl TopologySnapshot {
         if self.racks != other.racks
             || self.links != other.links
             || self.power_links != other.power_links
+            || self.zones != other.zones
+            || self.notes != other.notes
             || self.devices.len() != other.devices.len()
         {
             return false;
@@ -309,6 +402,14 @@ impl TopologySnapshot {
                 || a.power.max_watts != b.power.max_watts
                 || a.power.poe_budget_watts != b.power.poe_budget_watts
                 || a.power.tripped != b.power.tripped
+                || a.power.circuits.len() != b.power.circuits.len()
+                || a.power.circuits.iter().zip(b.power.circuits.iter()).any(|(ca, cb)| {
+                    ca.slot != cb.slot
+                        || ca.label != cb.label
+                        || ca.enabled != cb.enabled
+                        || ca.max_watts != cb.max_watts
+                        || ca.tripped != cb.tripped
+                })
                 || a.ports.len() != b.ports.len()
             {
                 return false;

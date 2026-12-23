@@ -1,10 +1,12 @@
+use crate::canvas::{apply_align_selection, zone_accent_color, AlignOp};
 use crate::palette::{draw_mini_device_icon, draw_mini_rack_icon, draw_mini_server_icon};
 use crate::theme;
 use egui::{Color32, CornerRadius, RichText, Sense, Stroke, Vec2};
 use sim_core::cli::execute_command;
 use sim_core::{
     CableColor, FirewallAction, FirewallProtocol, FirewallRule, Ipv4Addr, LinkId, NasConfig,
-    NodeId, NodeKind, PortId, PowerLinkId, RackId, RouteEntry, ServerRole, Simulation,
+    NodeId, NodeKind, NoteId, PortId, PowerLinkId, RackId, RouteEntry, ServerRole, Simulation,
+    ZoneColor, ZoneId,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
@@ -35,6 +37,8 @@ pub struct InspectorState {
     /// Mini-terminal input line
     terminal_input: String,
     last_selected_node: Option<NodeId>,
+    /// Third octet (`10.0.<subnet>.10+/24`) for one-click Quick Auto-IP
+    auto_ip_subnet: u8,
 }
 
 impl Default for InspectorState {
@@ -54,6 +58,7 @@ impl Default for InspectorState {
             fw_error: None,
             terminal_input: String::new(),
             last_selected_node: None,
+            auto_ip_subnet: 10,
         }
     }
 }
@@ -66,6 +71,8 @@ pub enum InspectorAction {
     DeleteRack(RackId),
     DeleteLink(LinkId),
     DeletePowerLink(PowerLinkId),
+    DeleteZone(ZoneId),
+    DeleteNote(NoteId),
     StartPingFrom(NodeId),
     EnsurePlaying,
     CopySelection,
@@ -73,6 +80,8 @@ pub enum InspectorAction {
     DuplicateSelection,
     DeleteMultiSelection,
     ClearSelection,
+    SaveSelectionAsTemplate,
+    Toast(String, Color32),
 }
 
 impl InspectorState {
@@ -90,6 +99,8 @@ impl InspectorState {
         selected_node: Option<NodeId>,
         selected_link: Option<LinkId>,
         selected_power_link: Option<PowerLinkId>,
+        selected_zone: Option<ZoneId>,
+        selected_note: Option<NoteId>,
         selected_racks: &BTreeSet<RackId>,
         selected_nodes: &BTreeSet<NodeId>,
     ) -> InspectorAction {
@@ -126,19 +137,211 @@ impl InspectorState {
             }
         }
 
+        if let Some(zid) = selected_zone {
+            if sim.zones.contains_key(&zid) {
+                return self.show_zone_inspector(ui, sim, zid);
+            }
+        }
+
+        if let Some(nid) = selected_note {
+            if sim.notes.contains_key(&nid) {
+                return self.show_note_inspector(ui, sim, nid);
+            }
+        }
+
         self.show_empty_inspector(ui, sim);
         InspectorAction::None
     }
 
-    fn show_multi_selection_inspector(
+    fn show_zone_inspector(
         &self,
         ui: &mut egui::Ui,
-        sim: &Simulation,
+        sim: &mut Simulation,
+        zone_id: ZoneId,
+    ) -> InspectorAction {
+        let mut action = InspectorAction::None;
+        let Some(accent) = sim.zones.get(&zone_id).map(|z| zone_accent_color(z.color)) else {
+            return action;
+        };
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("FLOOR ZONE")
+                    .size(12.0)
+                    .strong()
+                    .color(accent),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button(RichText::new("Delete Zone").color(theme::ACCENT_RED))
+                    .clicked()
+                {
+                    action = InspectorAction::DeleteZone(zone_id);
+                }
+            });
+        });
+        ui.add_space(6.0);
+
+        section_frame(ui, "ZONE SETTINGS", |ui| {
+            if let Some(zone) = sim.zones.get_mut(&zone_id) {
+                ui.horizontal(|ui| {
+                    ui.label("Title:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut zone.title)
+                            .hint_text(placeholder("e.g. DMZ, Core Cage, Pod A"))
+                            .desired_width(ui.available_width()),
+                    );
+                });
+
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Zone Color:")
+                        .size(11.0)
+                        .color(theme::TEXT_SECONDARY),
+                );
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    for c in ZoneColor::ALL {
+                        let col = zone_accent_color(c);
+                        let selected = zone.color == c;
+                        let text = RichText::new(format!("• {}", c.label()))
+                            .size(11.0)
+                            .color(if selected { Color32::WHITE } else { col });
+                        if ui.selectable_label(selected, text).clicked() {
+                            zone.color = c;
+                        }
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label("Width:");
+                    ui.add(
+                        egui::Slider::new(&mut zone.size.x, 160.0..=1600.0)
+                            .max_decimals(0)
+                            .suffix(" px"),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Height:");
+                    ui.add(
+                        egui::Slider::new(&mut zone.size.y, 160.0..=1600.0)
+                            .max_decimals(0)
+                            .suffix(" px"),
+                    );
+                });
+
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Center: ({:.0}, {:.0})  •  Drag header to move, corner grip to resize",
+                        zone.position.x, zone.position.y
+                    ))
+                    .monospace()
+                    .size(10.0)
+                    .color(theme::TEXT_MUTED),
+                );
+            }
+        });
+
+        action
+    }
+
+    fn show_note_inspector(
+        &self,
+        ui: &mut egui::Ui,
+        sim: &mut Simulation,
+        note_id: NoteId,
+    ) -> InspectorAction {
+        let mut action = InspectorAction::None;
+        let Some(accent) = sim.notes.get(&note_id).map(|n| zone_accent_color(n.color)) else {
+            return action;
+        };
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("STICKY NOTE")
+                    .size(12.0)
+                    .strong()
+                    .color(accent),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button(RichText::new("Delete Note").color(theme::ACCENT_RED))
+                    .clicked()
+                {
+                    action = InspectorAction::DeleteNote(note_id);
+                }
+            });
+        });
+        ui.add_space(6.0);
+
+        section_frame(ui, "NOTE CONTENT", |ui| {
+            if let Some(note) = sim.notes.get_mut(&note_id) {
+                ui.horizontal(|ui| {
+                    ui.label("Title:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut note.title)
+                            .hint_text(placeholder("Note heading..."))
+                            .desired_width(ui.available_width()),
+                    );
+                });
+
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("Body:")
+                        .size(11.0)
+                        .color(theme::TEXT_SECONDARY),
+                );
+                ui.add(
+                    egui::TextEdit::multiline(&mut note.body)
+                        .desired_rows(6)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(placeholder("VLAN plan, IP ranges, rack notes...")),
+                );
+
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Pin Color:")
+                        .size(11.0)
+                        .color(theme::TEXT_SECONDARY),
+                );
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    for c in ZoneColor::ALL {
+                        let col = zone_accent_color(c);
+                        let selected = note.color == c;
+                        let text = RichText::new(format!("• {}", c.label()))
+                            .size(11.0)
+                            .color(if selected { Color32::WHITE } else { col });
+                        if ui.selectable_label(selected, text).clicked() {
+                            note.color = c;
+                        }
+                    }
+                });
+            }
+        });
+
+        action
+    }
+
+    fn show_multi_selection_inspector(
+        &mut self,
+        ui: &mut egui::Ui,
+        sim: &mut Simulation,
         selected_racks: &BTreeSet<RackId>,
         selected_nodes: &BTreeSet<NodeId>,
     ) -> InspectorAction {
         let mut action = InspectorAction::None;
         let total = selected_racks.len() + selected_nodes.len();
+        let movable_count = selected_racks.len()
+            + selected_nodes
+                .iter()
+                .filter(|nid| sim.device(**nid).is_some_and(|d| d.rack_mount.is_none()))
+                .count();
 
         ui.add_space(4.0);
         ui.label(
@@ -176,25 +379,26 @@ impl InspectorState {
                 ui.add_space(8.0);
 
                 ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .button("Copy (Ctrl+C)")
-                        .clicked()
-                    {
+                    if ui.button("Copy (Ctrl+C)").clicked() {
                         action = InspectorAction::CopySelection;
                     }
-                    if ui
-                        .button("Cut (Ctrl+X)")
-                        .clicked()
-                    {
+                    if ui.button("Cut (Ctrl+X)").clicked() {
                         action = InspectorAction::CutSelection;
                     }
-                    if ui
-                        .button("Duplicate (Ctrl+D)")
-                        .clicked()
-                    {
+                    if ui.button("Duplicate (Ctrl+D)").clicked() {
                         action = InspectorAction::DuplicateSelection;
                     }
                 });
+                ui.add_space(6.0);
+                if ui
+                    .button(
+                        RichText::new("+ Save Selection as Template").color(theme::ACCENT_VIOLET),
+                    )
+                    .on_hover_text("Save selected racks, devices & internal cables as a reusable template")
+                    .clicked()
+                {
+                    action = InspectorAction::SaveSelectionAsTemplate;
+                }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui
@@ -208,6 +412,96 @@ impl InspectorState {
                     }
                 });
             });
+
+        ui.add_space(6.0);
+        section_frame(ui, "ALIGN & DISTRIBUTE", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (lbl, op, min_items) in [
+                    ("Left", AlignOp::Left, 2usize),
+                    ("Top", AlignOp::Top, 2),
+                    ("Center X", AlignOp::CenterX, 2),
+                    ("Center Y", AlignOp::CenterY, 2),
+                    ("Dist H", AlignOp::DistributeH, 3),
+                    ("Dist V", AlignOp::DistributeV, 3),
+                ] {
+                    let enabled = movable_count >= min_items;
+                    if ui
+                        .add_enabled(enabled, egui::Button::new(lbl).small())
+                        .clicked()
+                    {
+                        if apply_align_selection(sim, selected_racks, selected_nodes, op) {
+                            action = InspectorAction::Toast(
+                                format!("Aligned selection ({lbl})"),
+                                theme::ACCENT_CYAN,
+                            );
+                        }
+                    }
+                }
+            });
+            if movable_count < 2 {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new("Select 2+ racks or floor devices to align (3+ to distribute).")
+                        .size(10.0)
+                        .color(theme::TEXT_MUTED),
+                );
+            }
+        });
+
+        ui.add_space(6.0);
+        section_frame(ui, "QUICK AUTO-IP", |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("10.0.").monospace().size(11.5));
+                ui.add(
+                    egui::DragValue::new(&mut self.auto_ip_subnet)
+                        .range(0..=255)
+                        .speed(0.25),
+                );
+                ui.label(RichText::new(".10+/24").monospace().size(11.5));
+            });
+            ui.add_space(4.0);
+            if ui
+                .button(RichText::new("Auto-Assign IPs").color(theme::ACCENT_EMERALD))
+                .on_hover_text("Assign sequential /24 IPs & gateway to unconfigured hosts in this selection")
+                .clicked()
+            {
+                let mut target_nodes: Vec<NodeId> = selected_nodes.iter().copied().collect();
+                for &rid in selected_racks {
+                    let mut mounted: Vec<(u8, NodeId)> = sim
+                        .devices
+                        .values()
+                        .filter_map(|d| {
+                            d.rack_mount
+                                .filter(|m| m.rack_id == rid)
+                                .map(|m| (m.slot_u, d.id))
+                        })
+                        .collect();
+                    mounted.sort_by_key(|(u, _)| *u);
+                    for (_, nid) in mounted {
+                        if !target_nodes.contains(&nid) {
+                            target_nodes.push(nid);
+                        }
+                    }
+                }
+                let gw = Some(Ipv4Addr::new(10, 0, self.auto_ip_subnet, 1));
+                let n = sim.auto_assign_ips(&target_nodes, [10, 0, self.auto_ip_subnet], 10, gw);
+                self.invalidate_buffers();
+                if n > 0 {
+                    action = InspectorAction::Toast(
+                        format!(
+                            "Auto-assigned IPs to {n} device(s) on 10.0.{}.10+/24",
+                            self.auto_ip_subnet
+                        ),
+                        theme::ACCENT_EMERALD,
+                    );
+                } else {
+                    action = InspectorAction::Toast(
+                        "No unconfigured IP hosts found in selection".to_string(),
+                        theme::ACCENT_AMBER,
+                    );
+                }
+            }
+        });
 
         ui.add_space(8.0);
         ui.label(
@@ -229,7 +523,7 @@ impl InspectorState {
                     if ui
                         .button(
                             RichText::new(format!(
-                                "🗄 {} ({}U • {mounted_count} mounted)",
+                                "[Rack] {} ({}U • {mounted_count} mounted)",
                                 rack.name, rack.u_slots
                             ))
                             .size(11.5)
@@ -255,7 +549,7 @@ impl InspectorState {
                     };
                     if ui
                         .button(
-                            RichText::new(format!("▪ {} ({} • {loc})", dev.name, dev.display_type()))
+                            RichText::new(format!("• {} ({} • {loc})", dev.name, dev.display_type()))
                                 .size(11.5)
                                 .color(theme::TEXT_PRIMARY),
                         )
@@ -310,7 +604,7 @@ impl InspectorState {
             .inner_margin(10.0)
             .show(ui, |ui| {
                 ui.label(
-                    RichText::new(format!("{src_name}  ⚡→  {dst_name}"))
+                    RichText::new(format!("{src_name}  ->  {dst_name}"))
                         .strong()
                         .size(13.0)
                         .color(theme::TEXT_PRIMARY),
@@ -354,7 +648,7 @@ impl InspectorState {
     }
 
     fn show_rack_inspector(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         sim: &mut Simulation,
         rack_id: RackId,
@@ -410,6 +704,74 @@ impl InspectorState {
                 });
 
                 ui.add_space(6.0);
+                section_frame(ui, "RACK QUICK ACTIONS", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Subnet: 10.0.").monospace().size(11.0));
+                        ui.add(
+                            egui::DragValue::new(&mut self.auto_ip_subnet)
+                                .range(0..=255)
+                                .speed(0.25),
+                        );
+                        ui.label(RichText::new(".Y/24").monospace().size(11.0));
+                    });
+                    ui.add_space(4.0);
+                    let ip_btn_lbl = format!(
+                        "Auto-Assign Rack IPs (10.0.{}.Y/24)",
+                        self.auto_ip_subnet
+                    );
+                    if ui
+                        .button(RichText::new(ip_btn_lbl).color(theme::ACCENT_EMERALD))
+                        .on_hover_text("Assign sequential /24 IPs & gateway to unconfigured hosts mounted in this rack")
+                        .clicked()
+                    {
+                        let mut mounted: Vec<(u8, NodeId)> = sim
+                            .devices
+                            .values()
+                            .filter_map(|d| {
+                                d.rack_mount
+                                    .filter(|m| m.rack_id == rack_id)
+                                    .map(|m| (m.slot_u, d.id))
+                            })
+                            .collect();
+                        mounted.sort_by_key(|(u, _)| *u);
+                        let rack_nodes: Vec<NodeId> =
+                            mounted.into_iter().map(|(_, id)| id).collect();
+                        let gw = Some(Ipv4Addr::new(10, 0, self.auto_ip_subnet, 1));
+                        let n = sim.auto_assign_ips(
+                            &rack_nodes,
+                            [10, 0, self.auto_ip_subnet],
+                            10,
+                            gw,
+                        );
+                        self.invalidate_buffers();
+                        if n > 0 {
+                            action = InspectorAction::Toast(
+                                format!(
+                                    "Auto-assigned IPs to {n} device(s) on 10.0.{}.10+/24",
+                                    self.auto_ip_subnet
+                                ),
+                                theme::ACCENT_EMERALD,
+                            );
+                        } else {
+                            action = InspectorAction::Toast(
+                                "No unconfigured IP hosts in this rack".to_string(),
+                                theme::ACCENT_AMBER,
+                            );
+                        }
+                    }
+                    ui.add_space(4.0);
+                    if ui
+                        .button(
+                            RichText::new("+ Save Rack as Template").color(theme::ACCENT_VIOLET),
+                        )
+                        .on_hover_text("Save this rack, its mounted hardware, and internal cables as a reusable template")
+                        .clicked()
+                    {
+                        action = InspectorAction::SaveSelectionAsTemplate;
+                    }
+                });
+
+                ui.add_space(6.0);
                 section_frame(ui, "RACK ELEVATION (U-SLOTS)", |ui| {
                     let u_slots = sim.racks[&rack_id].u_slots;
                     for u in 1..=u_slots {
@@ -434,7 +796,7 @@ impl InspectorState {
                                 let label = if is_top {
                                     format!("{} ({})", dev.name, dev.display_type())
                                 } else {
-                                    format!("↳ {} (cont.)", dev.name)
+                                    format!("  > {} (cont.)", dev.name)
                                 };
                                 if ui
                                     .selectable_label(false, RichText::new(label).color(col).size(11.5))
@@ -458,10 +820,10 @@ impl InspectorState {
     }
 
     fn show_empty_inspector(&self, ui: &mut egui::Ui, sim: &Simulation) {
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         ui.label(
             RichText::new("INSPECTOR")
-                .size(11.5)
+                .size(11.0)
                 .strong()
                 .color(theme::TEXT_SECONDARY),
         );
@@ -471,11 +833,12 @@ impl InspectorState {
             .fill(theme::BG_CARD)
             .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
             .corner_radius(CornerRadius::same(8))
-            .inner_margin(12.0)
+            .inner_margin(10.0)
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.label(
                     RichText::new("No Selection")
-                        .size(14.0)
+                        .size(13.5)
                         .strong()
                         .color(theme::TEXT_PRIMARY),
                 );
@@ -484,19 +847,20 @@ impl InspectorState {
                     RichText::new(
                         "Click any rack, mounted device, workstation, or patch cable on the canvas to inspect and configure it.",
                     )
-                    .size(11.5)
+                    .size(11.2)
                     .color(theme::TEXT_SECONDARY),
                 );
             });
 
-        ui.add_space(10.0);
+        ui.add_space(8.0);
 
         egui::Frame::new()
-            .fill(theme::BG_INPUT)
+            .fill(theme::BG_CARD)
             .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(10.0)
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.label(
                     RichText::new("SIMULATION OVERVIEW")
                         .size(10.5)
@@ -504,45 +868,53 @@ impl InspectorState {
                         .color(theme::TEXT_MUTED),
                 );
                 ui.add_space(6.0);
-                let total_watts: u32 = sim
-                    .devices
-                    .values()
-                    .filter(|d| d.is_powered())
-                    .map(|d| d.power_draw_watts())
-                    .sum();
+                let total_watts = sim.total_active_watts();
                 stat_row(ui, "Simulation Tick", &sim.current_tick.to_string());
                 stat_row(ui, "Server Racks", &sim.racks.len().to_string());
                 stat_row(ui, "Hardware Units", &sim.devices.len().to_string());
                 stat_row(ui, "Patch Cables", &sim.links.len().to_string());
                 stat_row(ui, "Power Cords", &sim.power_links.len().to_string());
+                if !sim.zones.is_empty() {
+                    stat_row(ui, "Floor Zones", &sim.zones.len().to_string());
+                }
+                if !sim.notes.is_empty() {
+                    stat_row(ui, "Sticky Notes", &sim.notes.len().to_string());
+                }
                 stat_row(ui, "Total Power Draw", &format!("{total_watts} W"));
                 stat_row(ui, "In-Flight Frames", &sim.in_flight.len().to_string());
             });
 
-        ui.add_space(10.0);
+        ui.add_space(8.0);
 
         egui::Frame::new()
-            .fill(theme::BG_INPUT)
+            .fill(theme::BG_CARD)
             .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(10.0)
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.label(
                     RichText::new("QUICK CONTROLS")
                         .size(10.5)
                         .strong()
                         .color(theme::TEXT_MUTED),
                 );
-                ui.add_space(4.0);
-                for tip in [
+                ui.add_space(6.0);
+                for (idx, tip) in [
                     "• Drag a Rack onto the floor first",
-                    "• Drag Switch/Router/Servers/UPS/PDU into U-slots",
-                    "• ⚡ Power Cord tool: wire Mains -> UPS -> PDU -> Gear",
-                    "• 🔌 Patch Cable tool: plug colored RJ45 cords",
-                    "• Drag any cable or '+' handle to bend/route it",
-                    "• Flip MAINS-1 breaker OFF to test UPS battery!",
-                ] {
-                    ui.label(RichText::new(tip).size(11.0).color(theme::TEXT_SECONDARY));
+                    "• Drag Switch, Router, Server, UPS, or PDU into U-slots",
+                    "• Power Cord tool: wire Mains -> UPS -> PDU -> Gear",
+                    "• Patch Cable tool: plug colored RJ45 cords",
+                    "• Drag any cable or '+' handle to bend and route it",
+                    "• Flip MAINS-1 breaker OFF to test UPS battery",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    if idx > 0 {
+                        ui.add_space(2.0);
+                    }
+                    ui.label(RichText::new(*tip).size(11.0).color(theme::TEXT_SECONDARY));
                 }
             });
     }
@@ -595,7 +967,7 @@ impl InspectorState {
             .inner_margin(10.0)
             .show(ui, |ui| {
                 ui.label(
-                    RichText::new(format!("{label_a}  ↔  {label_b}"))
+                    RichText::new(format!("{label_a}  <->  {label_b}"))
                         .strong()
                         .size(13.0)
                         .color(theme::TEXT_PRIMARY),
@@ -623,7 +995,7 @@ impl InspectorState {
                     sim_core::LinkHealth::Ok => {
                         ui.label(
                             RichText::new(format!(
-                                "● LINK UP — {} ({}) • Run: {} / {}",
+                                "• LINK UP — {} ({}) • Run: {} / {}",
                                 spec.standard, spec.speed_label, run_m, spec.max_reach_label
                             ))
                             .monospace()
@@ -633,7 +1005,7 @@ impl InspectorState {
                     }
                     sim_core::LinkHealth::AdminDown => {
                         ui.label(
-                            RichText::new("● LINK DOWN — Carrier disabled")
+                            RichText::new("• LINK DOWN — Carrier disabled")
                                 .monospace()
                                 .size(10.5)
                                 .color(theme::ACCENT_RED),
@@ -660,7 +1032,7 @@ impl InspectorState {
 
                 if let Some((pse_name, pd_name, w)) = poe_info {
                     ui.label(
-                        RichText::new(format!("⚡ Active PoE: {w}W ({pse_name} → {pd_name})"))
+                        RichText::new(format!("⚡ Active PoE: {w}W ({pse_name} -> {pd_name})"))
                             .monospace()
                             .strong()
                             .size(11.0)
@@ -736,7 +1108,7 @@ impl InspectorState {
                         for c in CableColor::ALL {
                             let col = theme::cable_color(c);
                             let selected = l.color == c;
-                            let text = RichText::new(format!("● {}", c.short_type()))
+                            let text = RichText::new(format!("• {}", c.short_type()))
                                 .size(11.0)
                                 .color(if selected { Color32::WHITE } else { col });
                             if ui
@@ -1184,10 +1556,20 @@ impl InspectorState {
                                 }
                                 recompute_power = true;
                             }
-                            if tripped && ui.small_button("Reset Breaker").clicked() {
+                            if tripped && ui.small_button("Reset Main").clicked() {
                                 if let Some(d) = sim.device_mut(node_id) {
                                     d.power.tripped = false;
                                 }
+                                recompute_power = true;
+                            }
+                            if kind == NodeKind::CircuitBreaker
+                                && (tripped
+                                    || sim
+                                        .device(node_id)
+                                        .is_some_and(|d| d.power.circuits.iter().any(|c| c.tripped)))
+                                && ui.small_button("Reset All").clicked()
+                            {
+                                sim.reset_all_breakers(node_id);
                                 recompute_power = true;
                             }
                         });
@@ -1432,39 +1814,192 @@ impl InspectorState {
                                 );
                             }
 
-                            let max_out = kind.max_power_outlets();
-                            let downstream: Vec<(PowerLinkId, String, u32)> = sim
-                                .power_links
-                                .values()
-                                .filter(|pl| pl.source_node == node_id)
-                                .map(|pl| {
-                                    let (name, w) = sim
-                                        .device(pl.target_node)
-                                        .map(|d| (d.name.clone(), d.power.current_load_watts))
-                                        .unwrap_or_else(|| ("?".into(), 0));
-                                    (pl.id, name, w)
-                                })
-                                .collect();
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "AC Outlets ({}/{max_out} used):",
-                                    downstream.len()
-                                ))
-                                .size(10.5)
-                                .color(theme::TEXT_MUTED),
-                            );
-                            for (plid, dname, dw) in downstream {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("⚡ {dname} ({dw}W)"))
-                                            .monospace()
-                                            .size(10.5),
-                                    );
-                                    if ui.small_button("Unplug").clicked() {
-                                        disconnect_power_links.push(plid);
+                            if kind == NodeKind::CircuitBreaker {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new("BRANCH CIRCUIT BREAKERS (CB-1 .. CB-6)")
+                                        .size(10.5)
+                                        .strong()
+                                        .color(theme::ACCENT_POWER_LIVE),
+                                );
+                                ui.add_space(3.0);
+
+                                // Snapshot wired target per circuit slot (1..=6)
+                                let wired_by_slot: std::collections::HashMap<
+                                    u8,
+                                    (PowerLinkId, String),
+                                > = sim
+                                    .power_links
+                                    .values()
+                                    .filter(|pl| pl.source_node == node_id)
+                                    .filter_map(|pl| {
+                                        let slot = pl.source_circuit?;
+                                        let name = sim
+                                            .device(pl.target_node)
+                                            .map(|d| d.name.clone())
+                                            .unwrap_or_else(|| "?".into());
+                                        Some((slot, (pl.id, name)))
+                                    })
+                                    .collect();
+
+                                if let Some(d) = sim.device_mut(node_id) {
+                                    if d.power.circuits.is_empty() {
+                                        d.power.circuits =
+                                            sim_core::BreakerCircuit::default_panel_circuits();
                                     }
-                                });
+                                    for c in &mut d.power.circuits {
+                                        let border = if c.tripped {
+                                            theme::ACCENT_RED
+                                        } else if !c.enabled {
+                                            theme::BORDER_SUBTLE
+                                        } else {
+                                            Color32::from_rgb(56, 76, 102)
+                                        };
+                                        egui::Frame::new()
+                                            .fill(theme::BG_INPUT)
+                                            .stroke(Stroke::new(1.0_f32, border))
+                                            .corner_radius(CornerRadius::same(5))
+                                            .inner_margin(egui::Margin::symmetric(6, 4))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new(format!("#{}", c.slot))
+                                                            .monospace()
+                                                            .size(10.5)
+                                                            .color(theme::TEXT_MUTED),
+                                                    );
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(&mut c.label)
+                                                            .desired_width(78.0)
+                                                            .font(egui::TextStyle::Monospace),
+                                                    );
+                                                    let (btn_txt, btn_col) = if c.tripped {
+                                                        ("RESET TRIP", theme::ACCENT_RED)
+                                                    } else if c.enabled {
+                                                        ("ON", theme::ACCENT_GREEN)
+                                                    } else {
+                                                        ("OFF", theme::TEXT_MUTED)
+                                                    };
+                                                    if ui
+                                                        .button(
+                                                            RichText::new(btn_txt)
+                                                                .monospace()
+                                                                .strong()
+                                                                .size(10.2)
+                                                                .color(btn_col),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        if c.tripped {
+                                                            c.tripped = false;
+                                                            c.enabled = true;
+                                                        } else {
+                                                            c.enabled = !c.enabled;
+                                                        }
+                                                        recompute_power = true;
+                                                    }
+                                                });
+
+                                                // Per-circuit rating selector (15A/20A/30A) + live load
+                                                ui.horizontal(|ui| {
+                                                    for (amps_lbl, watts) in
+                                                        [("15A", 1800u32), ("20A", 2400), ("30A", 3600)]
+                                                    {
+                                                        if ui
+                                                            .selectable_label(
+                                                                c.max_watts == watts,
+                                                                RichText::new(amps_lbl)
+                                                                    .monospace()
+                                                                    .size(9.8),
+                                                            )
+                                                            .on_hover_text(format!("{watts}W breaker"))
+                                                            .clicked()
+                                                        {
+                                                            c.max_watts = watts;
+                                                            recompute_power = true;
+                                                        }
+                                                    }
+                                                    let load_col = if c.tripped {
+                                                        theme::ACCENT_RED
+                                                    } else if c.current_load_watts > 0 {
+                                                        theme::ACCENT_POWER_LIVE
+                                                    } else {
+                                                        theme::TEXT_MUTED
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{}/{}W",
+                                                            c.current_load_watts, c.max_watts
+                                                        ))
+                                                        .monospace()
+                                                        .size(10.0)
+                                                        .color(load_col),
+                                                    );
+                                                });
+
+                                                // Connected load target or empty
+                                                ui.horizontal(|ui| {
+                                                    if let Some((plid, target_name)) =
+                                                        wired_by_slot.get(&c.slot)
+                                                    {
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "-> {target_name}"
+                                                            ))
+                                                            .monospace()
+                                                            .size(10.2)
+                                                            .color(theme::TEXT_SECONDARY),
+                                                        );
+                                                        if ui.small_button("Unplug").clicked() {
+                                                            disconnect_power_links.push(*plid);
+                                                        }
+                                                    } else {
+                                                        ui.label(
+                                                            RichText::new("Empty circuit")
+                                                                .size(10.0)
+                                                                .color(theme::TEXT_MUTED),
+                                                        );
+                                                    }
+                                                });
+                                            });
+                                        ui.add_space(2.0);
+                                    }
+                                }
+                            } else {
+                                let max_out = kind.max_power_outlets();
+                                let downstream: Vec<(PowerLinkId, String, u32)> = sim
+                                    .power_links
+                                    .values()
+                                    .filter(|pl| pl.source_node == node_id)
+                                    .map(|pl| {
+                                        let (name, w) = sim
+                                            .device(pl.target_node)
+                                            .map(|d| (d.name.clone(), d.power.current_load_watts))
+                                            .unwrap_or_else(|| ("?".into(), 0));
+                                        (pl.id, name, w)
+                                    })
+                                    .collect();
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "AC Outlets ({}/{max_out} used):",
+                                        downstream.len()
+                                    ))
+                                    .size(10.5)
+                                    .color(theme::TEXT_MUTED),
+                                );
+                                for (plid, dname, dw) in downstream {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("⚡ {dname} ({dw}W)"))
+                                                .monospace()
+                                                .size(10.5),
+                                        );
+                                        if ui.small_button("Unplug").clicked() {
+                                            disconnect_power_links.push(plid);
+                                        }
+                                    });
+                                }
                             }
                         }
                     });
@@ -1525,7 +2060,7 @@ impl InspectorState {
 
                                     if let Some((lid, peer_label)) = &peer {
                                         ui.label(
-                                            RichText::new(format!("↔ {peer_label}"))
+                                            RichText::new(format!("<-> {peer_label}"))
                                                 .size(10.5)
                                                 .color(theme::ACCENT_EMERALD),
                                         );

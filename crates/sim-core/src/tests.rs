@@ -1030,3 +1030,301 @@ fn test_infiniband_switch_fabric_and_ai_nodes() {
         e.node_id == ai1 && e.protocol == "ICMP-REP" && e.action == SimAction::Delivered
     }));
 }
+
+#[test]
+fn test_circuit_breaker_panel_per_circuit_isolation_selective_trip_and_main_trip() {
+    let mut sim = Simulation::new();
+    let diesel_gen = sim.add_device(NodeKind::DieselGenerator, Vec2::new(-400.0, 0.0));
+    let panel = sim.add_device(NodeKind::CircuitBreaker, Vec2::new(-180.0, 0.0));
+    let rack = sim.add_rack(Some("BREAKER-LAB".into()), Vec2::new(160.0, 0.0), 12);
+    let ai1 = sim.add_device_in_rack(NodeKind::AiTrainingNode, rack, 1).unwrap(); // 1400W
+    let ai2 = sim.add_device_in_rack(NodeKind::AiTrainingNode, rack, 5).unwrap(); // 1400W
+    let crac = sim.add_device(NodeKind::CoolingUnit, Vec2::new(420.0, 0.0)); // 650W
+
+    sim.connect_power(diesel_gen, panel).unwrap();
+    let pl_cb1 = sim.connect_power_on_circuit(panel, ai1, Some(1)).unwrap();
+    let pl_cb2 = sim.connect_power_on_circuit(panel, crac, Some(2)).unwrap();
+    let pl_cb3 = sim.connect_power_on_circuit(panel, ai2, Some(3)).unwrap();
+
+    assert_eq!(sim.power_links[&pl_cb1].source_circuit, Some(1));
+    assert_eq!(sim.power_links[&pl_cb2].source_circuit, Some(2));
+    assert_eq!(sim.power_links[&pl_cb3].source_circuit, Some(3));
+    assert!(sim.device(ai1).unwrap().is_powered());
+    assert!(sim.device(crac).unwrap().is_powered());
+    assert!(sim.device(ai2).unwrap().is_powered());
+    assert_eq!(sim.device(panel).unwrap().power.circuits[0].current_load_watts, 1400);
+    assert_eq!(sim.device(panel).unwrap().power.circuits[1].current_load_watts, 650);
+    assert_eq!(sim.device(panel).unwrap().power.current_load_watts, 3450);
+
+    // 1. Individual branch isolation: flip CB-2 OFF -> ONLY CRAC loses power, AI-1 & AI-2 stay live!
+    sim.toggle_breaker_circuit(panel, 2).unwrap();
+    assert!(!sim.device(crac).unwrap().is_powered());
+    assert!(!sim.power_link_is_live(pl_cb2));
+    assert!(sim.device(ai1).unwrap().is_powered());
+    assert!(sim.power_link_is_live(pl_cb1));
+    assert!(sim.device(ai2).unwrap().is_powered());
+    assert_eq!(sim.device(panel).unwrap().power.current_load_watts, 2800);
+
+    // Flip CB-2 back ON -> CRAC powers back on
+    sim.toggle_breaker_circuit(panel, 2).unwrap();
+    assert!(sim.device(crac).unwrap().is_powered());
+
+    // 2. Selective coordination: lower CB-1 breaker limit to 1000W (< 1400W AI-1) ->
+    //    ONLY CB-1 trips while Main Breaker, CB-2 (CRAC), and CB-3 (AI-2) stay online!
+    sim.device_mut(panel).unwrap().power.circuits[0].max_watts = 1000;
+    sim.recompute_power_grid(false);
+    assert!(sim.device(panel).unwrap().power.circuits[0].tripped);
+    assert!(!sim.device(panel).unwrap().power.tripped);
+    assert!(!sim.device(ai1).unwrap().is_powered());
+    assert!(sim.device(crac).unwrap().is_powered());
+    assert!(sim.device(ai2).unwrap().is_powered());
+
+    // Restore CB-1 to 1800W & reset via toggle_breaker_circuit -> AI-1 powers back up
+    sim.device_mut(panel).unwrap().power.circuits[0].max_watts = 1800;
+    sim.toggle_breaker_circuit(panel, 1).unwrap();
+    assert!(!sim.device(panel).unwrap().power.circuits[0].tripped);
+    assert!(sim.device(ai1).unwrap().is_powered());
+
+    // 3. Main Breaker overload: lower Main Breaker limit to 3000W (< 3450W total across valid branches) ->
+    //    Main Breaker trips, shutting down all branches until reset!
+    sim.device_mut(panel).unwrap().power.max_watts = 3000;
+    sim.recompute_power_grid(false);
+    assert!(sim.device(panel).unwrap().power.tripped);
+    assert!(!sim.device(ai1).unwrap().is_powered());
+    assert!(!sim.device(crac).unwrap().is_powered());
+    assert!(!sim.device(ai2).unwrap().is_powered());
+
+    // Restore Main limit & reset_all_breakers -> everything powers back on + JSON round-trip preserves circuits!
+    sim.device_mut(panel).unwrap().power.max_watts = 4800;
+    sim.device_mut(panel).unwrap().power.circuits[1].label = "COOLING".into();
+    sim.reset_all_breakers(panel);
+    assert!(sim.device(ai1).unwrap().is_powered());
+    assert!(sim.device(crac).unwrap().is_powered());
+
+    let json = sim.export_json("breaker-panel-test").unwrap();
+    let mut reloaded = Simulation::new();
+    reloaded.import_json(&json).unwrap();
+    assert_eq!(reloaded.device(panel).unwrap().power.circuits.len(), 6);
+    assert_eq!(reloaded.device(panel).unwrap().power.circuits[1].label, "COOLING");
+    assert_eq!(reloaded.power_links[&pl_cb2].source_circuit, Some(2));
+}
+
+#[test]
+fn test_floor_zones_and_sticky_notes_crud_undo_redo_and_json() {
+    use crate::ZoneColor;
+
+    let mut sim = Simulation::new();
+    let snap0 = sim.snapshot();
+
+    let z1 = sim.add_zone(
+        "DMZ Subnet",
+        Vec2::new(100.0, 200.0),
+        Vec2::new(420.0, 260.0),
+        ZoneColor::Amber,
+    );
+    let n1 = sim.add_note(
+        "VLAN 20",
+        "All edge firewalls terminate here.",
+        Vec2::new(-120.0, 80.0),
+        ZoneColor::Violet,
+    );
+
+    assert_eq!(ZoneColor::ALL.len(), 6);
+    assert_eq!(ZoneColor::Amber.label(), "Amber");
+    assert_eq!(format!("{z1}"), "1");
+    assert_eq!(format!("{n1}"), "1");
+    assert_eq!(sim.zones.len(), 1);
+    assert_eq!(sim.notes.len(), 1);
+    assert_eq!(sim.zone(z1).unwrap().title, "DMZ Subnet");
+    assert_eq!(sim.note(n1).unwrap().body, "All edge firewalls terminate here.");
+
+    // Snapshot / Undo / Redo detects zone & note structural changes
+    let snap1 = sim.snapshot();
+    assert!(!snap0.topology_eq(&snap1));
+
+    sim.remove_zone(z1);
+    sim.remove_note(n1);
+    assert!(sim.zones.is_empty());
+    assert!(sim.notes.is_empty());
+    assert!(snap0.topology_eq(&sim.snapshot()));
+
+    // Redo restores both zone and note
+    sim.restore_snapshot(&snap1);
+    assert_eq!(sim.zones.len(), 1);
+    assert_eq!(sim.notes.len(), 1);
+    assert!(snap1.topology_eq(&sim.snapshot()));
+
+    // JSON round-trip preserves zones, notes, and ID counters
+    let json = sim.export_json("zones-and-notes").unwrap();
+    let mut reloaded = Simulation::new();
+    reloaded.import_json(&json).unwrap();
+    assert_eq!(reloaded.zones.len(), 1);
+    assert_eq!(reloaded.notes.len(), 1);
+    assert_eq!(reloaded.zone(z1), sim.zone(z1));
+    assert_eq!(reloaded.note(n1), sim.note(n1));
+
+    // Next allocated IDs after import do not collide with existing IDs
+    let z2 = reloaded.add_zone("Core", Vec2::new(0.0, 0.0), Vec2::new(200.0, 200.0), ZoneColor::Cyan);
+    let n2 = reloaded.add_note("Ops", "Check BGP", Vec2::new(10.0, 10.0), ZoneColor::Emerald);
+    assert_ne!(z2, z1);
+    assert_ne!(n2, n1);
+}
+
+#[test]
+fn test_auto_assign_ips_skips_switches_power_passive_and_existing_ips() {
+    let mut sim = Simulation::new();
+    let mains = sim.add_device(NodeKind::PowerSource, Vec2::new(-300.0, 0.0));
+    let brk = sim.add_device(NodeKind::CircuitBreaker, Vec2::new(-220.0, 0.0));
+    let diesel_gen = sim.add_device(NodeKind::DieselGenerator, Vec2::new(-300.0, 100.0));
+    let rack = sim.add_rack(Some("IP-RACK".into()), Vec2::new(0.0, 0.0), 8);
+    let sw = sim.add_device_in_rack(NodeKind::Switch, rack, 1).unwrap();
+    let pp = sim.add_device_in_rack(NodeKind::PatchPanel, rack, 2).unwrap();
+    let blank = sim.add_device_in_rack(NodeKind::BlankingPanel, rack, 3).unwrap();
+    let rtr = sim.add_device_in_rack(NodeKind::Router, rack, 4).unwrap();
+    let pc1 = sim.add_device(NodeKind::Pc, Vec2::new(200.0, -80.0));
+    let pc2 = sim.add_device(NodeKind::Pc, Vec2::new(200.0, 0.0));
+    let pc3 = sim.add_device(NodeKind::Pc, Vec2::new(200.0, 80.0));
+    let existing = sim.add_device(NodeKind::Server, Vec2::new(200.0, 160.0));
+
+    // Pre-assign 10.50.0.10 to `existing` and 10.50.0.11 to `pc1`
+    sim.device_mut(existing).unwrap().ports[0].ip = Some(Ipv4Addr::new(10, 50, 0, 10));
+    sim.device_mut(existing).unwrap().ports[0].subnet_mask = Some(Ipv4Addr::MASK_24);
+    sim.device_mut(pc1).unwrap().ports[0].ip = Some(Ipv4Addr::new(10, 50, 0, 11));
+    sim.device_mut(pc1).unwrap().ports[0].subnet_mask = Some(Ipv4Addr::MASK_24);
+
+    let gw = Ipv4Addr::new(10, 50, 0, 1);
+    let count = sim.auto_assign_ips(
+        &[mains, brk, diesel_gen, sw, pp, blank, rtr, pc1, pc2, pc3],
+        [10, 50, 0],
+        10,
+        Some(gw),
+    );
+
+    // Only rtr, pc2, pc3 should be configured (skips mains/brk/diesel_gen/sw/pp/blank and already-configured pc1)
+    assert_eq!(count, 3);
+    assert!(sim.device(sw).unwrap().primary_ip().is_none());
+    assert!(sim.device(pp).unwrap().primary_ip().is_none());
+    assert!(sim.device(diesel_gen).unwrap().primary_ip().is_none());
+
+    // Host octets .10 and .11 were already used, so sequential assignment starts at .12, .13, .14
+    assert_eq!(sim.device(rtr).unwrap().ports[0].ip, Some(Ipv4Addr::new(10, 50, 0, 12)));
+    assert_eq!(sim.device(rtr).unwrap().ports[0].subnet_mask, Some(Ipv4Addr::MASK_24));
+    assert_eq!(sim.device(rtr).unwrap().default_gateway, None); // router-like skips default gateway
+
+    assert_eq!(sim.device(pc1).unwrap().ports[0].ip, Some(Ipv4Addr::new(10, 50, 0, 11)));
+    assert_eq!(sim.device(pc2).unwrap().ports[0].ip, Some(Ipv4Addr::new(10, 50, 0, 13)));
+    assert_eq!(sim.device(pc2).unwrap().default_gateway, Some(gw));
+    assert_eq!(sim.device(pc3).unwrap().ports[0].ip, Some(Ipv4Addr::new(10, 50, 0, 14)));
+    assert_eq!(sim.device(pc3).unwrap().default_gateway, Some(gw));
+}
+
+#[test]
+fn test_collect_faults_and_total_active_watts() {
+    use crate::{CableColor, FaultTarget};
+
+    let mut sim = Simulation::new();
+    let mains = sim.add_device(NodeKind::PowerSource, Vec2::new(-320.0, 0.0));
+    let panel = sim.add_device(NodeKind::CircuitBreaker, Vec2::new(-160.0, 0.0));
+    let rack = sim.add_rack(Some("FAULT-RACK".into()), Vec2::new(60.0, 0.0), 10);
+    let ups = sim.add_device_in_rack(NodeKind::Ups, rack, 1).unwrap(); // 15W own
+    let pdu = sim.add_device_in_rack(NodeKind::Pdu, rack, 3).unwrap(); // 5W own
+    let poe_sw = sim.add_device_in_rack(NodeKind::PoeSwitch, rack, 4).unwrap(); // 55W own
+    let san = sim.add_device_in_rack(NodeKind::San, rack, 5).unwrap(); // 240W own
+    let cam = sim.add_device(NodeKind::IpCamera, Vec2::new(260.0, -60.0)); // 12W PoE
+    let unpowered_pc = sim.add_device(NodeKind::Pc, Vec2::new(260.0, 120.0)); // 150W, unplugged
+    let cloud = sim.add_device(NodeKind::Cloud, Vec2::new(-320.0, 180.0)); // never flagged unpowered
+    let _blank = sim.add_device_in_rack(NodeKind::BlankingPanel, rack, 8).unwrap(); // passive, never flagged
+
+    sim.connect_power(mains, panel).unwrap();
+    sim.connect_power_on_circuit(panel, ups, Some(1)).unwrap();
+    sim.connect_power(ups, pdu).unwrap();
+    sim.connect_power(pdu, poe_sw).unwrap();
+    sim.connect_power(pdu, san).unwrap();
+
+    // Active watts before PoE cam is powered: UPS(15) + PDU(5) + PoeSwitch(55) + SAN(240) = 315W (no double counting!)
+    assert_eq!(sim.total_active_watts(), 315);
+
+    // Media mismatch: SAN fc0 wired with Cat6 copper
+    let sw_p0 = sim.device(poe_sw).unwrap().ports[0].id;
+    let san_fc0 = sim.device(san).unwrap().port_by_name("fc0").unwrap().id;
+    let fc_link = sim
+        .connect_ports_with_color(poe_sw, sw_p0, san, san_fc0, CableColor::Cyan)
+        .unwrap();
+
+    // PoE cable mismatch: IP Camera wired with Fiber (0W PoE)
+    let sw_p1 = sim.device(poe_sw).unwrap().ports[1].id;
+    let cam_p0 = sim.device(cam).unwrap().ports[0].id;
+    let cam_link = sim
+        .connect_ports_with_color(poe_sw, sw_p1, cam, cam_p0, CableColor::Orange)
+        .unwrap();
+
+    // Trip branch CB-1 on panel by lowering its limit below 315W -> panel branch trips (critical)
+    sim.device_mut(panel).unwrap().power.circuits[0].max_watts = 100;
+    sim.recompute_power_grid(false);
+
+    // UPS switches to battery so UPS + PDU + PoeSwitch + SAN remain energized (315W)!
+    assert_eq!(sim.total_active_watts(), 315);
+
+    let faults = sim.collect_faults();
+    assert!(
+        faults.iter().any(|f| f.target == FaultTarget::Node(panel) && f.is_critical),
+        "Expected critical tripped branch breaker fault on panel"
+    );
+    assert!(
+        faults.iter().any(|f| f.target == FaultTarget::Node(unpowered_pc) && !f.is_critical),
+        "Expected non-critical unpowered fault on unplugged PC"
+    );
+    assert!(
+        !faults.iter().any(|f| f.target == FaultTarget::Node(cloud)),
+        "Cloud should never be reported as unpowered"
+    );
+    assert!(
+        faults.iter().any(|f| f.target == FaultTarget::Link(fc_link) && f.is_critical),
+        "Expected critical media mismatch fault on FC link"
+    );
+    assert!(
+        faults.iter().any(|f| f.target == FaultTarget::Link(cam_link) && !f.is_critical),
+        "Expected non-critical PoE cable mismatch fault on Fiber camera link"
+    );
+
+    // Fix camera cable to Cat6 -> camera powers up via PoE (+12W = 327W)
+    sim.set_link_color(cam_link, CableColor::Cyan);
+    assert_eq!(sim.total_active_watts(), 327);
+
+    // Trip main breaker on PDU -> critical fault on PDU, downstream PoeSwitch/SAN/Cam drop
+    sim.device_mut(pdu).unwrap().power.max_watts = 50;
+    sim.recompute_power_grid(false);
+    let faults2 = sim.collect_faults();
+    assert!(
+        faults2.iter().any(|f| f.target == FaultTarget::Node(pdu) && f.is_critical),
+        "Expected critical tripped main breaker fault on PDU"
+    );
+    assert_eq!(sim.total_active_watts(), 15); // Only UPS (on battery) remains energized
+}
+
+#[test]
+fn test_clipboard_data_serde_json_roundtrip() {
+    use crate::ClipboardData;
+
+    let sim = Simulation::with_starter_topology();
+    let rack_id = *sim.racks.keys().next().unwrap();
+    let clip = sim.copy_selection(&[rack_id], &[]);
+
+    let json = serde_json::to_string_pretty(&clip).expect("ClipboardData should serialize to JSON");
+    let decoded: ClipboardData =
+        serde_json::from_str(&json).expect("ClipboardData should deserialize from JSON");
+
+    assert_eq!(decoded.racks.len(), clip.racks.len());
+    assert_eq!(decoded.devices.len(), clip.devices.len());
+    assert_eq!(decoded.links.len(), clip.links.len());
+    assert_eq!(decoded.power_links.len(), clip.power_links.len());
+    assert_eq!(decoded.anchor, clip.anchor);
+
+    // Verify deserialized template pastes cleanly into a fresh Simulation
+    let mut fresh = Simulation::new();
+    let pasted = fresh.paste_clipboard(&decoded, Vec2::new(0.0, 0.0), None);
+    assert_eq!(pasted.racks.len(), 1);
+    assert_eq!(pasted.all_nodes.len(), clip.devices.len());
+    assert_eq!(pasted.links.len(), clip.links.len());
+    assert_eq!(pasted.power_links.len(), clip.power_links.len());
+}

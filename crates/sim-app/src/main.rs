@@ -4,6 +4,8 @@ mod event_log;
 mod file_dialog;
 mod inspector;
 mod palette;
+mod quick_jump;
+mod templates;
 mod theme;
 
 use app::PacketForgeApp;

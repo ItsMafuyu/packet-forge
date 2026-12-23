@@ -194,41 +194,49 @@ pub fn apply_dark_theme(ctx: &egui::Context) {
     visuals.override_text_color = None;
     visuals.hyperlink_color = ACCENT_CYAN;
 
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(56, 189, 248, 130);
-    visuals.selection.stroke = Stroke::new(1.2_f32, ACCENT_CYAN);
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(56, 189, 248, 52);
+    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_CYAN);
     visuals.slider_trailing_fill = true;
     visuals.handle_shape = egui::style::HandleShape::Circle;
 
     visuals.window_corner_radius = CornerRadius::same(8);
     visuals.window_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+    visuals.menu_corner_radius = CornerRadius::same(6);
 
     visuals.widgets.noninteractive.bg_fill = BG_PANEL;
     visuals.widgets.noninteractive.weak_bg_fill = BG_CARD;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(5);
 
-    // Distinct elevated slate for slider rails, checkboxes, and thumbs so they pop against BG_CARD.
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(52, 68, 96);
-    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(30, 42, 64);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_STRONG);
+    // Refined dark slate for buttons, slider rails, checkboxes, and inputs.
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(38, 52, 76);
+    visuals.widgets.inactive.weak_bg_fill = BG_CARD;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.2_f32, TEXT_PRIMARY);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(5);
 
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(66, 92, 132);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(50, 70, 102);
     visuals.widgets.hovered.weak_bg_fill = BG_CARD_HOVER;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.2_f32, ACCENT_CYAN);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT_CYAN);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(5);
 
-    visuals.widgets.active.bg_fill = ACCENT_CYAN;
-    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(38, 55, 84);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
+    visuals.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(56, 189, 248, 76);
+    visuals.widgets.active.weak_bg_fill = Color32::from_rgba_unmultiplied(56, 189, 248, 64);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT_CYAN);
     visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
-    visuals.widgets.active.corner_radius = CornerRadius::same(4);
+    visuals.widgets.active.corner_radius = CornerRadius::same(5);
+
+    visuals.widgets.open.bg_fill = Color32::from_rgb(30, 45, 70);
+    visuals.widgets.open.weak_bg_fill = BG_CARD_HOVER;
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, ACCENT_CYAN);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.2_f32, Color32::WHITE);
+    visuals.widgets.open.corner_radius = CornerRadius::same(5);
 
     style.visuals = visuals;
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-    style.spacing.button_padding = egui::vec2(8.0, 5.0);
-    style.spacing.slider_rail_height = 7.0;
+    style.spacing.button_padding = egui::vec2(8.0, 4.0);
+    style.spacing.slider_rail_height = 6.0;
     ctx.set_style(style);
 }
