@@ -6,8 +6,8 @@ use egui::{
 };
 use sim_core::{
     CableColor, Device, FloorZone, Link, LinkId, NodeId, NodeKind, NoteId, PacketVisualKind,
-    PortId, PowerLink, PowerLinkId, Rack, RackId, ServerRole, Simulation, StickyNote, ZoneColor,
-    ZoneId,
+    PortId, PortVlanMode, PowerLink, PowerLinkId, Rack, RackId, ServerRole, Simulation,
+    StickyNote, ZoneColor, ZoneId,
 };
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, BinaryHeap, HashMap};
@@ -72,6 +72,14 @@ pub struct WireOpacity {
     pub expanded: bool,
 }
 
+fn clamp_unit(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 impl WireOpacity {
     pub const fn all_full() -> Self {
         Self {
@@ -82,20 +90,19 @@ impl WireOpacity {
             orange: 1.0,
             red: 1.0,
             power: 1.0,
-            expanded: true,
+            expanded: false,
         }
     }
 
     pub fn for_cable(&self, color: CableColor) -> f32 {
-        match color {
+        clamp_unit(match color {
             CableColor::Cyan => self.cyan,
             CableColor::Yellow => self.yellow,
             CableColor::Green => self.green,
             CableColor::Violet => self.violet,
             CableColor::Orange => self.orange,
             CableColor::Red => self.red,
-        }
-        .clamp(0.0, 1.0)
+        })
     }
 
     pub fn for_cable_mut(&mut self, color: CableColor) -> &mut f32 {
@@ -130,7 +137,7 @@ impl WireOpacity {
     }
 
     pub fn set_all(&mut self, v: f32) {
-        let v = v.clamp(0.0, 1.0);
+        let v = clamp_unit(v);
         self.cyan = v;
         self.yellow = v;
         self.green = v;
@@ -168,10 +175,11 @@ impl WireOpacity {
 }
 
 fn fade_color(c: Color32, alpha: f32) -> Color32 {
+    let alpha = clamp_unit(alpha);
     if alpha >= 0.999 {
         return c;
     }
-    let a = ((c.a() as f32) * alpha.clamp(0.0, 1.0)).round() as u8;
+    let a = ((c.a() as f32) * alpha).round() as u8;
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
 
@@ -299,7 +307,7 @@ impl Default for CanvasState {
             dragging_power_waypoint: None,
             dragging_template: None,
             snap_to_grid: true,
-            show_minimap: true,
+            show_minimap: false,
             secondary_drag_moved: false,
             context_menu: None,
             cable_from: None,
@@ -576,25 +584,41 @@ impl CanvasState {
         }
         self.cable_from = None;
         self.power_from = None;
+        self.power_from_circuit = None;
         self.ping_source = None;
+        self.port_picker = None;
         self.context_menu = None;
         self.box_select = None;
         self.dragging_multi = None;
+        self.dragging_rack = None;
+        self.dragging_floor_node = None;
+        self.dragging_rack_node = None;
         self.dragging_zone = None;
         self.resizing_zone = None;
         self.dragging_note = None;
+        self.dragging_cable_waypoint = None;
+        self.dragging_power_waypoint = None;
+        self.dragging_template = None;
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>, color: Color32, now_secs: f64) {
         self.status_toast = Some((msg.into(), color, now_secs + 3.8));
     }
 
+    fn safe_zoom(&self) -> f32 {
+        if self.zoom.is_finite() && self.zoom > 0.05 {
+            self.zoom
+        } else {
+            1.0
+        }
+    }
+
     pub fn world_to_screen(&self, rect: Rect, world: Pos2) -> Pos2 {
-        rect.center() + (world.to_vec2() + self.pan) * self.zoom
+        rect.center() + (world.to_vec2() + self.pan) * self.safe_zoom()
     }
 
     pub fn screen_to_world(&self, rect: Rect, screen: Pos2) -> Pos2 {
-        ((screen - rect.center()) / self.zoom - self.pan).to_pos2()
+        ((screen - rect.center()) / self.safe_zoom() - self.pan).to_pos2()
     }
 
     pub fn rack_at_world_pos(&self, sim: &Simulation, world: Pos2) -> Option<RackId> {
@@ -628,6 +652,9 @@ impl CablePath {
         // Deduplicate nearly-identical consecutive points & remove collinear midpoints
         let mut corners: Vec<Pos2> = Vec::with_capacity(raw_corners.len());
         for &p in raw_corners {
+            if !p.x.is_finite() || !p.y.is_finite() {
+                continue;
+            }
             if corners.last().is_none_or(|prev| prev.distance(p) > 0.5) {
                 corners.push(p);
             }
@@ -693,12 +720,18 @@ impl CablePath {
             }
         }
 
-        pts.push(*clean.last().unwrap());
+        if let Some(&last) = clean.last() {
+            pts.push(last);
+        }
         Self::build(pts, vec![0])
     }
 
     fn from_waypoints(controls: Vec<Pos2>) -> Self {
         const SAMPLES_PER_SEG: usize = 14;
+        let controls: Vec<Pos2> = controls
+            .into_iter()
+            .filter(|p| p.x.is_finite() && p.y.is_finite())
+            .collect();
         let n = controls.len();
         if n < 2 {
             let p = controls.first().copied().unwrap_or(Pos2::ZERO);
@@ -735,12 +768,21 @@ impl CablePath {
         Self::build(pts, seg_starts)
     }
 
-    fn build(pts: Vec<Pos2>, seg_starts: Vec<usize>) -> Self {
+    fn build(mut pts: Vec<Pos2>, seg_starts: Vec<usize>) -> Self {
+        if pts.is_empty() {
+            pts.push(Pos2::ZERO);
+            pts.push(Pos2::ZERO);
+        } else if pts.len() == 1 {
+            pts.push(pts[0]);
+        }
         let mut cum_len = Vec::with_capacity(pts.len());
         let mut acc = 0.0_f32;
         cum_len.push(0.0);
         for w in pts.windows(2) {
-            acc += w[0].distance(w[1]);
+            let d = w[0].distance(w[1]);
+            if d.is_finite() {
+                acc += d;
+            }
             cum_len.push(acc);
         }
         Self {
@@ -761,7 +803,11 @@ impl CablePath {
 
     /// Evaluate position at normalized arc-length fraction `t` in `[0.0, 1.0]`.
     fn eval(&self, t: f32) -> Pos2 {
-        let target = t.clamp(0.0, 1.0) * self.total_len;
+        if self.pts.is_empty() {
+            return Pos2::ZERO;
+        }
+        let t = clamp_unit(t);
+        let target = t * self.total_len;
         let idx = match self
             .cum_len
             .binary_search_by(|v| v.partial_cmp(&target).unwrap_or(std::cmp::Ordering::Equal))
@@ -859,12 +905,19 @@ pub fn show_canvas(
         context_action: None,
         drop_template: None,
     };
+    let sub_tick_alpha = clamp_unit(sub_tick_alpha);
+    if !state.zoom.is_finite() || state.zoom <= 0.05 {
+        state.zoom = 1.0;
+    }
+    if !state.pan.x.is_finite() || !state.pan.y.is_finite() {
+        state.pan = Vec2::ZERO;
+    }
     let grid_snap = state.snap_to_grid && !ui.input(|i| i.modifiers.alt);
 
     let power_alpha = if tool_mode == ToolMode::PowerCord {
         1.0
     } else {
-        wire_opacity.power.clamp(0.0, 1.0)
+        clamp_unit(wire_opacity.power)
     };
     let power_interactive = power_alpha >= 0.30 || tool_mode == ToolMode::PowerCord;
     let cable_alpha_for = |color: CableColor| -> f32 {
@@ -905,14 +958,14 @@ pub fn show_canvas(
         state.secondary_drag_moved = false;
     }
     if response.dragged_by(egui::PointerButton::Middle) {
-        state.pan += response.drag_delta() / state.zoom;
+        state.pan += response.drag_delta() / state.safe_zoom();
         state.context_menu = None;
     }
     if response.dragged_by(egui::PointerButton::Secondary) {
         let delta = response.drag_delta();
         if delta.length_sq() > 0.25 {
             state.secondary_drag_moved = true;
-            state.pan += delta / state.zoom;
+            state.pan += delta / state.safe_zoom();
             state.context_menu = None;
         }
     }
@@ -1105,7 +1158,10 @@ pub fn show_canvas(
                                         Ok(nid) => {
                                             state.select_single_node(nid);
                                             outcome.topology_changed = true;
-                                            let rname = sim.racks[&rid].name.clone();
+                                            let rname = sim
+                                                .rack(rid)
+                                                .map(|r| r.name.clone())
+                                                .unwrap_or_else(|| "Rack".into());
                                             state.set_toast(
                                                 format!(
                                                     "Mounted {} in {} at {}U",
@@ -1463,12 +1519,20 @@ pub fn show_canvas(
             state.box_select = None;
             if let Some((lid, wp_idx)) = hovered_waypoint {
                 state.context_menu = None;
-                if let Some(link) = sim.links.get_mut(&lid) {
+                let removed = if let Some(link) = sim.links.get_mut(&lid) {
                     if wp_idx < link.waypoints.len() {
                         link.waypoints.remove(wp_idx);
-                        outcome.topology_changed = true;
-                        state.set_toast("Removed cable bend point", theme::TEXT_SECONDARY, now_secs);
+                        true
+                    } else {
+                        false
                     }
+                } else {
+                    false
+                };
+                if removed {
+                    sim.recompute_power_grid(false);
+                    outcome.topology_changed = true;
+                    state.set_toast("Removed cable bend point", theme::TEXT_SECONDARY, now_secs);
                 }
             } else if let Some((plid, wp_idx)) = hovered_power_waypoint {
                 state.context_menu = None;
@@ -1545,15 +1609,18 @@ pub fn show_canvas(
                 } else if tool_mode == ToolMode::Select
                     && hovered_port.is_none()
                     && hovered_power_socket.is_none()
+                    && hovered_breaker_lug.is_none()
                 {
                     if let Some(nid) = hovered_note {
-                        let world_mouse = state.screen_to_world(rect, mp);
-                        let note_pos = sim.notes[&nid].position;
-                        state.select_single_note(nid);
-                        state.dragging_note = Some((
-                            nid,
-                            Vec2::new(note_pos.x - world_mouse.x, note_pos.y - world_mouse.y),
-                        ));
+                        if let Some(note) = sim.notes.get(&nid) {
+                            let world_mouse = state.screen_to_world(rect, mp);
+                            let note_pos = note.position;
+                            state.select_single_note(nid);
+                            state.dragging_note = Some((
+                                nid,
+                                Vec2::new(note_pos.x - world_mouse.x, note_pos.y - world_mouse.y),
+                            ));
+                        }
                     } else if let Some((lid, seg_idx)) = hovered_link {
                         let world = snap_world_pos(state.screen_to_world(rect, mp), grid_snap);
                         state.select_single_link(lid);
@@ -1573,38 +1640,40 @@ pub fn show_canvas(
                             state.dragging_power_waypoint = Some((plid, insert_at));
                         }
                     } else if let Some(nid) = hovered_node {
-                        let is_floor = sim.devices[&nid].rack_mount.is_none();
-                        if is_floor && state.is_node_selected(nid) && state.is_multi_selection() {
-                            let world_mouse = state.screen_to_world(rect, mp);
-                            let racks: Vec<RackId> =
-                                state.selected_racks.iter().copied().collect();
-                            let floor_nodes: Vec<NodeId> = state
-                                .selected_nodes
-                                .iter()
-                                .copied()
-                                .filter(|id| {
-                                    sim.device(*id).is_some_and(|d| d.rack_mount.is_none())
-                                })
-                                .collect();
-                            state.dragging_multi = Some(MultiDragState {
-                                last_world: world_mouse,
-                                racks,
-                                floor_nodes,
-                            });
-                        } else {
-                            state.select_single_node(nid);
-                            if !is_floor {
-                                state.dragging_rack_node = Some(nid);
-                            } else {
+                        if let Some(dev) = sim.device(nid) {
+                            let is_floor = dev.rack_mount.is_none();
+                            let dev_pos = dev.position;
+                            if is_floor && state.is_node_selected(nid) && state.is_multi_selection() {
                                 let world_mouse = state.screen_to_world(rect, mp);
-                                let dev_pos = sim.devices[&nid].position;
-                                state.dragging_floor_node = Some((
-                                    nid,
-                                    Vec2::new(
-                                        dev_pos.x - world_mouse.x,
-                                        dev_pos.y - world_mouse.y,
-                                    ),
-                                ));
+                                let racks: Vec<RackId> =
+                                    state.selected_racks.iter().copied().collect();
+                                let floor_nodes: Vec<NodeId> = state
+                                    .selected_nodes
+                                    .iter()
+                                    .copied()
+                                    .filter(|id| {
+                                        sim.device(*id).is_some_and(|d| d.rack_mount.is_none())
+                                    })
+                                    .collect();
+                                state.dragging_multi = Some(MultiDragState {
+                                    last_world: world_mouse,
+                                    racks,
+                                    floor_nodes,
+                                });
+                            } else {
+                                state.select_single_node(nid);
+                                if !is_floor {
+                                    state.dragging_rack_node = Some(nid);
+                                } else {
+                                    let world_mouse = state.screen_to_world(rect, mp);
+                                    state.dragging_floor_node = Some((
+                                        nid,
+                                        Vec2::new(
+                                            dev_pos.x - world_mouse.x,
+                                            dev_pos.y - world_mouse.y,
+                                        ),
+                                    ));
+                                }
                             }
                         }
                     } else if let Some(rid) = hovered_rack {
@@ -1625,9 +1694,9 @@ pub fn show_canvas(
                                 racks,
                                 floor_nodes,
                             });
-                        } else {
+                        } else if let Some(rack) = sim.rack(rid) {
                             let world_mouse = state.screen_to_world(rect, mp);
-                            let rack_pos = sim.racks[&rid].position;
+                            let rack_pos = rack.position;
                             state.dragging_rack = Some((
                                 rid,
                                 Vec2::new(
@@ -1641,13 +1710,15 @@ pub fn show_canvas(
                         state.select_single_zone(zid);
                         state.resizing_zone = Some(zid);
                     } else if let Some(zid) = hovered_zone_header {
-                        let world_mouse = state.screen_to_world(rect, mp);
-                        let zpos = sim.zones[&zid].position;
-                        state.select_single_zone(zid);
-                        state.dragging_zone = Some((
-                            zid,
-                            Vec2::new(zpos.x - world_mouse.x, zpos.y - world_mouse.y),
-                        ));
+                        if let Some(zone) = sim.zones.get(&zid) {
+                            let world_mouse = state.screen_to_world(rect, mp);
+                            let zpos = zone.position;
+                            state.select_single_zone(zid);
+                            state.dragging_zone = Some((
+                                zid,
+                                Vec2::new(zpos.x - world_mouse.x, zpos.y - world_mouse.y),
+                            ));
+                        }
                     } else {
                         // Left-drag on empty canvas (or empty zone interior) -> Drag Box Select (Marquee)!
                         state.box_select = Some(BoxSelectState {
@@ -1798,6 +1869,7 @@ pub fn show_canvas(
             }
             let moved_anything = state.dragging_multi.is_some()
                 || state.dragging_cable_waypoint.is_some()
+                || state.dragging_power_waypoint.is_some()
                 || state.dragging_rack.is_some()
                 || state.dragging_floor_node.is_some()
                 || state.dragging_rack_node.is_some();
@@ -1837,6 +1909,7 @@ pub fn show_canvas(
             state.dragging_floor_node = None;
             if moved_anything {
                 sim.recompute_power_grid(false);
+                outcome.topology_changed = true;
             }
             if moved_annotation {
                 outcome.topology_changed = true;
@@ -1851,11 +1924,14 @@ pub fn show_canvas(
                 match tool_mode {
                     ToolMode::Select => {
                         if let Some((nid, slot, _)) = hovered_breaker_lug {
-                            handle_power_click_with_circuit(sim, state, nid, Some(slot), now_secs);
-                            outcome.topology_changed = true;
+                            if handle_power_click_with_circuit(sim, state, nid, Some(slot), now_secs)
+                            {
+                                outcome.topology_changed = true;
+                            }
                         } else if let Some((nid, _)) = hovered_power_socket {
-                            handle_power_click_with_circuit(sim, state, nid, None, now_secs);
-                            outcome.topology_changed = true;
+                            if handle_power_click_with_circuit(sim, state, nid, None, now_secs) {
+                                outcome.topology_changed = true;
+                            }
                         } else if let Some((nid, slot_opt)) = hovered_breaker_toggle {
                             let msg = match slot_opt {
                                 None => sim.toggle_main_breaker(nid),
@@ -1875,7 +1951,10 @@ pub fn show_canvas(
                             state.power_from = None;
                             state.power_from_circuit = None;
                         } else if let Some((nid, pid, _)) = hovered_port {
-                            handle_port_click(sim, state, nid, pid, active_cable_color, now_secs);
+                            if handle_port_click(sim, state, nid, pid, active_cable_color, now_secs)
+                            {
+                                outcome.topology_changed = true;
+                            }
                         } else if let Some(nid) = hovered_note {
                             state.select_single_note(nid);
                             state.cable_from = None;
@@ -1925,13 +2004,24 @@ pub fn show_canvas(
                     }
                     ToolMode::PatchCable => {
                         if let Some((nid, pid, _)) = hovered_port {
-                            handle_port_click(sim, state, nid, pid, active_cable_color, now_secs);
+                            if handle_port_click(sim, state, nid, pid, active_cable_color, now_secs)
+                            {
+                                outcome.topology_changed = true;
+                            }
                         } else if let Some(nid) = hovered_node {
-                            if let Some(mp) = pointer_pos {
-                                state.port_picker = Some(PortPickerPopup {
-                                    node_id: nid,
-                                    screen_pos: mp,
-                                });
+                            if let Some(dev) = sim.device(nid) {
+                                if dev.ports.is_empty() {
+                                    state.set_toast(
+                                        format!("{} has no network ports", dev.name),
+                                        theme::TEXT_SECONDARY,
+                                        now_secs,
+                                    );
+                                } else if let Some(mp) = pointer_pos {
+                                    state.port_picker = Some(PortPickerPopup {
+                                        node_id: nid,
+                                        screen_pos: mp,
+                                    });
+                                }
                             }
                         } else if let Some((lid, _)) = hovered_link {
                             state.select_single_link(lid);
@@ -1941,18 +2031,23 @@ pub fn show_canvas(
                     }
                     ToolMode::PowerCord => {
                         if let Some((nid, slot, _)) = hovered_breaker_lug {
-                            handle_power_click_with_circuit(sim, state, nid, Some(slot), now_secs);
-                            outcome.topology_changed = true;
+                            if handle_power_click_with_circuit(sim, state, nid, Some(slot), now_secs)
+                            {
+                                outcome.topology_changed = true;
+                            }
                         } else if let Some((nid, _)) = hovered_power_socket {
-                            handle_power_click_with_circuit(sim, state, nid, None, now_secs);
-                            outcome.topology_changed = true;
+                            if handle_power_click_with_circuit(sim, state, nid, None, now_secs) {
+                                outcome.topology_changed = true;
+                            }
                         } else if let Some(nid) = hovered_node {
-                            handle_power_click_with_circuit(sim, state, nid, None, now_secs);
-                            outcome.topology_changed = true;
+                            if handle_power_click_with_circuit(sim, state, nid, None, now_secs) {
+                                outcome.topology_changed = true;
+                            }
                         } else if let Some((plid, _)) = hovered_power_link {
                             state.select_single_power_link(plid);
                         } else {
                             state.power_from = None;
+                            state.power_from_circuit = None;
                         }
                     }
                     ToolMode::Ping => {
@@ -1985,7 +2080,10 @@ pub fn show_canvas(
                                     }
                                     state.ping_source = None;
                                 }
-                            } else if sim.devices[&nid].kind.is_layer2_switch() {
+                            } else if sim
+                                .device(nid)
+                                .is_some_and(|d| d.kind.is_layer2_switch())
+                            {
                                 state.set_toast(
                                     "Switches are Layer 2 only — pick an IP host or router as Ping source",
                                     theme::ACCENT_AMBER,
@@ -2052,14 +2150,17 @@ pub fn show_canvas(
         );
     }
 
-    // 7. Draw Expanding Visual Ripples (Delivery / ARP Resolved)
+    // 7. Draw Expanding Visual Ripples (Delivery / ARP Resolved / OSPF Convergence)
     for ripple in &sim.visual_ripples {
-        let Some((_, r)) = node_rects.iter().find(|(id, _)| *id == ripple.node_id) else {
+        let Some(&r) = node_rect_map.get(&ripple.node_id) else {
             continue;
         };
         let age = sim.current_tick.saturating_sub(ripple.tick) as f32 + sub_tick_alpha;
         let t = (age / 38.0).clamp(0.0, 1.0);
         let alpha = ((1.0 - t) * 200.0) as u8;
+        if alpha == 0 {
+            continue;
+        }
         let col = theme::packet_color(ripple.visual);
         let radius = (r.height() * 0.55) + t * 44.0 * state.zoom;
         painter.circle_stroke(
@@ -2070,6 +2171,35 @@ pub fn show_canvas(
                 Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), alpha),
             ),
         );
+        if ripple.visual == PacketVisualKind::Ospf {
+            // Extra crisp expanding emerald ring so OSPF convergence stands out unmistakably
+            let outer_radius = radius + (10.0 + t * 18.0) * state.zoom;
+            let outer_alpha = ((1.0 - t) * 165.0) as u8;
+            painter.circle_stroke(
+                r.center(),
+                outer_radius,
+                Stroke::new(
+                    1.6_f32 * (1.0 - t * 0.4),
+                    Color32::from_rgba_unmultiplied(
+                        theme::ACCENT_EMERALD.r(),
+                        theme::ACCENT_EMERALD.g(),
+                        theme::ACCENT_EMERALD.b(),
+                        outer_alpha,
+                    ),
+                ),
+            );
+            let inner_glow = ((1.0 - t) * 32.0) as u8;
+            painter.circle_filled(
+                r.center(),
+                radius * 0.92,
+                Color32::from_rgba_unmultiplied(
+                    theme::ACCENT_EMERALD.r(),
+                    theme::ACCENT_EMERALD.g(),
+                    theme::ACCENT_EMERALD.b(),
+                    inner_glow,
+                ),
+            );
+        }
     }
 
     // 8. Draw Devices (always 100% readable — wire opacity sliders only control wires!)
@@ -2097,7 +2227,7 @@ pub fn show_canvas(
                 .power_links
                 .values()
                 .filter(|pl| pl.target_node == *nid)
-                .map(|pl| sim.device(pl.source_node).is_some_and(|d| d.is_powered()));
+                .map(|pl| sim.power_link_is_live(pl.id));
             (feeds.next(), feeds.next())
         } else {
             (None, None)
@@ -2161,6 +2291,11 @@ pub fn show_canvas(
                 c_port,
             );
         }
+    }
+
+    if state.ping_source.is_some_and(|nid| node_rect_map.contains_key(&nid)) {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(50));
     }
 
     // 8.2. Draw AC Power Socket handles on devices (controlled exclusively by the Power layer!)
@@ -2350,7 +2485,7 @@ pub fn show_canvas(
                 draw_pill_label(
                     &painter,
                     curve.eval(0.5),
-                    &format!("⚡ {sname}{cb_tag} -> {dname} ({w}W)"),
+                    &format!("AC {sname}{cb_tag} -> {dname} ({w}W)"),
                     core_col,
                 );
             }
@@ -2358,6 +2493,7 @@ pub fn show_canvas(
     }
 
     // 9. Draw Colored Patch Cables ON TOP of faceplates (per-color wire opacity!)
+    let mut has_saturated_link = false;
     for link in sim.links.values() {
         let Some(curve) = link_curves.get(&link.id) else {
             continue;
@@ -2373,6 +2509,11 @@ pub fn show_canvas(
         let health = sim.link_health(link.id);
         let poe_issue = sim.link_poe_issue(link.id);
         let spec = link.color.spec();
+        let is_link_saturated =
+            link.up && health.is_ok() && link.utilization_pct >= 90.0 && link.saturated_drops > 0;
+        if is_link_saturated {
+            has_saturated_link = true;
+        }
 
         let jacket = theme::cable_color(link.color);
         let fault_cable = !health.is_ok();
@@ -2417,6 +2558,27 @@ pub fn show_canvas(
             ),
             Vec2::new(0.0, 2.5),
         );
+
+        if is_link_saturated {
+            let sat_pulse = 0.5_f32 + 0.5_f32 * (now_secs * 6.0).sin() as f32;
+            let sat_r = 251_u8.saturating_sub((12.0 * sat_pulse) as u8);
+            let sat_g = 191_u8.saturating_sub((123.0 * sat_pulse) as u8);
+            let sat_b = 36_u8.saturating_add((32.0 * sat_pulse) as u8);
+            let sat_col = Color32::from_rgba_unmultiplied(
+                sat_r,
+                sat_g,
+                sat_b,
+                (55.0 + 75.0 * sat_pulse) as u8,
+            );
+            curve.draw(
+                &painter,
+                fade_stroke(
+                    Stroke::new(width + 5.5_f32 + 2.0_f32 * sat_pulse, sat_col),
+                    eff_alpha,
+                ),
+                Vec2::ZERO,
+            );
+        }
 
         if is_selected || has_traffic || fault_cable {
             let glow_col = if fault_cable {
@@ -2549,13 +2711,10 @@ pub fn show_canvas(
                 8.0,
                 fade_stroke(Stroke::new(1.5_f32, theme::ACCENT_AMBER), eff_alpha),
             );
-            painter.text(
-                mid,
-                Align2::CENTER_CENTER,
-                "⚡",
-                FontId::proportional(10.0),
-                fade_color(theme::ACCENT_AMBER, eff_alpha),
-            );
+            let bolt = fade_stroke(Stroke::new(1.5_f32, theme::ACCENT_AMBER), eff_alpha);
+            painter.line_segment([mid + Vec2::new(1.2, -4.4), mid + Vec2::new(-2.0, 0.3)], bolt);
+            painter.line_segment([mid + Vec2::new(-2.0, 0.3), mid + Vec2::new(2.0, 0.3)], bolt);
+            painter.line_segment([mid + Vec2::new(2.0, 0.3), mid + Vec2::new(-1.2, 4.4)], bolt);
         }
 
         if is_selected || is_hovered {
@@ -2574,35 +2733,73 @@ pub fn show_canvas(
                 draw_pill_label(
                     &painter,
                     curve.eval(0.5),
-                    &format!("⚠ {badge} ({run_m})"),
+                    &format!("! {badge} ({run_m})"),
                     theme::ACCENT_RED,
                 );
             } else if poe_issue.is_some() {
                 let tag = if spec.poe_max_watts == 0 {
-                    format!("⚠ NO PoE ({})", link.color.short_type())
+                    format!("! NO PoE ({})", link.color.short_type())
                 } else {
-                    format!("⚠ PoE > {}W MAX", spec.poe_max_watts)
+                    format!("! PoE > {}W MAX", spec.poe_max_watts)
                 };
                 draw_pill_label(&painter, curve.eval(0.5), &tag, theme::ACCENT_AMBER);
             } else if let Some((_, _, poe_w)) = sim.link_poe_watts(link.id) {
-                draw_pill_label(
-                    &painter,
-                    curve.eval(0.5),
-                    &format!("{} • {}t • ⚡{}W", spec.speed_label, link.latency_ticks, poe_w),
-                    theme::ACCENT_POWER_LIVE,
-                );
+                let (throughput, is_sat) = format_link_throughput(link);
+                let label = if is_sat {
+                    format!("{throughput} \u{2022} PoE {poe_w}W")
+                } else {
+                    format!("{throughput} \u{2022} {}t \u{2022} PoE {poe_w}W", link.latency_ticks)
+                };
+                let border = if is_sat && link.saturated_drops > 0 {
+                    theme::ACCENT_RED
+                } else if is_sat {
+                    theme::ACCENT_AMBER
+                } else {
+                    theme::ACCENT_POWER_LIVE
+                };
+                draw_pill_label(&painter, curve.eval(0.5), &label, border);
             } else {
-                draw_pill_label(
-                    &painter,
-                    curve.eval(0.5),
-                    &format!(
-                        "{} • {} • {}t • {run_m}",
+                let (throughput, is_sat) = format_link_throughput(link);
+                let label = if is_sat {
+                    format!("{} \u{2022} {throughput}", link.color.short_type())
+                } else {
+                    format!(
+                        "{} \u{2022} {throughput} \u{2022} {}t \u{2022} {run_m}",
                         link.color.short_type(),
-                        spec.speed_label,
                         link.latency_ticks
-                    ),
-                    jacket,
+                    )
+                };
+                let border = if is_sat && link.saturated_drops > 0 {
+                    theme::ACCENT_RED
+                } else if is_sat {
+                    theme::ACCENT_AMBER
+                } else {
+                    jacket
+                };
+                draw_pill_label(&painter, curve.eval(0.5), &label, border);
+            }
+        } else if is_link_saturated {
+            if state.zoom >= 0.55 && eff_alpha >= 0.35 {
+                let mid = curve.eval(0.5);
+                let sat_pulse = 0.5_f32 + 0.5_f32 * (now_secs * 6.0).sin() as f32;
+                let border_col = if sat_pulse > 0.5 {
+                    theme::ACCENT_RED
+                } else {
+                    theme::ACCENT_AMBER
+                };
+                let text_col = fade_color(Color32::from_rgb(254, 226, 226), eff_alpha);
+                let galley =
+                    painter.layout_no_wrap("SAT".to_string(), FontId::monospace(8.8), text_col);
+                let badge_rect =
+                    Rect::from_center_size(mid, galley.size() + Vec2::new(8.0, 4.0));
+                painter.rect(
+                    badge_rect,
+                    CornerRadius::same(4),
+                    fade_color(Color32::from_rgba_unmultiplied(69, 10, 10, 225), eff_alpha),
+                    fade_stroke(Stroke::new(1.2_f32, border_col), eff_alpha),
+                    StrokeKind::Middle,
                 );
+                painter.galley(badge_rect.center() - galley.size() * 0.5, galley, text_col);
             }
         } else if let Some((_, _, poe_w)) = sim.link_poe_watts(link.id) {
             if state.zoom >= 0.72 && eff_alpha >= 0.4 {
@@ -2624,6 +2821,30 @@ pub fn show_canvas(
             }
         }
     }
+    if has_saturated_link {
+        ui.ctx().request_repaint();
+    }
+
+    // 9.2. Pulsing Crimson/Amber Warning Arcs on Active Broadcast-Storm Loops
+    draw_storm_loop_overlays(&painter, ui.ctx(), sim, &link_curves, state.zoom, now_secs);
+
+    // 9.4. Crisp Port Micro-Badges (VLAN V10/V20/TRK + STP Amber BLK) drawn cleanly above cable boots
+    draw_port_phase2_overlays(
+        &painter,
+        sim,
+        &node_rects,
+        state.dragging_rack_node,
+        state.zoom,
+    );
+
+    // 9.5. Active Site-to-Site VPN Tunnel Arcs (dashed translucent violet Bezier + LOCK / VPN pill)
+    draw_vpn_tunnel_overlays(
+        &painter,
+        sim,
+        &node_rect_map,
+        state.zoom,
+        wire_opacity.for_cable(CableColor::Violet),
+    );
 
     // 10. Live Patch-Cable / Power-Cord preview or Ping targeting line
     if let Some((from_n, from_p)) = state.cable_from {
@@ -2649,7 +2870,7 @@ pub fn show_canvas(
             let run_m = active_cable_color.format_run_meters(run_px);
             let preview_txt = if over_reach {
                 format!(
-                    "⚠ {} {run_m} > {} MAX",
+                    "! {} {run_m} > {} MAX",
                     active_cable_color.short_type(),
                     spec.max_reach_label
                 )
@@ -2702,7 +2923,7 @@ pub fn show_canvas(
                 draw_pill_label(
                     &painter,
                     Pos2::new((start.x + snap_end.x) * 0.5, (start.y + snap_end.y) * 0.5 - 14.0),
-                    &format!("⚡ Circuit CB-{slot}"),
+                    &format!("AC Circuit CB-{slot}"),
                     theme::ACCENT_POWER_LIVE,
                 );
             }
@@ -2728,6 +2949,7 @@ pub fn show_canvas(
     }
 
     // 11. Animated In-Flight Packet Orbs gliding along Patch Cables (respecting each wire color's opacity!)
+    let mut has_pulsing_orb = false;
     for flight in &sim.in_flight {
         let Some(base_curve) = link_curves.get(&flight.link_id) else {
             continue;
@@ -2738,6 +2960,9 @@ pub fn show_canvas(
         let p_alpha = cable_alpha_for(link.color);
         if p_alpha <= 0.01 {
             continue;
+        }
+        if matches!(flight.visual, PacketVisualKind::Ddos | PacketVisualKind::Ospf) {
+            has_pulsing_orb = true;
         }
 
         let forward = flight.from_node == link.node_a && flight.from_port == link.port_a;
@@ -2755,35 +2980,43 @@ pub fn show_canvas(
             let trail_pos = eval_dir(trail_t);
             let trail_alpha = (((115 - step * 28).max(15) as f32) * p_alpha).round() as u8;
             let trail_r = (5.4 - step as f32 * 1.1) * state.zoom.clamp(0.7, 1.3);
-            painter.circle_filled(
-                trail_pos,
-                trail_r,
-                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), trail_alpha),
-            );
+            let trail_col =
+                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), trail_alpha);
+            match flight.visual {
+                PacketVisualKind::Video | PacketVisualKind::Vpn => {
+                    draw_diamond_filled(&painter, trail_pos, trail_r * 1.05, trail_col);
+                }
+                PacketVisualKind::Backup => {
+                    painter.rect_filled(
+                        Rect::from_center_size(trail_pos, Vec2::splat(trail_r * 1.7)),
+                        CornerRadius::same(1),
+                        trail_col,
+                    );
+                }
+                PacketVisualKind::Ospf => {
+                    painter.circle_filled(trail_pos, trail_r * 0.9, trail_col);
+                }
+                _ => {
+                    painter.circle_filled(trail_pos, trail_r, trail_col);
+                }
+            }
         }
 
         let pos = eval_dir(t);
         let orb_r = 6.2 * state.zoom.clamp(0.75, 1.35);
-        painter.circle_filled(
+        draw_packet_orb(
+            &painter,
             pos,
-            orb_r * 2.1,
-            Color32::from_rgba_unmultiplied(
-                col.r(),
-                col.g(),
-                col.b(),
-                (50.0 * p_alpha).round() as u8,
-            ),
+            orb_r,
+            flight.visual,
+            col,
+            core,
+            p_alpha,
+            now_secs,
         );
-        painter.circle_filled(pos, orb_r, col);
-        painter.circle_filled(pos, orb_r * 0.48, core);
 
         if state.zoom >= 0.58 && p_alpha >= 0.4 {
-            let short_tag = match flight.visual {
-                PacketVisualKind::IcmpRequest => "ICMP",
-                PacketVisualKind::IcmpReply => "REPLY",
-                PacketVisualKind::Arp => "ARP",
-                PacketVisualKind::ErrorOrDrop => "ERR",
-            };
+            let short_tag = packet_short_tag(flight.visual, flight.frame.protocol_label());
             draw_pill_label(
                 &painter,
                 pos + Vec2::new(0.0, -15.0 * state.zoom.clamp(0.8, 1.2)),
@@ -2792,15 +3025,21 @@ pub fn show_canvas(
             );
         }
     }
+    if has_pulsing_orb {
+        ui.ctx().request_repaint();
+    }
 
     // 12. Visual Drop Shockwaves & Floating Drop Reason Pills
     for drop_ev in &sim.visual_drops {
-        let Some((_, r)) = node_rects.iter().find(|(id, _)| *id == drop_ev.node_id) else {
+        let Some(&r) = node_rect_map.get(&drop_ev.node_id) else {
             continue;
         };
         let age = sim.current_tick.saturating_sub(drop_ev.tick) as f32 + sub_tick_alpha;
         let t = (age / 65.0).clamp(0.0, 1.0);
         let alpha = ((1.0 - t) * 240.0) as u8;
+        if alpha == 0 {
+            continue;
+        }
 
         let ring_r = (r.height() * 0.5) + (t * 36.0 * state.zoom);
         painter.circle_stroke(
@@ -2828,6 +3067,51 @@ pub fn show_canvas(
             galley,
             Color32::from_rgba_unmultiplied(254, 226, 226, alpha),
         );
+    }
+
+    // 12.5. Floating Emerald "OSPF" Convergence Tags above expanding OSPF ripples
+    for ripple in &sim.visual_ripples {
+        if ripple.visual != PacketVisualKind::Ospf {
+            continue;
+        }
+        let Some(&r) = node_rect_map.get(&ripple.node_id) else {
+            continue;
+        };
+        let age = sim.current_tick.saturating_sub(ripple.tick) as f32 + sub_tick_alpha;
+        let t = (age / 38.0).clamp(0.0, 1.0);
+        let fade = (1.0 - t).clamp(0.0, 1.0);
+        if fade <= 0.02 {
+            continue;
+        }
+        let alpha = (fade * 235.0).round() as u8;
+        let bg_alpha = (fade * 215.0).round() as u8;
+        let tag_pos = Pos2::new(
+            r.center().x,
+            r.top() - (13.0 + t * 18.0) * state.zoom.clamp(0.75, 1.3),
+        );
+        let text_col = Color32::from_rgba_unmultiplied(167, 243, 208, alpha);
+        let galley = painter.layout_no_wrap(
+            "OSPF".to_string(),
+            FontId::monospace(9.8),
+            text_col,
+        );
+        let pill_rect = Rect::from_center_size(tag_pos, galley.size() + Vec2::new(10.0, 5.0));
+        painter.rect(
+            pill_rect,
+            CornerRadius::same(6),
+            Color32::from_rgba_unmultiplied(10, 32, 26, bg_alpha),
+            Stroke::new(
+                1.1_f32,
+                Color32::from_rgba_unmultiplied(
+                    theme::ACCENT_EMERALD.r(),
+                    theme::ACCENT_EMERALD.g(),
+                    theme::ACCENT_EMERALD.b(),
+                    alpha,
+                ),
+            ),
+            StrokeKind::Middle,
+        );
+        painter.galley(pill_rect.center() - galley.size() * 0.5, galley, text_col);
     }
 
     // 12.5. Draw Sticky Notes (crisp dark-card annotations on top of zones/cables, below HUD/menus)
@@ -2880,8 +3164,39 @@ pub fn show_canvas(
                 } else {
                     "OPEN RJ45"
                 };
-                let tip = format!("{}:{} • {} • {}", dev.name, port.name, ip_str, status);
-                draw_pill_label(&painter, anchor + Vec2::new(0.0, 20.0), &tip, theme::ACCENT_CYAN);
+                let mut parts = vec![format!("{}:{}", dev.name, port.name), ip_str];
+                let vlan_vis = port_vlan_visual(dev, port);
+                if vlan_vis.is_some() {
+                    if !port.sub_interfaces.is_empty() {
+                        let vids: Vec<String> = port
+                            .sub_interfaces
+                            .iter()
+                            .map(|s| format!("V{}", s.vlan_id))
+                            .collect();
+                        parts.push(format!("TRK ({})", vids.join(",")));
+                    } else {
+                        parts.push(port.vlan_mode.display_label());
+                    }
+                }
+                let is_stp_blocked =
+                    dev.is_powered() && port.admin_up && port.stp_role.is_blocking();
+                if dev.stp_enabled
+                    && dev.is_powered()
+                    && port.admin_up
+                    && port.link_id.is_some()
+                {
+                    parts.push(format!("STP {}", port.stp_role.short_code()));
+                }
+                parts.push(status.to_string());
+                let tip = parts.join(" • ");
+                let border_col = if is_stp_blocked {
+                    theme::ACCENT_AMBER
+                } else if let Some((vcol, _)) = vlan_vis {
+                    vcol
+                } else {
+                    theme::ACCENT_CYAN
+                };
+                draw_pill_label(&painter, anchor + Vec2::new(0.0, 20.0), &tip, border_col);
             }
         }
     }
@@ -2891,54 +3206,65 @@ pub fn show_canvas(
     let mut close_picker = false;
     if let Some(picker) = &state.port_picker {
         if let Some(dev) = sim.device(picker.node_id) {
-            let popup_pos = Pos2::new(
-                picker.screen_pos.x.min(rect.right() - 205.0),
-                picker.screen_pos.y.min(rect.bottom() - 190.0),
-            );
-            egui::Area::new(egui::Id::new("port_picker_popup"))
-                .fixed_pos(popup_pos)
-                .order(egui::Order::Foreground)
-                .show(ui.ctx(), |ui| {
-                    egui::Frame::new()
-                        .fill(theme::BG_CARD)
-                        .stroke(Stroke::new(1.5_f32, theme::cable_color(active_cable_color)))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(8.0)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!("Patch RJ45 — {}", dev.name))
-                                        .strong()
-                                        .size(12.0)
-                                        .color(theme::cable_color(active_cable_color)),
-                                );
-                                if ui.small_button("×").clicked() {
-                                    close_picker = true;
-                                }
-                            });
-                            ui.separator();
-                            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                                for p in &dev.ports {
-                                    let connected = p.link_id.is_some();
-                                    let label = if connected {
-                                        format!("{} (patched)", p.name)
-                                    } else if let Some(ip) = p.ip {
-                                        format!("{} ({})", p.name, ip)
-                                    } else {
-                                        format!("{} (open)", p.name)
-                                    };
-                                    let btn = ui.add_enabled(
-                                        !connected,
-                                        egui::Button::new(RichText::new(label).monospace().size(11.5)),
+            if dev.ports.is_empty() {
+                close_picker = true;
+            } else {
+                let min_x = rect.left() + 6.0;
+                let max_x = (rect.right() - 205.0).max(min_x);
+                let min_y = rect.top() + 6.0;
+                let max_y = (rect.bottom() - 190.0).max(min_y);
+                let popup_pos = Pos2::new(
+                    picker.screen_pos.x.clamp(min_x, max_x),
+                    picker.screen_pos.y.clamp(min_y, max_y),
+                );
+                egui::Area::new(egui::Id::new("port_picker_popup"))
+                    .fixed_pos(popup_pos)
+                    .constrain_to(rect)
+                    .order(egui::Order::Foreground)
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::new()
+                            .fill(theme::BG_CARD)
+                            .stroke(Stroke::new(1.5_f32, theme::cable_color(active_cable_color)))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(8.0)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("Patch RJ45 — {}", dev.name))
+                                            .strong()
+                                            .size(12.0)
+                                            .color(theme::cable_color(active_cable_color)),
                                     );
-                                    if btn.clicked() {
-                                        picked_port = Some((picker.node_id, p.id));
+                                    if ui.small_button("×").clicked() {
                                         close_picker = true;
                                     }
-                                }
+                                });
+                                ui.separator();
+                                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                                    for p in &dev.ports {
+                                        let connected = p.link_id.is_some();
+                                        let label = if connected {
+                                            format!("{} (patched)", p.name)
+                                        } else if let Some(ip) = p.ip {
+                                            format!("{} ({})", p.name, ip)
+                                        } else {
+                                            format!("{} (open)", p.name)
+                                        };
+                                        let btn = ui.add_enabled(
+                                            !connected,
+                                            egui::Button::new(
+                                                RichText::new(label).monospace().size(11.5),
+                                            ),
+                                        );
+                                        if btn.clicked() {
+                                            picked_port = Some((picker.node_id, p.id));
+                                            close_picker = true;
+                                        }
+                                    }
+                                });
                             });
-                        });
-                });
+                    });
+            }
         } else {
             close_picker = true;
         }
@@ -2947,7 +3273,9 @@ pub fn show_canvas(
         state.port_picker = None;
     }
     if let Some((nid, pid)) = picked_port {
-        handle_port_click(sim, state, nid, pid, active_cable_color, now_secs);
+        if handle_port_click(sim, state, nid, pid, active_cable_color, now_secs) {
+            outcome.topology_changed = true;
+        }
     }
 
     // 15.5. Draw Drag Box Select (Marquee) overlay with live hit preview
@@ -2992,7 +3320,15 @@ pub fn show_canvas(
     }
 
     // 16. Canvas Overlay HUD + Interactive Wire Opacity Mixer + Corner Minimap HUD
-    draw_canvas_hud(&painter, rect, state, tool_mode, active_cable_color, now_secs);
+    draw_canvas_hud(
+        &painter,
+        ui.ctx(),
+        rect,
+        state,
+        tool_mode,
+        active_cable_color,
+        now_secs,
+    );
     show_wire_opacity_hud(ui.ctx(), rect, wire_opacity);
     show_minimap_hud(ui.ctx(), rect, sim, state, now_secs);
 
@@ -3117,7 +3453,7 @@ fn show_wire_opacity_hud(ctx: &egui::Context, canvas_rect: Rect, wires: &mut Wir
                         if ui
                             .selectable_label(
                                 pwr_solo,
-                                RichText::new("⚡ Power")
+                                RichText::new("• Power")
                                     .size(10.5)
                                     .strong()
                                     .color(if pwr_solo {
@@ -3201,26 +3537,32 @@ fn handle_power_click_with_circuit(
     node_id: NodeId,
     clicked_circuit: Option<u8>,
     now_secs: f64,
-) {
+) -> bool {
     if let Some(from_node) = state.power_from {
         if from_node == node_id {
             state.power_from = None;
             state.power_from_circuit = None;
-            return;
+            return false;
         }
+        let (Some(from_kind), Some(to_kind)) = (
+            sim.device(from_node).map(|d| d.kind),
+            sim.device(node_id).map(|d| d.kind),
+        ) else {
+            state.power_from = None;
+            state.power_from_circuit = None;
+            return false;
+        };
         let from_circuit = state.power_from_circuit;
-        let both_relay = sim.devices[&from_node].kind.can_supply_power()
-            && sim.devices[&from_node].kind.requires_power_input()
-            && sim.devices[&node_id].kind.can_supply_power()
-            && sim.devices[&node_id].kind.requires_power_input();
+        let both_relay = from_kind.can_supply_power()
+            && from_kind.requires_power_input()
+            && to_kind.can_supply_power()
+            && to_kind.requires_power_input();
 
-        let (mut src, mut dst, mut slot) = if sim.devices[&from_node].kind.can_supply_power()
-            && sim.devices[&node_id].kind.requires_power_input()
+        let (mut src, mut dst, mut slot) = if from_kind.can_supply_power()
+            && to_kind.requires_power_input()
         {
             (from_node, node_id, from_circuit)
-        } else if sim.devices[&node_id].kind.can_supply_power()
-            && sim.devices[&from_node].kind.requires_power_input()
-        {
+        } else if to_kind.can_supply_power() && from_kind.requires_power_input() {
             (node_id, from_node, clicked_circuit)
         } else {
             (from_node, node_id, from_circuit)
@@ -3232,8 +3574,8 @@ fn handle_power_click_with_circuit(
         let mut res = sim.connect_power_on_circuit(src, dst, slot);
         if res.is_err()
             && both_relay
-            && sim.devices[&src].kind == NodeKind::Ats
-            && sim.devices[&dst].kind != NodeKind::Ats
+            && sim.device(src).is_some_and(|d| d.kind == NodeKind::Ats)
+            && sim.device(dst).is_some_and(|d| d.kind != NodeKind::Ats)
             && sim.power_input_link(dst).is_some()
         {
             std::mem::swap(&mut src, &mut dst);
@@ -3245,18 +3587,24 @@ fn handle_power_click_with_circuit(
             res = sim.connect_power_on_circuit(src, dst, slot);
         }
 
-        match res {
+        let created = match res {
             Ok(plid) => {
                 state.select_single_power_link(plid);
-                let sname = sim.devices[&src].name.clone();
-                let dname = sim.devices[&dst].name.clone();
+                let sname = sim
+                    .device(src)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| "?".into());
+                let dname = sim
+                    .device(dst)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| "?".into());
                 let cb_suffix = sim
                     .power_links
                     .get(&plid)
                     .and_then(|pl| pl.source_circuit)
                     .map(|s| format!(" [CB-{s}]"))
                     .unwrap_or_default();
-                let ats_feed_count = if sim.devices[&dst].kind == NodeKind::Ats {
+                let ats_feed_count = if sim.device(dst).is_some_and(|d| d.kind == NodeKind::Ats) {
                     sim.power_links
                         .values()
                         .filter(|pl| pl.target_node == dst)
@@ -3265,50 +3613,56 @@ fn handle_power_click_with_circuit(
                     0
                 };
                 let msg = if ats_feed_count >= 2 {
-                    format!("⚡ Dual-feed ATS connected: {sname}{cb_suffix} -> {dname} (A/B Redundant)")
+                    format!("AC Dual-feed ATS connected: {sname}{cb_suffix} -> {dname} (A/B Redundant)")
                 } else {
-                    format!("⚡ Power cord plugged: {sname}{cb_suffix} -> {dname}")
+                    format!("Power cord plugged: {sname}{cb_suffix} -> {dname}")
                 };
                 state.set_toast(msg, theme::ACCENT_POWER_LIVE, now_secs);
+                true
             }
-            Err(err) => state.set_toast(err, theme::ACCENT_RED, now_secs),
-        }
+            Err(err) => {
+                state.set_toast(err, theme::ACCENT_RED, now_secs);
+                false
+            }
+        };
         state.power_from = None;
         state.power_from_circuit = None;
+        created
     } else {
-        if sim.devices[&node_id].kind == NodeKind::Cloud {
+        let Some(dev) = sim.device(node_id) else {
+            return false;
+        };
+        if dev.kind == NodeKind::Cloud {
             state.set_toast(
                 "Cloud / Internet is externally powered",
                 theme::TEXT_SECONDARY,
                 now_secs,
             );
-            return;
+            return false;
         }
-        if sim.devices[&node_id].kind.is_passive() {
+        if dev.kind.is_passive() {
             state.set_toast(
-                format!(
-                    "{} is passive hardware — no AC power required",
-                    sim.devices[&node_id].name
-                ),
+                format!("{} is passive hardware — no AC power required", dev.name),
                 theme::TEXT_SECONDARY,
                 now_secs,
             );
-            return;
+            return false;
         }
-        if sim.devices[&node_id].kind.is_poe_pd() {
+        if dev.kind.is_poe_pd() {
             state.set_toast(
                 format!(
                     "{} is PoE-powered — connect an Ethernet patch cable from a PoE+ Switch or PoE++ Injector!",
-                    sim.devices[&node_id].name
+                    dev.name
                 ),
                 theme::ACCENT_POWER_LIVE,
                 now_secs,
             );
-            return;
+            return false;
         }
         state.power_from = Some(node_id);
         state.power_from_circuit = clicked_circuit;
         state.select_single_node(node_id);
+        false
     }
 }
 
@@ -3319,20 +3673,26 @@ fn handle_port_click(
     port_id: PortId,
     cable_color: CableColor,
     now_secs: f64,
-) {
+) -> bool {
     if let Some((from_node, from_port)) = state.cable_from {
         if from_node == node_id && from_port == port_id {
             state.cable_from = None;
-            return;
+            return false;
         }
-        match sim.connect_ports_with_color(from_node, from_port, node_id, port_id, cable_color) {
+        let created = match sim.connect_ports_with_color(
+            from_node,
+            from_port,
+            node_id,
+            port_id,
+            cable_color,
+        ) {
             Ok(lid) => {
                 state.select_single_link(lid);
                 let health = sim.link_health(lid);
                 if let Some(reason) = health.reason() {
-                    state.set_toast(format!("⚠ {reason}"), theme::ACCENT_RED, now_secs);
+                    state.set_toast(format!("Warning: {reason}"), theme::ACCENT_RED, now_secs);
                 } else if let Some(poe_issue) = sim.link_poe_issue(lid) {
-                    state.set_toast(format!("⚡ {poe_issue}"), theme::ACCENT_AMBER, now_secs);
+                    state.set_toast(format!("PoE: {poe_issue}"), theme::ACCENT_AMBER, now_secs);
                 } else {
                     state.set_toast(
                         format!("Plugged {}", cable_color.label()),
@@ -3340,12 +3700,15 @@ fn handle_port_click(
                         now_secs,
                     );
                 }
+                true
             }
             Err(err) => {
                 state.set_toast(err, theme::ACCENT_RED, now_secs);
+                false
             }
-        }
+        };
         state.cable_from = None;
+        created
     } else {
         let already_used = sim
             .device(node_id)
@@ -3360,6 +3723,7 @@ fn handle_port_click(
         } else {
             state.cable_from = Some((node_id, port_id));
         }
+        false
     }
 }
 
@@ -3378,12 +3742,13 @@ fn rack_slot_screen_rect(rack_rect: Rect, zoom: f32, start_u: u8, height_u: u8) 
     let header = RACK_HEADER_H * zoom;
     let slot_h = RACK_SLOT_H * zoom;
     let pad = RACK_SLOT_PAD * zoom;
+    let h_u = height_u.max(1);
 
     let top = rack_rect.top() + header + (start_u.saturating_sub(1)) as f32 * slot_h + pad;
-    let bottom = top + height_u as f32 * slot_h - pad * 2.0;
+    let bottom = (top + h_u as f32 * slot_h - pad * 2.0).max(top + 1.0);
     Rect::from_min_max(
         Pos2::new(rack_rect.left() + rail, top),
-        Pos2::new(rack_rect.right() - rail, bottom),
+        Pos2::new((rack_rect.right() - rail).max(rack_rect.left() + rail + 1.0), bottom),
     )
 }
 
@@ -3404,6 +3769,9 @@ fn find_rack_slot_under_cursor(
         let zoom = r_rect.width() / RACK_WIDTH;
         let bay_top = r_rect.top() + RACK_HEADER_H * zoom;
         let slot_h = RACK_SLOT_H * zoom;
+        if !slot_h.is_finite() || slot_h <= 1e-3 {
+            continue;
+        }
         let rel_y = cursor.y - bay_top;
         if rel_y < -slot_h * 0.3 {
             continue;
@@ -3436,7 +3804,7 @@ fn breaker_panel_layout(rect: Rect, zoom: f32) -> (Rect, [Rect; 6], [Pos2; 6]) {
     let rows_top = rect.top() + 56.0 * zoom;
     let rows_bottom = rect.bottom() - 21.0 * zoom;
     let gap = 2.6 * zoom;
-    let row_h = ((rows_bottom - rows_top - gap * 5.0) / 6.0).max(4.0);
+    let row_h = ((rows_bottom - rows_top - gap * 5.0) / 6.0).max(1.5);
     let mut rows = [Rect::NOTHING; 6];
     let mut lugs = [Pos2::ZERO; 6];
     for i in 0..6 {
@@ -3468,6 +3836,25 @@ fn device_screen_rect(
     Rect::from_center_size(center, size)
 }
 
+fn rack_dense_port_vertical_pads(total: usize, height: f32) -> (f32, f32) {
+    if total <= 12 {
+        (height * 0.05, height * 0.04)
+    } else {
+        (height * 0.09, height * 0.07)
+    }
+}
+
+fn rack_dense_port_row_pitch(chassis_rect: Rect, total: usize) -> f32 {
+    if total <= 8 {
+        return chassis_rect.height();
+    }
+    let cols = if total <= 12 { 6usize } else { 8usize };
+    let rows = total.div_ceil(cols).max(1);
+    let (top_pad, bot_pad) = rack_dense_port_vertical_pads(total, chassis_rect.height());
+    let usable_h = (chassis_rect.height() - top_pad - bot_pad).max(1.0);
+    usable_h / rows as f32
+}
+
 /// Front-panel port positions on the right half of a rack-mounted chassis.
 /// Supports single-row banks (up to 8 ports), compact 2×6 banks (12-port 1U panels/switches),
 /// and multi-row high-density switch grids (e.g. 24 ports = 3×8).
@@ -3482,11 +3869,7 @@ fn rack_port_screen_pos(chassis_rect: Rect, index: usize, total: usize) -> Pos2 
         let bank_w = (bank_right - bank_left).max(1.0);
         let x = bank_left + bank_w * ((col as f32 + 0.5) / cols as f32);
 
-        let (top_pad, bot_pad) = if total <= 12 {
-            (chassis_rect.height() * 0.09, chassis_rect.height() * 0.07)
-        } else {
-            (chassis_rect.height() * 0.14, chassis_rect.height() * 0.10)
-        };
+        let (top_pad, bot_pad) = rack_dense_port_vertical_pads(total, chassis_rect.height());
         let usable_h = (chassis_rect.height() - top_pad - bot_pad).max(1.0);
         let y = chassis_rect.top() + top_pad + usable_h * ((row as f32 + 0.5) / rows as f32);
         return Pos2::new(x, y);
@@ -3865,7 +4248,9 @@ fn dedup_sorted_coords(coords: &mut Vec<f32>, must_keep_a: f32, must_keep_b: f32
         if let Some(&last) = out.last() {
             if (c - last).abs() < tol {
                 if is_exact && (last - must_keep_a).abs() >= 0.01 && (last - must_keep_b).abs() >= 0.01 {
-                    *out.last_mut().unwrap() = c;
+                    if let Some(slot) = out.last_mut() {
+                        *slot = c;
+                    }
                 }
                 continue;
             }
@@ -3874,7 +4259,7 @@ fn dedup_sorted_coords(coords: &mut Vec<f32>, must_keep_a: f32, must_keep_b: f32
     }
     // Guarantee exact start & goal coordinates are present
     for exact in [must_keep_a, must_keep_b] {
-        if !out.iter().any(|&v| (v - exact).abs() < 0.05) {
+        if exact.is_finite() && !out.iter().any(|&v| (v - exact).abs() < 0.05) {
             out.push(exact);
         }
     }
@@ -3892,6 +4277,9 @@ fn route_orthogonal_shortest(
     lane: usize,
     zoom: f32,
 ) -> Vec<Pos2> {
+    if !start.x.is_finite() || !start.y.is_finite() || !goal.x.is_finite() || !goal.y.is_finite() {
+        return vec![Pos2::ZERO, Pos2::ZERO];
+    }
     // 1. Direct straight line fast-path (zero bends)
     if ((start.x - goal.x).abs() <= 1.0 || (start.y - goal.y).abs() <= 1.0)
         && segment_clear(start, goal, obstacles)
@@ -3977,6 +4365,9 @@ fn route_orthogonal_shortest(
 
     let nx = xs.len();
     let ny = ys.len();
+    if nx == 0 || ny == 0 {
+        return vec![start, goal];
+    }
     let start_ix = xs
         .iter()
         .enumerate()
@@ -4848,9 +5239,9 @@ fn draw_rack_mounted_device(
         let row_w = (id_right - text_x).max(8.0);
         let badge_text = if !is_powered && !is_passive {
             if dev.power.tripped {
-                "⚡ TRIPPED".to_string()
+                "TRIPPED".to_string()
             } else {
-                "⚡ NO PWR".to_string()
+                "NO PWR".to_string()
             }
         } else {
             badge
@@ -4902,7 +5293,7 @@ fn draw_rack_mounted_device(
             )
         } else if matches!(dev.kind, NodeKind::PoeSwitch | NodeKind::PoeCoreSwitch) {
             format!(
-                "⚡ PoE {}/{}W • {} MACs",
+                "PoE {}/{}W • {} MACs",
                 dev.power.poe_load_watts,
                 dev.power.poe_budget_watts,
                 dev.mac_table.entries.len(),
@@ -4961,15 +5352,61 @@ fn draw_rack_mounted_device(
         } else {
             rect.top() + 28.0 * zoom
         };
-        draw_fitted_text(
-            painter,
-            Pos2::new(text_x, sub_y),
-            Align2::LEFT_CENTER,
-            &sub,
-            FontId::monospace((8.6 * zoom).clamp(4.4, 12.2)),
-            theme::TEXT_SECONDARY,
-            row_w,
-        );
+        let show_stp_root = dev.kind.is_layer2_switch()
+            && dev.stp_enabled
+            && dev.stp_is_root
+            && is_powered;
+        if show_stp_root {
+            let tag_font = FontId::monospace((6.8 * zoom).clamp(4.2, 9.8));
+            let tag_max_w = (row_w * 0.46).max(12.0);
+            let tag_galley =
+                painter.layout_no_wrap("STP ROOT".to_string(), tag_font.clone(), theme::ACCENT_EMERALD);
+            let tag_w = (tag_galley.size().x + 5.0 * zoom).min(tag_max_w);
+            let tag_h = (9.6 * zoom).clamp(5.6, 13.5);
+            let tag_rect = Rect::from_min_size(
+                Pos2::new(text_x, sub_y - tag_h * 0.5),
+                Vec2::new(tag_w, tag_h),
+            );
+            painter.rect(
+                tag_rect,
+                CornerRadius::same(2),
+                Color32::from_rgba_unmultiplied(16, 185, 129, 34),
+                Stroke::new(0.9_f32, theme::ACCENT_EMERALD),
+                StrokeKind::Middle,
+            );
+            draw_fitted_text(
+                painter,
+                tag_rect.center(),
+                Align2::CENTER_CENTER,
+                "STP ROOT",
+                tag_font,
+                theme::ACCENT_EMERALD,
+                (tag_w - 3.0 * zoom).max(6.0),
+            );
+            let rem_x = tag_rect.right() + 4.0 * zoom;
+            let rem_w = (row_w - tag_w - 4.0 * zoom).max(0.0);
+            if rem_w >= 12.0 {
+                draw_fitted_text(
+                    painter,
+                    Pos2::new(rem_x, sub_y),
+                    Align2::LEFT_CENTER,
+                    &sub,
+                    FontId::monospace((8.2 * zoom).clamp(4.4, 11.8)),
+                    theme::TEXT_SECONDARY,
+                    rem_w,
+                );
+            }
+        } else {
+            draw_fitted_text(
+                painter,
+                Pos2::new(text_x, sub_y),
+                Align2::LEFT_CENTER,
+                &sub,
+                FontId::monospace((8.6 * zoom).clamp(4.4, 12.2)),
+                theme::TEXT_SECONDARY,
+                row_w,
+            );
+        }
 
         // Specialized front-panel hardware graphics in the lower bay (reflecting configured drive_bays!)
         let panel_w = row_w.max(10.0);
@@ -5240,6 +5677,8 @@ fn draw_rack_mounted_device(
                     let tile = Rect::from_min_size(Pos2::new(cx, cy), Vec2::new(cell_w, cell_h));
                     let col_fill = if !is_powered {
                         Color32::from_rgb(24, 30, 42)
+                    } else if p.admin_up && p.stp_role.is_blocking() {
+                        theme::ACCENT_AMBER
                     } else if p.last_activity_tick.is_some_and(|t| current_tick.saturating_sub(t) <= 10) {
                         theme::ACCENT_CYAN
                     } else if p.link_id.is_some() {
@@ -5488,6 +5927,8 @@ fn draw_rack_mounted_device(
                     let cx = text_x + (i as f32 + 0.5) * step;
                     let col = if !is_powered {
                         Color32::from_rgb(28, 34, 46)
+                    } else if p.admin_up && p.stp_role.is_blocking() {
+                        theme::ACCENT_AMBER
                     } else if p.last_activity_tick.is_some_and(|t| current_tick.saturating_sub(t) <= 10) {
                         theme::ACCENT_CYAN
                     } else if p.link_id.is_some() {
@@ -6016,7 +6457,9 @@ fn draw_rack_mounted_device(
                     let led_w_tot = (card_r.right() - led_left - 4.0 * zoom).max(12.0 * zoom);
                     let tile_gap = 2.0 * zoom;
                     let tile_w = ((led_w_tot - tile_gap * 7.0) / 8.0).max(2.0);
-                    let tile_h = (card_h * 0.44).clamp(3.0, 10.0 * zoom);
+                    let tile_h_max = (10.0 * zoom).max(1.5);
+                    let tile_h_min = (1.5 * zoom).max(1.0).min(tile_h_max);
+                    let tile_h = (card_h * 0.44).clamp(tile_h_min, tile_h_max);
                     for col in 0..8 {
                         let p_idx = lc * 8 + col;
                         let tile = Rect::from_center_size(
@@ -6168,8 +6611,7 @@ fn draw_rack_mounted_device(
     if dev.kind == NodeKind::ModularCoreSwitch {
         let bank_left = rect.left() + rect.width() * 0.435;
         let bank_right = rect.right() - rect.width() * 0.035;
-        let top_pad = rect.height() * 0.14;
-        let bot_pad = rect.height() * 0.10;
+        let (top_pad, bot_pad) = rack_dense_port_vertical_pads(dev.ports.len(), rect.height());
         let usable_h = (rect.height() - top_pad - bot_pad).max(1.0);
         for sep in [1.0_f32 / 3.0_f32, 2.0_f32 / 3.0_f32] {
             let sy = rect.top() + top_pad + usable_h * sep;
@@ -6181,34 +6623,13 @@ fn draw_rack_mounted_device(
     }
 
     // Physical Front-Panel Port Bank (1-row <=8P, compact 2x6 12P 1U, and 3x8 24P switches)
-    let is_12p = dev.ports.len() > 8 && dev.ports.len() <= 12;
-    let is_24p = dev.ports.len() > 12;
-    let is_dense = dev.ports.len() > 8;
-    let jack_w = if is_12p {
-        (13.5 * zoom).clamp(6.5, 19.0)
-    } else if is_24p {
-        (12.2 * zoom).clamp(6.0, 18.0)
-    } else if dev.ports.len() >= 7 {
-        (14.2 * zoom).clamp(7.5, 20.5)
-    } else {
-        (16.5 * zoom).clamp(9.0, 24.0)
-    };
-    let jack_h = if is_12p {
-        (7.4 * zoom).clamp(4.4, 11.5)
-    } else if is_24p {
-        (9.6 * zoom).clamp(5.0, 14.5)
-    } else {
-        (13.5 * zoom).clamp(8.0, 20.0)
-    };
-    let bank_cols = if is_12p {
-        6usize
-    } else if is_24p {
-        8usize
-    } else {
-        dev.ports.len().max(1)
-    };
-    let bank_w = (rect.width() * if is_dense { 0.53 } else { 0.51 }).max(1.0);
-    let slot_w = bank_w / bank_cols as f32;
+    let bank = rack_port_bank_metrics(rect, dev.ports.len(), zoom);
+    let is_12p = bank.is_12p;
+    let is_24p = bank.is_24p;
+    let is_dense = bank.is_dense;
+    let jack_w = bank.jack_w;
+    let jack_h = bank.jack_h;
+    let slot_w = bank.slot_w;
 
     for (idx, p) in dev.ports.iter().enumerate() {
         let pos = rack_port_screen_pos(rect, idx, dev.ports.len());
@@ -6220,11 +6641,15 @@ fn draw_rack_mounted_device(
         let is_optical = p.name.starts_with("fc")
             || p.name.starts_with("sfp")
             || p.name.starts_with("ib");
+        let vlan_vis = port_vlan_visual(dev, p);
+        let is_stp_blocked = is_powered && p.admin_up && p.stp_role.is_blocking();
 
         let led_color = if !is_powered {
             Color32::from_rgb(24, 30, 40)
         } else if !p.admin_up {
             theme::ACCENT_RED
+        } else if is_stp_blocked {
+            theme::ACCENT_AMBER
         } else if recently_active {
             theme::ACCENT_CYAN
         } else if p.link_id.is_some() {
@@ -6235,8 +6660,23 @@ fn draw_rack_mounted_device(
 
         // Recessed socket housing (optical SFP/FC duplex cage vs copper RJ45)
         let jack_rect = Rect::from_center_size(pos, Vec2::new(jack_w, jack_h));
+        if let Some((vlan_col, _)) = vlan_vis {
+            painter.rect_stroke(
+                jack_rect.expand((1.3 * zoom).clamp(0.9, 2.0)),
+                CornerRadius::same(3),
+                Stroke::new(
+                    (1.4 * zoom).clamp(1.0_f32, 2.0_f32),
+                    Color32::from_rgba_unmultiplied(vlan_col.r(), vlan_col.g(), vlan_col.b(), 215),
+                ),
+                StrokeKind::Middle,
+            );
+        }
         let jack_stroke = if is_port_hovered || is_cable_src {
             Stroke::new(1.8_f32, Color32::WHITE)
+        } else if let Some((vlan_col, _)) = vlan_vis {
+            Stroke::new(1.3_f32, vlan_col)
+        } else if is_stp_blocked {
+            Stroke::new(1.3_f32, theme::ACCENT_AMBER)
         } else if is_optical {
             let opt_col = if p.name.starts_with("fc") {
                 Color32::from_rgb(251, 146, 60)
@@ -6281,23 +6721,39 @@ fn draw_rack_mounted_device(
             painter.rect_filled(latch, CornerRadius::ZERO, Color32::from_rgb(24, 34, 52));
         }
 
-        // Link/Activity LED directly above the jack
+        // Link/Activity LED directly above the jack (shifted cleanly when a VLAN badge pill sits above)
+        let has_vlan_pill = vlan_vis.is_some() && zoom >= 0.58 && slot_w >= 11.0;
         let led_off = if is_12p {
             2.4 * zoom
         } else if is_24p {
             3.0 * zoom
+        } else if has_vlan_pill {
+            3.4 * zoom
         } else {
             4.8 * zoom
         };
-        let led_r = if is_12p {
+        let led_r = if has_vlan_pill && is_dense {
+            (1.25 * zoom).clamp(0.9, 2.0)
+        } else if is_12p {
             (1.35 * zoom).clamp(1.0, 2.2)
         } else if is_24p {
             (1.7 * zoom).clamp(1.1, 2.8)
+        } else if has_vlan_pill {
+            (1.9 * zoom).clamp(1.2, 3.0)
         } else {
             (2.4 * zoom).clamp(1.6, 3.8)
         };
-        let led_pos = Pos2::new(pos.x, jack_rect.top() - led_off);
-        if recently_active {
+        let led_pos = if has_vlan_pill && is_dense {
+            let side_off = (1.7 * zoom).clamp(1.1, 2.5);
+            Pos2::new(jack_rect.left() - side_off, jack_rect.top() + 2.0 * zoom)
+        } else if has_vlan_pill {
+            let (pill_h, pill_y, _) = rack_port_vlan_pill_layout(rect, jack_rect, &bank, zoom);
+            let pill_bottom = pill_y + pill_h * 0.5;
+            Pos2::new(pos.x, (pill_bottom + jack_rect.top()) * 0.5)
+        } else {
+            Pos2::new(pos.x, jack_rect.top() - led_off)
+        };
+        if recently_active || is_stp_blocked {
             painter.circle_filled(
                 led_pos,
                 led_r * 2.1,
@@ -6308,50 +6764,58 @@ fn draw_rack_mounted_device(
 
         // Port label directly beneath the jack (compact # on 12P/24P, full name on <=8P)
         if zoom >= 0.58 && slot_w >= 11.0 {
-            let lbl_owned;
-            let lbl: &str = if is_dense {
-                lbl_owned = if dev.kind == NodeKind::PatchPanel {
-                    format!("{:02}", idx + 1)
+            let (lbl_y, font_sz) = rack_port_label_layout(jack_rect, &bank, zoom);
+            // On ultra-compact 1U 12-port switches at low zoom (<0.65x), suppress only the tiny
+            // row-0 port number when the jack directly below carries a VLAN micro-pill so the two
+            // never collide vertically.
+            let skip_for_lower_vlan = if is_12p && idx < 6 {
+                let row_pitch = rack_dense_port_row_pitch(rect, dev.ports.len());
+                let below_has_vlan = dev
+                    .ports
+                    .get(idx + 6)
+                    .is_some_and(|bp| port_vlan_visual(dev, bp).is_some());
+                if below_has_vlan {
+                    let (below_pill_h, _, _) =
+                        rack_port_vlan_pill_layout(rect, jack_rect, &bank, zoom);
+                    let lbl_extent = (lbl_y + font_sz * 0.5) - jack_rect.bottom();
+                    let pill_extent = below_pill_h + (0.9 * zoom).max(0.5);
+                    (row_pitch - jack_h) < (lbl_extent + pill_extent + 0.5)
                 } else {
-                    format!("{}", idx + 1)
-                };
-                &lbl_owned
+                    false
+                }
             } else {
-                &p.name
+                false
             };
-            let lbl_y = jack_rect.bottom()
-                + if is_12p {
-                    3.6 * zoom
-                } else if is_24p {
-                    4.5 * zoom
+            if !skip_for_lower_vlan {
+                let lbl_owned;
+                let lbl: &str = if is_dense {
+                    lbl_owned = if dev.kind == NodeKind::PatchPanel {
+                        format!("{:02}", idx + 1)
+                    } else {
+                        format!("{}", idx + 1)
+                    };
+                    &lbl_owned
                 } else {
-                    6.5 * zoom
+                    &p.name
                 };
-            let font_sz = if is_12p {
-                (5.8 * zoom).clamp(4.0, 8.2)
-            } else if is_24p {
-                (6.6 * zoom).clamp(4.2, 9.2)
-            } else {
-                (7.2 * zoom).clamp(4.4, 10.5)
-            };
-            draw_fitted_text(
-                painter,
-                Pos2::new(pos.x, lbl_y),
-                Align2::CENTER_CENTER,
-                lbl,
-                FontId::monospace(font_sz),
-                if is_port_hovered {
-                    Color32::WHITE
-                } else {
-                    theme::TEXT_MUTED
-                },
-                (slot_w - 2.5 * zoom).max(5.0),
-            );
+                draw_fitted_text(
+                    painter,
+                    Pos2::new(pos.x, lbl_y),
+                    Align2::CENTER_CENTER,
+                    lbl,
+                    FontId::monospace(font_sz),
+                    if is_port_hovered {
+                        Color32::WHITE
+                    } else {
+                        theme::TEXT_MUTED
+                    },
+                    (slot_w - 2.5 * zoom).max(5.0),
+                );
+            }
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn draw_breaker_panel_cabinet(
     painter: &egui::Painter,
@@ -6500,8 +6964,12 @@ fn draw_breaker_panel_cabinet(
     }
 
     // Tactile Main Breaker toggle paddle on right side of main_rect
-    let sw_w = (32.0 * zoom).clamp(16.0, 44.0);
-    let sw_h = (main_rect.height() - 6.0 * zoom).max(6.0);
+    let sw_w = (32.0 * zoom)
+        .clamp(8.0, 44.0)
+        .min((main_rect.width() * 0.45).max(4.0));
+    let sw_h = (main_rect.height() - 6.0 * zoom)
+        .max(2.5)
+        .min(main_rect.height().max(2.5));
     let main_sw = Rect::from_min_size(
         Pos2::new(main_rect.right() - sw_w - 4.0 * zoom, main_rect.center().y - sw_h * 0.5),
         Vec2::new(sw_w, sw_h),
@@ -6605,8 +7073,12 @@ fn draw_breaker_panel_cabinet(
         }
 
         // Physical branch toggle switch on right side of row
-        let bsw_w = (28.0 * zoom).clamp(14.0, 38.0);
-        let bsw_h = (row_r.height() - 5.0 * zoom).max(5.5);
+        let bsw_w = (28.0 * zoom)
+            .clamp(7.0, 38.0)
+            .min((row_r.width() * 0.45).max(4.0));
+        let bsw_h = (row_r.height() - 5.0 * zoom)
+            .max(2.0)
+            .min(row_r.height().max(2.0));
         let bsw_r = Rect::from_min_size(
             Pos2::new(row_r.right() - bsw_w - 3.5 * zoom, row_r.center().y - bsw_h * 0.5),
             Vec2::new(bsw_w, bsw_h),
@@ -6726,8 +7198,10 @@ fn draw_breaker_toggle_switch(
         StrokeKind::Middle,
     );
     let pad = 1.6 * zoom;
-    let inner = sw.shrink(pad.min(sw.height() * 0.25));
-    let handle_w = (inner.width() * 0.46).max(3.0);
+    let inner = sw.shrink(pad.min(sw.height() * 0.25).min(sw.width() * 0.25));
+    let handle_w = (inner.width() * 0.46)
+        .max(2.0)
+        .min(inner.width().max(1.0));
     let (hx0, handle_col) = if tripped {
         // Center-tripped orange/red handle!
         (inner.center().x - handle_w * 0.5, theme::ACCENT_RED)
@@ -7478,7 +7952,7 @@ fn draw_floor_device_card(
     // Subtle top-right status pill on PoE PDs and In-Row Cooling Units
     if dev.kind.is_poe_pd() && zoom >= 0.55 {
         let (tag, col) = if is_powered {
-            (format!("⚡{}W", dev.power_draw_watts()), theme::ACCENT_POWER_LIVE)
+            (format!("PoE {}W", dev.power_draw_watts()), theme::ACCENT_POWER_LIVE)
         } else {
             ("NO PoE".into(), theme::ACCENT_RED)
         };
@@ -7548,19 +8022,19 @@ fn draw_floor_device_card(
                     .map(|ip| format!("{ip} • 650W"))
                     .unwrap_or_else(|| "CRAC ACTIVE • 650W".into())
             } else {
-                "⚡ NO POWER".into()
+                "NO POWER".into()
             }
         } else if dev.kind == NodeKind::PoeInjector {
             if is_powered {
-                format!("⚡ PoE {}/{}W", dev.power.poe_load_watts, dev.power.poe_budget_watts)
+                format!("PoE {}/{}W", dev.power.poe_load_watts, dev.power.poe_budget_watts)
             } else {
-                "⚡ NO AC POWER".into()
+                "NO AC POWER".into()
             }
         } else if !is_powered {
             if dev.kind.is_poe_pd() {
-                "⚡ NEEDS PoE".into()
+                "NEEDS PoE".into()
             } else {
-                "⚡ NO POWER".into()
+                "NO POWER".into()
             }
         } else {
             dev.primary_ip()
@@ -7596,11 +8070,15 @@ fn draw_floor_device_card(
         let recently_active = p
             .last_activity_tick
             .is_some_and(|t| current_tick.saturating_sub(t) <= 10);
+        let vlan_vis = port_vlan_visual(dev, p);
+        let is_stp_blocked = is_powered && p.admin_up && p.stp_role.is_blocking();
 
         let led_color = if !is_powered {
             Color32::from_rgb(24, 30, 40)
         } else if !p.admin_up {
             theme::ACCENT_RED
+        } else if is_stp_blocked {
+            theme::ACCENT_AMBER
         } else if recently_active {
             theme::ACCENT_CYAN
         } else if p.link_id.is_some() {
@@ -7609,7 +8087,7 @@ fn draw_floor_device_card(
             Color32::from_rgb(71, 85, 105)
         };
 
-        if recently_active || is_port_hovered || is_cable_src {
+        if recently_active || is_stp_blocked || is_port_hovered || is_cable_src {
             painter.circle_filled(
                 pos,
                 port_r * 2.0,
@@ -7619,15 +8097,19 @@ fn draw_floor_device_card(
 
         painter.circle_filled(pos, port_r + 1.5, theme::BG_CANVAS);
         painter.circle_filled(pos, port_r, led_color);
+        if let Some((vlan_col, _)) = vlan_vis {
+            painter.circle_stroke(pos, port_r + 2.2, Stroke::new(1.6_f32, vlan_col));
+        }
         if is_port_hovered || is_cable_src {
-            painter.circle_stroke(pos, port_r + 2.5, Stroke::new(1.5_f32, Color32::WHITE));
+            painter.circle_stroke(pos, port_r + 2.8, Stroke::new(1.5_f32, Color32::WHITE));
         }
 
-        let floor_slot_w = (rect.width() * 0.80) / dev.ports.len().max(1) as f32;
+        let floor_slot_w = floor_port_slot_width(rect, dev.ports.len());
         if zoom >= 0.72 && floor_slot_w >= 14.0 {
+            let lbl_y = floor_port_label_y(pos.y, port_r, vlan_vis.is_some(), zoom);
             draw_fitted_text(
                 painter,
-                pos + Vec2::new(0.0, 11.0 * zoom),
+                Pos2::new(pos.x, lbl_y),
                 Align2::CENTER_CENTER,
                 &p.name,
                 FontId::monospace((8.0 * zoom).clamp(4.6, 11.0)),
@@ -8067,10 +8549,12 @@ fn show_minimap_hud(
                     let mut max_y = view_tl.y.max(view_br.y);
 
                     for z in sim.zones.values() {
-                        min_x = min_x.min(z.position.x - z.size.x * 0.5);
-                        max_x = max_x.max(z.position.x + z.size.x * 0.5);
-                        min_y = min_y.min(z.position.y - z.size.y * 0.5);
-                        max_y = max_y.max(z.position.y + z.size.y * 0.5);
+                        let hw = z.size.x.max(ZONE_MIN_W) * 0.5;
+                        let hh = z.size.y.max(ZONE_MIN_H) * 0.5;
+                        min_x = min_x.min(z.position.x - hw);
+                        max_x = max_x.max(z.position.x + hw);
+                        min_y = min_y.min(z.position.y - hh);
+                        max_y = max_y.max(z.position.y + hh);
                     }
                     for r in sim.racks.values() {
                         let hw = RACK_WIDTH * 0.5;
@@ -8106,7 +8590,9 @@ fn show_minimap_hud(
                     let world_w = (max_x - min_x).max(200.0);
                     let world_h = (max_y - min_y).max(160.0);
                     let inner = map_rect.shrink(4.0);
-                    let scale = (inner.width() / world_w).min(inner.height() / world_h);
+                    let scale = (inner.width().max(1.0) / world_w)
+                        .min(inner.height().max(1.0) / world_h)
+                        .max(1e-5);
                     let world_cx = (min_x + max_x) * 0.5;
                     let world_cy = (min_y + max_y) * 0.5;
                     let map_center = inner.center();
@@ -8314,18 +8800,28 @@ fn draw_palette_ghost(
 
 fn draw_infinite_grid(painter: &egui::Painter, rect: Rect, state: &CanvasState) {
     let minor_world = 40.0;
-    let minor_screen = minor_world * state.zoom;
-    if minor_screen < 8.0 {
+    let minor_screen = minor_world * state.safe_zoom();
+    if !minor_screen.is_finite() || minor_screen < 8.0 {
         return;
     }
 
     let top_left_w = state.screen_to_world(rect, rect.min);
     let bot_right_w = state.screen_to_world(rect, rect.max);
+    if !top_left_w.x.is_finite()
+        || !top_left_w.y.is_finite()
+        || !bot_right_w.x.is_finite()
+        || !bot_right_w.y.is_finite()
+    {
+        return;
+    }
 
     let start_x = (top_left_w.x / minor_world).floor() as i32;
     let end_x = (bot_right_w.x / minor_world).ceil() as i32;
     let start_y = (top_left_w.y / minor_world).floor() as i32;
     let end_y = (bot_right_w.y / minor_world).ceil() as i32;
+    if end_x.saturating_sub(start_x) > 512 || end_y.saturating_sub(start_y) > 512 {
+        return;
+    }
 
     for ix in start_x..=end_x {
         let wx = ix as f32 * minor_world;
@@ -8358,6 +8854,7 @@ fn draw_infinite_grid(painter: &egui::Painter, rect: Rect, state: &CanvasState) 
 
 fn draw_canvas_hud(
     painter: &egui::Painter,
+    ctx: &egui::Context,
     rect: Rect,
     state: &CanvasState,
     tool_mode: ToolMode,
@@ -8405,11 +8902,11 @@ fn draw_canvas_hud(
         }
     };
 
-    let galley = painter.layout_no_wrap(hint, FontId::proportional(10.0), col);
-    let hud_rect = Rect::from_min_size(
-        rect.min + Vec2::new(10.0, 8.0),
-        galley.size() + Vec2::new(14.0, 7.0),
-    );
+    let max_hud_w = (rect.width() - 20.0).max(60.0);
+    let galley = painter.layout_no_wrap(hint.clone(), FontId::proportional(10.0), col);
+    let hud_w = (galley.size().x + 14.0).min(max_hud_w);
+    let hud_h = galley.size().y + 7.0;
+    let hud_rect = Rect::from_min_size(rect.min + Vec2::new(10.0, 8.0), Vec2::new(hud_w, hud_h));
     painter.rect(
         hud_rect,
         CornerRadius::same(6),
@@ -8417,9 +8914,17 @@ fn draw_canvas_hud(
         Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(51, 65, 85, 135)),
         StrokeKind::Middle,
     );
-    painter.galley(hud_rect.min + Vec2::new(7.0, 3.5), galley, col);
+    draw_fitted_text(
+        painter,
+        Pos2::new(hud_rect.left() + 7.0, hud_rect.center().y),
+        Align2::LEFT_CENTER,
+        &hint,
+        FontId::proportional(10.0),
+        col,
+        (hud_w - 14.0).max(16.0),
+    );
 
-    let zoom_txt = format!("{:.0}%", state.zoom * 100.0);
+    let zoom_txt = format!("{:.0}%", state.safe_zoom() * 100.0);
     let zg = painter.layout_no_wrap(zoom_txt, FontId::monospace(10.5), theme::TEXT_MUTED);
     let zsize = zg.size() + Vec2::new(14.0, 8.0);
     let minimap_reserve = if state.show_minimap { 216.0 } else { 102.0 };
@@ -8441,11 +8946,15 @@ fn draw_canvas_hud(
 
     if let Some((msg, tcol, expires)) = &state.status_toast {
         if now_secs < *expires {
+            let max_toast_w = (rect.width() - 32.0).max(80.0);
             let tg = painter.layout_no_wrap(msg.clone(), FontId::proportional(12.0), Color32::WHITE);
-            let trect = Rect::from_center_size(
-                Pos2::new(rect.center().x, rect.top() + 24.0),
-                tg.size() + Vec2::new(22.0, 12.0),
-            );
+            let tw = (tg.size().x + 22.0).min(max_toast_w);
+            let th = tg.size().y + 12.0;
+            let mut toast_y = rect.top() + 24.0;
+            if rect.center().x - tw * 0.5 < hud_rect.right() + 8.0 {
+                toast_y = hud_rect.bottom() + th * 0.5 + 6.0;
+            }
+            let trect = Rect::from_center_size(Pos2::new(rect.center().x, toast_y), Vec2::new(tw, th));
             painter.rect(
                 trect,
                 CornerRadius::same(10),
@@ -8453,7 +8962,942 @@ fn draw_canvas_hud(
                 Stroke::new(1.5_f32, *tcol),
                 StrokeKind::Middle,
             );
-            painter.galley(trect.center() - tg.size() * 0.5, tg, *tcol);
+            draw_fitted_text(
+                painter,
+                trect.center(),
+                Align2::CENTER_CENTER,
+                msg,
+                FontId::proportional(12.0),
+                *tcol,
+                (tw - 18.0).max(20.0),
+            );
+            let remaining = (*expires - now_secs).clamp(0.05, 4.0);
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+        }
+    }
+}
+
+struct RackPortBankMetrics {
+    is_12p: bool,
+    is_24p: bool,
+    is_dense: bool,
+    jack_w: f32,
+    jack_h: f32,
+    slot_w: f32,
+}
+
+fn rack_port_bank_metrics(rect: Rect, port_count: usize, zoom: f32) -> RackPortBankMetrics {
+    let is_12p = port_count > 8 && port_count <= 12;
+    let is_24p = port_count > 12;
+    let is_dense = port_count > 8;
+    let jack_w = if is_12p {
+        (13.5 * zoom).clamp(6.5, 19.0)
+    } else if is_24p {
+        (12.2 * zoom).clamp(6.0, 18.0)
+    } else if port_count >= 7 {
+        (14.2 * zoom).clamp(7.5, 20.5)
+    } else {
+        (16.5 * zoom).clamp(9.0, 24.0)
+    };
+    let jack_h = if is_12p {
+        (6.8 * zoom).clamp(4.0, 10.5)
+    } else if is_24p {
+        (9.6 * zoom).clamp(5.0, 14.5)
+    } else {
+        (13.5 * zoom).clamp(8.0, 20.0)
+    };
+    let bank_cols = if is_12p {
+        6usize
+    } else if is_24p {
+        8usize
+    } else {
+        port_count.max(1)
+    };
+    let bank_w = (rect.width() * if is_dense { 0.53 } else { 0.51 }).max(1.0);
+    let slot_w = bank_w / bank_cols as f32;
+    RackPortBankMetrics {
+        is_12p,
+        is_24p,
+        is_dense,
+        jack_w,
+        jack_h,
+        slot_w,
+    }
+}
+
+fn rack_port_vlan_pill_layout(
+    chassis_rect: Rect,
+    jack_rect: Rect,
+    bank: &RackPortBankMetrics,
+    zoom: f32,
+) -> (f32, f32, f32) {
+    if !bank.is_dense {
+        let h = (7.4 * zoom).clamp(4.6, 10.6);
+        let y = chassis_rect.top() + (4.9 * zoom).max(h * 0.5 + 0.8);
+        (h, y, (6.2 * zoom).clamp(4.2, 9.0))
+    } else if bank.is_12p {
+        let h = (5.0 * zoom).clamp(3.6, 7.6);
+        let gap = (0.9 * zoom).max(0.5);
+        (h, jack_rect.top() - h * 0.5 - gap, (4.8 * zoom).clamp(3.6, 7.2))
+    } else {
+        let h = (5.6 * zoom).clamp(4.0, 8.4);
+        let gap = (1.0 * zoom).max(0.6);
+        (h, jack_rect.top() - h * 0.5 - gap, (5.2 * zoom).clamp(3.8, 7.8))
+    }
+}
+
+fn rack_port_label_layout(
+    jack_rect: Rect,
+    bank: &RackPortBankMetrics,
+    zoom: f32,
+) -> (f32, f32) {
+    if bank.is_12p {
+        let font_sz = (5.0 * zoom).clamp(3.8, 7.6);
+        let gap = (0.9 * zoom).max(0.5);
+        (jack_rect.bottom() + font_sz * 0.5 + gap, font_sz)
+    } else if bank.is_24p {
+        let font_sz = (6.0 * zoom).clamp(4.0, 9.0);
+        let gap = (1.0 * zoom).max(0.6);
+        (jack_rect.bottom() + font_sz * 0.5 + gap, font_sz)
+    } else {
+        let font_sz = (7.2 * zoom).clamp(4.4, 10.5);
+        (jack_rect.bottom() + 6.5 * zoom, font_sz)
+    }
+}
+
+fn rack_port_blk_pill_layout(bank: &RackPortBankMetrics, zoom: f32) -> (f32, f32) {
+    if bank.is_12p {
+        let h = (5.6 * zoom).clamp(3.8, 8.2).min(bank.jack_h + 0.4 * zoom);
+        (h, (4.8 * zoom).clamp(3.6, 7.2))
+    } else if bank.is_24p {
+        let h = (7.8 * zoom).clamp(4.8, 11.2).min(bank.jack_h + 0.4 * zoom);
+        (h, (5.8 * zoom).clamp(4.0, 8.4))
+    } else {
+        let h = (8.2 * zoom).clamp(5.4, 11.5);
+        (h, (6.0 * zoom).clamp(4.2, 8.6))
+    }
+}
+
+fn floor_port_slot_width(node_rect: Rect, port_count: usize) -> f32 {
+    if port_count <= 1 {
+        node_rect.width() * 0.60
+    } else {
+        (node_rect.width() * 0.60) / (port_count - 1) as f32
+    }
+}
+
+fn floor_port_vlan_pill_layout(pos_y: f32, port_r: f32, zoom: f32) -> (f32, f32) {
+    let pill_h = (7.4 * zoom).clamp(4.8, 10.5);
+    let gap = (2.8 * zoom).max(1.8);
+    (pill_h, pos_y + port_r + pill_h * 0.5 + gap)
+}
+
+fn floor_port_label_y(pos_y: f32, port_r: f32, has_vlan: bool, zoom: f32) -> f32 {
+    if has_vlan {
+        let (pill_h, pill_y) = floor_port_vlan_pill_layout(pos_y, port_r, zoom);
+        pill_y + pill_h * 0.5 + (5.2 * zoom).max(3.5)
+    } else {
+        pos_y + 11.0 * zoom
+    }
+}
+
+/// Returns `(ring_color, compact_badge_text)` when a port carries a non-default VLAN assignment
+/// (`Access(vid != 1)`, `Trunk`, or active Router-on-a-Stick `sub_interfaces`).
+/// Default `Access(1)` ports return `None` so Starter Rack stays visually clutter-free.
+fn port_vlan_visual(dev: &Device, port: &sim_core::Port) -> Option<(Color32, String)> {
+    let eligible = dev.kind.is_layer2_switch()
+        || dev.supports_vlan_subinterfaces()
+        || !port.sub_interfaces.is_empty()
+        || matches!(port.vlan_mode, PortVlanMode::Trunk { .. });
+    if !eligible {
+        return None;
+    }
+    if matches!(port.vlan_mode, PortVlanMode::Trunk { .. }) || !port.sub_interfaces.is_empty() {
+        Some((theme::vlan_trunk_color(), "TRK".to_string()))
+    } else if let PortVlanMode::Access(vid) = port.vlan_mode {
+        if vid != 1 {
+            Some((theme::vlan_color(vid), port.vlan_mode.short_label()))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_port_micro_pill(
+    painter: &egui::Painter,
+    center: Pos2,
+    text: &str,
+    accent: Color32,
+    max_w: f32,
+    pill_h: f32,
+    font_sz: f32,
+    dot_color: Option<Color32>,
+) {
+    let text_col = Color32::from_rgb(
+        accent.r().saturating_add(48),
+        accent.g().saturating_add(48),
+        accent.b().saturating_add(48),
+    );
+    let pad_x = (2.6 * (pill_h / 8.0)).clamp(1.6, 3.8);
+    let dot_r = if dot_color.is_some() {
+        (pill_h * 0.22).clamp(1.2, 2.3)
+    } else {
+        0.0
+    };
+    let dot_extra = if dot_color.is_some() {
+        dot_r * 2.0 + pad_x * 0.7
+    } else {
+        0.0
+    };
+    let measured_w = painter
+        .layout_no_wrap(text.to_string(), FontId::monospace(font_sz), text_col)
+        .size()
+        .x;
+    let w = (measured_w + dot_extra + pad_x * 2.0)
+        .min(max_w)
+        .max((dot_extra + 5.0).min(max_w));
+    let pill_rect = Rect::from_center_size(center, Vec2::new(w, pill_h));
+    let bg = Color32::from_rgba_unmultiplied(11, 15, 23, 238);
+    painter.rect(
+        pill_rect,
+        CornerRadius::same((pill_h * 0.35).clamp(2.0, 4.0) as u8),
+        bg,
+        Stroke::new(1.0_f32, accent),
+        StrokeKind::Middle,
+    );
+    if let Some(dc) = dot_color {
+        let dot_x = pill_rect.left() + pad_x + dot_r;
+        painter.circle_filled(Pos2::new(dot_x, pill_rect.center().y), dot_r, dc);
+        let text_left = dot_x + dot_r + pad_x * 0.55;
+        let avail_w = (pill_rect.right() - pad_x * 0.6 - text_left).max(3.0);
+        draw_fitted_text(
+            painter,
+            Pos2::new(text_left + avail_w * 0.5, pill_rect.center().y),
+            Align2::CENTER_CENTER,
+            text,
+            FontId::monospace(font_sz),
+            text_col,
+            avail_w,
+        );
+    } else {
+        let avail_w = (pill_rect.width() - pad_x * 1.2).max(3.0);
+        draw_fitted_text(
+            painter,
+            pill_rect.center(),
+            Align2::CENTER_CENTER,
+            text,
+            FontId::monospace(font_sz),
+            text_col,
+            avail_w,
+        );
+    }
+}
+
+fn draw_port_phase2_overlays(
+    painter: &egui::Painter,
+    sim: &Simulation,
+    node_rects: &[(NodeId, Rect)],
+    dragging_rack_node: Option<NodeId>,
+    zoom: f32,
+) {
+    for &(nid, rect) in node_rects {
+        if dragging_rack_node == Some(nid) {
+            continue;
+        }
+        let Some(dev) = sim.device(nid) else {
+            continue;
+        };
+        if dev.kind == NodeKind::CircuitBreaker {
+            continue;
+        }
+        let is_powered = dev.kind.is_passive() || dev.is_powered();
+        if dev.rack_mount.is_some() {
+            let bank = rack_port_bank_metrics(rect, dev.ports.len(), zoom);
+            for (idx, p) in dev.ports.iter().enumerate() {
+                let vlan_vis = port_vlan_visual(dev, p);
+                let is_blocked = is_powered && p.admin_up && p.stp_role.is_blocking();
+                if vlan_vis.is_none() && !is_blocked {
+                    continue;
+                }
+                let pos = rack_port_screen_pos(rect, idx, dev.ports.len());
+                let jack_rect = Rect::from_center_size(pos, Vec2::new(bank.jack_w, bank.jack_h));
+
+                if let Some((vlan_col, ref vlan_lbl)) = vlan_vis {
+                    if zoom >= 0.58 && bank.slot_w >= 11.0 {
+                        let (pill_h, pill_y, font_sz) =
+                            rack_port_vlan_pill_layout(rect, jack_rect, &bank, zoom);
+                        draw_port_micro_pill(
+                            painter,
+                            Pos2::new(pos.x, pill_y),
+                            vlan_lbl,
+                            vlan_col,
+                            (bank.slot_w - 1.8 * zoom).max(8.0),
+                            pill_h,
+                            font_sz,
+                            None,
+                        );
+                    }
+                }
+
+                if is_blocked {
+                    if zoom >= 0.58 && bank.slot_w >= 11.0 {
+                        let (pill_h, font_sz) = rack_port_blk_pill_layout(&bank, zoom);
+                        draw_port_micro_pill(
+                            painter,
+                            pos,
+                            "BLK",
+                            theme::ACCENT_AMBER,
+                            (bank.slot_w - 1.2 * zoom).max(10.0),
+                            pill_h,
+                            font_sz,
+                            Some(theme::ACCENT_AMBER),
+                        );
+                    } else {
+                        let r = (3.4 * zoom).clamp(2.2, 4.6);
+                        painter.circle_filled(pos, r + 1.2, theme::BG_CANVAS);
+                        painter.circle_filled(pos, r, theme::ACCENT_AMBER);
+                    }
+                }
+            }
+        } else {
+            let port_r = (4.8 * zoom).clamp(3.0, 7.0);
+            let floor_slot_w = floor_port_slot_width(rect, dev.ports.len());
+            for (idx, p) in dev.ports.iter().enumerate() {
+                let vlan_vis = port_vlan_visual(dev, p);
+                let is_blocked = is_powered && p.admin_up && p.stp_role.is_blocking();
+                if vlan_vis.is_none() && !is_blocked {
+                    continue;
+                }
+                let pos = floor_port_screen_pos(rect, idx, dev.ports.len());
+                if let Some((vlan_col, ref vlan_lbl)) = vlan_vis {
+                    if zoom >= 0.58 && floor_slot_w >= 12.0 {
+                        let (pill_h, pill_y) = floor_port_vlan_pill_layout(pos.y, port_r, zoom);
+                        draw_port_micro_pill(
+                            painter,
+                            Pos2::new(pos.x, pill_y),
+                            vlan_lbl,
+                            vlan_col,
+                            (floor_slot_w - 2.0 * zoom).max(10.0),
+                            pill_h,
+                            (6.2 * zoom).clamp(4.2, 9.0),
+                            None,
+                        );
+                    }
+                }
+                if is_blocked {
+                    if zoom >= 0.58 && floor_slot_w >= 12.0 {
+                        let pill_h = (7.8 * zoom)
+                            .clamp(5.0, 11.0)
+                            .min(port_r * 2.0 + 1.0 * zoom);
+                        draw_port_micro_pill(
+                            painter,
+                            pos,
+                            "BLK",
+                            theme::ACCENT_AMBER,
+                            (floor_slot_w - 1.5 * zoom).max(10.0),
+                            pill_h,
+                            (5.8 * zoom).clamp(4.0, 8.4),
+                            Some(theme::ACCENT_AMBER),
+                        );
+                    } else {
+                        painter.circle_filled(pos, port_r + 1.2, theme::BG_CANVAS);
+                        painter.circle_filled(pos, port_r, theme::ACCENT_AMBER);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_storm_loop_overlays(
+    painter: &egui::Painter,
+    ctx: &egui::Context,
+    sim: &Simulation,
+    link_curves: &HashMap<LinkId, CablePath>,
+    zoom: f32,
+    now_secs: f64,
+) {
+    if sim.active_storm_loops.is_empty() {
+        return;
+    }
+
+    let safe_time = if now_secs.is_finite() { now_secs } else { 0.0 };
+    let pulse = 0.5_f32 + 0.5_f32 * (safe_time * 5.0).sin() as f32;
+    let zoom_scale = if zoom.is_finite() {
+        zoom.clamp(0.75, 1.35)
+    } else {
+        1.0
+    };
+    let warm_r = 239u8.saturating_add((12.0 * pulse) as u8);
+    let warm_g = 68u8.saturating_add((123.0 * pulse) as u8);
+    let warm_b = 68u8.saturating_sub((32.0 * pulse) as u8);
+
+    let mut drawn_links: BTreeSet<LinkId> = BTreeSet::new();
+    let mut drew_any_storm = false;
+    for storm in &sim.active_storm_loops {
+        for &loop_link_id in &storm.loop_links {
+            if !drawn_links.insert(loop_link_id) {
+                continue;
+            }
+            let Some(curve) = link_curves.get(&loop_link_id) else {
+                continue;
+            };
+            drew_any_storm = true;
+            // Wide pulsing crimson outer halo
+            curve.draw(
+                painter,
+                Stroke::new(
+                    (10.5_f32 + pulse * 5.5_f32) * zoom_scale,
+                    Color32::from_rgba_unmultiplied(239, 68, 68, (34.0 + pulse * 54.0) as u8),
+                ),
+                Vec2::ZERO,
+            );
+            // Mid pulsing crimson-to-amber warning glow arc
+            curve.draw(
+                painter,
+                Stroke::new(
+                    (5.2_f32 + pulse * 2.6_f32) * zoom_scale,
+                    Color32::from_rgba_unmultiplied(
+                        warm_r,
+                        warm_g,
+                        warm_b,
+                        (96.0 + pulse * 96.0) as u8,
+                    ),
+                ),
+                Vec2::ZERO,
+            );
+            // Animated glowing energy arcs orbiting along the loop cable
+            if curve.total_len > 1.0 {
+                const ARC_COUNT: usize = 3;
+                const ARC_SPAN: f32 = 0.085;
+                let base_phase = (safe_time * 0.75).rem_euclid(1.0) as f32;
+                for k in 0..ARC_COUNT {
+                    let t0 = (base_phase + k as f32 / ARC_COUNT as f32).rem_euclid(1.0);
+                    let t1 = (t0 + ARC_SPAN).min(1.0);
+                    if t1 - t0 > 0.01 {
+                        let seg_pts = [
+                            curve.eval(t0),
+                            curve.eval(t0 + (t1 - t0) * 0.33),
+                            curve.eval(t0 + (t1 - t0) * 0.67),
+                            curve.eval(t1),
+                        ];
+                        let arc_stroke = Stroke::new(
+                            (2.4_f32 + pulse * 0.9_f32) * zoom_scale,
+                            Color32::from_rgba_unmultiplied(
+                                254,
+                                215,
+                                170,
+                                (170.0 + pulse * 75.0) as u8,
+                            ),
+                        );
+                        for w in seg_pts.windows(2) {
+                            if w[0].distance_sq(w[1]) > 0.25 {
+                                painter.line_segment([w[0], w[1]], arc_stroke);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compact pure-ASCII "LOOP / STORM" warning pill near the midpoint of the first loop link
+        if let Some(first_curve) = storm
+            .loop_links
+            .iter()
+            .find_map(|lid| link_curves.get(lid))
+        {
+            drew_any_storm = true;
+            let mid = first_curve.eval(0.5);
+            let pill_center = mid + Vec2::new(0.0, -16.0 * zoom_scale.clamp(0.8, 1.25));
+            let text_col = Color32::from_rgb(254, 226, 226);
+            let galley = painter.layout_no_wrap(
+                "LOOP / STORM".to_string(),
+                FontId::monospace(9.8),
+                text_col,
+            );
+            let pill_rect =
+                Rect::from_center_size(pill_center, galley.size() + Vec2::new(12.0, 6.0));
+            painter.rect_stroke(
+                pill_rect.expand(1.5 + pulse * 1.8),
+                CornerRadius::same(7),
+                Stroke::new(
+                    1.5_f32,
+                    Color32::from_rgba_unmultiplied(239, 68, 68, (55.0 + pulse * 85.0) as u8),
+                ),
+                StrokeKind::Middle,
+            );
+            painter.rect(
+                pill_rect,
+                CornerRadius::same(6),
+                Color32::from_rgba_unmultiplied(69, 10, 10, (220.0 + pulse * 25.0) as u8),
+                Stroke::new(1.4_f32, Color32::from_rgb(warm_r, warm_g, warm_b)),
+                StrokeKind::Middle,
+            );
+            painter.galley(pill_rect.center() - galley.size() * 0.5, galley, text_col);
+        }
+    }
+    if drew_any_storm {
+        ctx.request_repaint();
+    }
+}
+
+fn packet_short_tag(visual: PacketVisualKind, protocol_label: &str) -> &'static str {
+    match visual {
+        PacketVisualKind::IcmpRequest => "ICMP",
+        PacketVisualKind::IcmpReply => "REPLY",
+        PacketVisualKind::Arp => "ARP",
+        PacketVisualKind::Service => {
+            if protocol_label.starts_with("DHCP") {
+                "DHCP"
+            } else if protocol_label.starts_with("DNS") {
+                "DNS"
+            } else {
+                "SVC"
+            }
+        }
+        PacketVisualKind::Http => "HTTP",
+        PacketVisualKind::Video => "VID",
+        PacketVisualKind::Backup => {
+            if protocol_label == "AI-SYNC" {
+                "AI"
+            } else {
+                "BKP"
+            }
+        }
+        PacketVisualKind::Ddos => "DDOS",
+        PacketVisualKind::Ospf => "OSPF",
+        PacketVisualKind::Vpn => "VPN-ENC",
+        PacketVisualKind::ErrorOrDrop => "ERR",
+    }
+}
+
+fn draw_vpn_tunnel_overlays(
+    painter: &egui::Painter,
+    sim: &Simulation,
+    node_rect_map: &HashMap<NodeId, Rect>,
+    zoom: f32,
+    tunnel_alpha: f32,
+) {
+    let alpha = clamp_unit(tunnel_alpha);
+    if alpha <= 0.01 || sim.vpn_tunnels.is_empty() {
+        return;
+    }
+
+    let safe_zoom = if zoom.is_finite() && zoom > 0.05 {
+        zoom
+    } else {
+        1.0
+    };
+    let zoom_scale = safe_zoom.clamp(0.7, 1.35);
+    let glow_stroke = Stroke::new(
+        5.6_f32 * zoom_scale,
+        Color32::from_rgba_unmultiplied(167, 139, 250, (44.0 * alpha).round() as u8),
+    );
+    let dash_stroke = Stroke::new(
+        2.2_f32 * zoom_scale,
+        Color32::from_rgba_unmultiplied(192, 132, 252, (205.0 * alpha).round() as u8),
+    );
+    let anchor_fill = Color32::from_rgba_unmultiplied(167, 139, 250, (70.0 * alpha).round() as u8);
+    let anchor_stroke = Stroke::new(
+        1.2_f32 * zoom_scale,
+        Color32::from_rgba_unmultiplied(233, 213, 255, (190.0 * alpha).round() as u8),
+    );
+
+    let dash_len = 10.0 * zoom_scale;
+    let gap_len = 6.5 * zoom_scale;
+    let mut pair_counts: HashMap<(NodeId, NodeId), usize> = HashMap::new();
+
+    for tunnel in sim.vpn_tunnels.values() {
+        if !tunnel.enabled || !tunnel.active {
+            continue;
+        }
+        let (Some(&rect_a), Some(&rect_b)) = (
+            node_rect_map.get(&tunnel.node_a),
+            node_rect_map.get(&tunnel.node_b),
+        ) else {
+            continue;
+        };
+
+        // Canonicalize endpoint order for parallel-tunnel separation so (A,B) and (B,A) never stack
+        let (n_lo, n_hi) = if tunnel.node_a <= tunnel.node_b {
+            (tunnel.node_a, tunnel.node_b)
+        } else {
+            (tunnel.node_b, tunnel.node_a)
+        };
+        let (p0, p2) = if tunnel.node_a <= tunnel.node_b {
+            (rect_a.center(), rect_b.center())
+        } else {
+            (rect_b.center(), rect_a.center())
+        };
+        let delta = p2 - p0;
+        let dist = delta.length();
+        if !dist.is_finite() || dist < 4.0 {
+            continue;
+        }
+
+        let pair_idx = {
+            let entry = pair_counts.entry((n_lo, n_hi)).or_insert(0);
+            let cur = *entry;
+            *entry += 1;
+            cur
+        };
+
+        // Perpendicular normal arching smoothly upward (alternating/fanning for parallel same-pair tunnels)
+        let base_perp = if delta.x >= 0.0 {
+            Vec2::new(delta.y, -delta.x) / dist
+        } else {
+            Vec2::new(-delta.y, delta.x) / dist
+        };
+        let side_sign = if pair_idx % 2 == 1 { -1.0_f32 } else { 1.0_f32 };
+        let tier = (pair_idx / 2) as f32;
+        let base_lift = (dist * 0.25).clamp(38.0 * safe_zoom, 190.0 * safe_zoom);
+        let lift = base_lift + tier * 38.0 * safe_zoom;
+        let ctrl =
+            Pos2::new((p0.x + p2.x) * 0.5, (p0.y + p2.y) * 0.5) + base_perp * (lift * side_sign);
+
+        let eval_quad = |t: f32| -> Pos2 {
+            let u = 1.0 - t;
+            Pos2::new(
+                u * u * p0.x + 2.0 * u * t * ctrl.x + t * t * p2.x,
+                u * u * p0.y + 2.0 * u * t * ctrl.y + t * t * p2.y,
+            )
+        };
+
+        let steps = ((dist / (6.0 * safe_zoom.max(0.45))) as usize).clamp(36, 128);
+        let mut pts: Vec<Pos2> = Vec::with_capacity(steps + 1);
+        let mut cum_len: Vec<f32> = Vec::with_capacity(steps + 1);
+        let mut acc = 0.0_f32;
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let pt = eval_quad(t);
+            if let Some(&prev) = pts.last() {
+                acc += prev.distance(pt);
+            }
+            pts.push(pt);
+            cum_len.push(acc);
+        }
+        let total_len = acc.max(1e-3);
+
+        let eval_dist = |target: f32| -> Pos2 {
+            let clamped = target.clamp(0.0, total_len);
+            let idx = match cum_len
+                .binary_search_by(|v| v.partial_cmp(&clamped).unwrap_or(Ordering::Equal))
+            {
+                Ok(i) => return pts[i],
+                Err(i) => i,
+            };
+            if idx == 0 {
+                return pts[0];
+            }
+            if idx >= pts.len() {
+                return *pts.last().unwrap_or(&p2);
+            }
+            let d0 = cum_len[idx - 1];
+            let d1 = cum_len[idx];
+            let frac = ((clamped - d0) / (d1 - d0).max(1e-5)).clamp(0.0, 1.0);
+            pts[idx - 1].lerp(pts[idx], frac)
+        };
+
+        // Sample crisp curved dashed segments along the Bezier arc
+        let mut d = 0.0_f32;
+        while d < total_len {
+            let seg_end = (d + dash_len).min(total_len);
+            if seg_end - d >= 1.5 {
+                let mid_d = (d + seg_end) * 0.5;
+                let seg_pts = vec![eval_dist(d), eval_dist(mid_d), eval_dist(seg_end)];
+                painter.add(egui::Shape::line(seg_pts.clone(), glow_stroke));
+                painter.add(egui::Shape::line(seg_pts, dash_stroke));
+            }
+            d += dash_len + gap_len;
+        }
+
+        // Subtle endpoint anchors on both gateway nodes
+        for ep in [p0, p2] {
+            painter.circle_filled(ep, 4.2 * zoom_scale, anchor_fill);
+            painter.circle_stroke(ep, 5.2 * zoom_scale, anchor_stroke);
+        }
+
+        // Midpoint dark-slate pill with crisp vector lock glyph + pure-ASCII "LOCK / VPN"
+        let apex = eval_quad(0.5);
+        let text_col = Color32::from_rgba_unmultiplied(233, 213, 255, (240.0 * alpha).round() as u8);
+        let galley = painter.layout_no_wrap(
+            "LOCK / VPN".to_string(),
+            FontId::monospace(9.5),
+            text_col,
+        );
+        let lock_w = 10.0_f32;
+        let pad_x = 10.0_f32;
+        let pad_y = 6.0_f32;
+        let pill_size = Vec2::new(
+            lock_w + 4.0 + galley.size().x + pad_x,
+            galley.size().y.max(11.0) + pad_y,
+        );
+        let pill_rect = Rect::from_center_size(apex, pill_size);
+
+        painter.rect_stroke(
+            pill_rect.expand(1.6),
+            CornerRadius::same(8),
+            Stroke::new(
+                1.4_f32,
+                Color32::from_rgba_unmultiplied(167, 139, 250, (62.0 * alpha).round() as u8),
+            ),
+            StrokeKind::Middle,
+        );
+        painter.rect(
+            pill_rect,
+            CornerRadius::same(7),
+            Color32::from_rgba_unmultiplied(15, 22, 36, (232.0 * alpha).round() as u8),
+            Stroke::new(
+                1.2_f32,
+                Color32::from_rgba_unmultiplied(167, 139, 250, (220.0 * alpha).round() as u8),
+            ),
+            StrokeKind::Middle,
+        );
+
+        // Tiny crisp vector padlock inside the pill (pure vector geometry, zero emoji)
+        let lock_cx = pill_rect.left() + 10.0;
+        let lock_cy = pill_rect.center().y;
+        let lock_stroke = Stroke::new(
+            1.1_f32,
+            Color32::from_rgba_unmultiplied(192, 132, 252, (235.0 * alpha).round() as u8),
+        );
+        let body_rect = Rect::from_center_size(Pos2::new(lock_cx, lock_cy + 1.8), Vec2::new(6.8, 5.2));
+        painter.rect_stroke(body_rect, CornerRadius::same(1), lock_stroke, StrokeKind::Middle);
+        let shackle_pts: Vec<Pos2> = (0..=6)
+            .map(|i| {
+                let angle = std::f32::consts::PI * (1.0 + i as f32 / 6.0);
+                Pos2::new(
+                    lock_cx + angle.cos() * 2.2,
+                    lock_cy - 0.8 + angle.sin() * 2.4,
+                )
+            })
+            .collect();
+        painter.add(egui::Shape::line(shackle_pts, lock_stroke));
+
+        let text_pos = Pos2::new(
+            pill_rect.left() + 17.0,
+            pill_rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(text_pos, galley, text_col);
+    }
+}
+
+fn format_link_throughput(link: &Link) -> (String, bool) {
+    let spec = link.color.spec();
+    let mbps = if link.current_mbps.is_finite() && link.current_mbps > 0.0 {
+        link.current_mbps
+    } else {
+        0.0
+    };
+    let pct = if link.utilization_pct.is_finite() && link.utilization_pct > 0.0 {
+        link.utilization_pct.clamp(0.0, 999.0)
+    } else {
+        0.0
+    };
+    let is_saturated = link.up && (pct >= 95.0 || (pct >= 90.0 && link.saturated_drops > 0));
+    let rate_str = if mbps >= 1000.0 {
+        let gbps = mbps / 1000.0;
+        if (gbps - gbps.round()).abs() < 0.05 {
+            format!("{gbps:.0} Gbps")
+        } else {
+            format!("{gbps:.1} Gbps")
+        }
+    } else {
+        format!("{mbps:.0} Mbps")
+    };
+    let util_str = format!("{rate_str} ({pct:.0}%)");
+    if is_saturated {
+        (
+            format!("{} \u{2022} {util_str} \u{2022} SATURATED", spec.speed_label),
+            true,
+        )
+    } else {
+        (format!("{} \u{2022} {util_str}", spec.speed_label), false)
+    }
+}
+
+fn draw_diamond_filled(painter: &egui::Painter, center: Pos2, radius: f32, fill: Color32) {
+    let pts = vec![
+        Pos2::new(center.x, center.y - radius),
+        Pos2::new(center.x + radius, center.y),
+        Pos2::new(center.x, center.y + radius),
+        Pos2::new(center.x - radius, center.y),
+    ];
+    painter.add(egui::Shape::convex_polygon(pts, fill, Stroke::NONE));
+}
+
+fn draw_rotated_square(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    angle: f32,
+    fill: Color32,
+    stroke: Stroke,
+) {
+    let mut pts = Vec::with_capacity(4);
+    for k in 0..4 {
+        let a = angle + (k as f32) * std::f32::consts::FRAC_PI_2;
+        pts.push(Pos2::new(
+            center.x + radius * a.cos(),
+            center.y + radius * a.sin(),
+        ));
+    }
+    painter.add(egui::Shape::convex_polygon(pts, fill, stroke));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_packet_orb(
+    painter: &egui::Painter,
+    pos: Pos2,
+    orb_r: f32,
+    visual: PacketVisualKind,
+    col: Color32,
+    core: Color32,
+    p_alpha: f32,
+    now_secs: f64,
+) {
+    let halo_col = Color32::from_rgba_unmultiplied(
+        col.r(),
+        col.g(),
+        col.b(),
+        (50.0 * p_alpha).round() as u8,
+    );
+    match visual {
+        PacketVisualKind::Http => {
+            let http_halo = Color32::from_rgba_unmultiplied(
+                col.r(),
+                col.g(),
+                col.b(),
+                (62.0 * p_alpha).round() as u8,
+            );
+            painter.circle_filled(pos, orb_r * 2.25, http_halo);
+            painter.circle_stroke(
+                pos,
+                orb_r * 1.32,
+                Stroke::new(1.0_f32, fade_color(core, 0.55 * p_alpha)),
+            );
+            painter.circle_filled(pos, orb_r, col);
+            painter.circle_filled(pos, orb_r * 0.5, core);
+        }
+        PacketVisualKind::Video => {
+            draw_diamond_filled(painter, pos, orb_r * 2.15, halo_col);
+            let outer_pts = vec![
+                Pos2::new(pos.x, pos.y - orb_r * 1.28),
+                Pos2::new(pos.x + orb_r * 1.28, pos.y),
+                Pos2::new(pos.x, pos.y + orb_r * 1.28),
+                Pos2::new(pos.x - orb_r * 1.28, pos.y),
+            ];
+            painter.add(egui::Shape::convex_polygon(
+                outer_pts,
+                col,
+                Stroke::new(0.9_f32, fade_color(core, 0.75 * p_alpha)),
+            ));
+            draw_diamond_filled(painter, pos, orb_r * 0.56, core);
+        }
+        PacketVisualKind::Backup => {
+            let halo_rect = Rect::from_center_size(pos, Vec2::splat(orb_r * 3.5));
+            painter.rect_filled(halo_rect, CornerRadius::same(4), halo_col);
+            let body_rect = Rect::from_center_size(pos, Vec2::splat(orb_r * 1.95));
+            painter.rect_filled(body_rect, CornerRadius::same(2), col);
+            painter.rect_stroke(
+                body_rect,
+                CornerRadius::same(2),
+                Stroke::new(0.9_f32, fade_color(core, 0.75 * p_alpha)),
+                StrokeKind::Middle,
+            );
+            let core_rect = Rect::from_center_size(pos, Vec2::splat(orb_r * 0.88));
+            painter.rect_filled(core_rect, CornerRadius::same(1), core);
+        }
+        PacketVisualKind::Ddos => {
+            let pulse = 0.5_f32 + 0.5_f32 * (now_secs * 11.0).sin() as f32;
+            let r = orb_r * (1.05_f32 + 0.28_f32 * pulse);
+            let pulse_halo = Color32::from_rgba_unmultiplied(
+                col.r(),
+                col.g(),
+                col.b(),
+                ((48.0 + 58.0 * pulse) * p_alpha).round() as u8,
+            );
+            painter.circle_filled(pos, r * (2.15_f32 + 0.55_f32 * pulse), pulse_halo);
+            painter.circle_stroke(
+                pos,
+                r * (1.58_f32 + 0.25_f32 * pulse),
+                Stroke::new(
+                    1.4_f32,
+                    fade_color(col, (0.55_f32 + 0.45_f32 * pulse) * p_alpha),
+                ),
+            );
+            let rot = (now_secs * 2.2) as f32;
+            draw_rotated_square(painter, pos, r * 1.32, rot, col, Stroke::NONE);
+            draw_rotated_square(
+                painter,
+                pos,
+                r * 1.32,
+                rot + std::f32::consts::FRAC_PI_4,
+                col,
+                Stroke::NONE,
+            );
+            painter.circle_filled(pos, r * 0.82, col);
+            painter.circle_filled(pos, r * 0.46, core);
+        }
+        PacketVisualKind::Ospf => {
+            let pulse = 0.5_f32 + 0.5_f32 * (now_secs * 5.0).sin() as f32;
+            let pulse_halo = Color32::from_rgba_unmultiplied(
+                col.r(),
+                col.g(),
+                col.b(),
+                ((38.0 + 34.0 * pulse) * p_alpha).round() as u8,
+            );
+            painter.circle_filled(pos, orb_r * (1.85_f32 + 0.35_f32 * pulse), pulse_halo);
+            painter.circle_stroke(
+                pos,
+                orb_r * (1.28_f32 + 0.24_f32 * pulse),
+                Stroke::new(
+                    1.1_f32,
+                    fade_color(core, (0.45_f32 + 0.4_f32 * pulse) * p_alpha),
+                ),
+            );
+            painter.circle_filled(pos, orb_r * 0.92, col);
+            painter.circle_filled(pos, orb_r * 0.46, core);
+        }
+        PacketVisualKind::Vpn => {
+            let vpn_halo = Color32::from_rgba_unmultiplied(
+                col.r(),
+                col.g(),
+                col.b(),
+                (66.0 * p_alpha).round() as u8,
+            );
+            painter.circle_filled(pos, orb_r * 2.25, vpn_halo);
+            painter.circle_stroke(
+                pos,
+                orb_r * 1.52,
+                Stroke::new(1.0_f32, fade_color(core, 0.55 * p_alpha)),
+            );
+            let shield_pts = vec![
+                Pos2::new(pos.x, pos.y - orb_r * 1.25),
+                Pos2::new(pos.x + orb_r * 1.15, pos.y - orb_r * 0.65),
+                Pos2::new(pos.x + orb_r * 0.88, pos.y + orb_r * 0.55),
+                Pos2::new(pos.x, pos.y + orb_r * 1.3),
+                Pos2::new(pos.x - orb_r * 0.88, pos.y + orb_r * 0.55),
+                Pos2::new(pos.x - orb_r * 1.15, pos.y - orb_r * 0.65),
+            ];
+            painter.add(egui::Shape::convex_polygon(
+                shield_pts,
+                col,
+                Stroke::new(1.0_f32, fade_color(core, 0.85 * p_alpha)),
+            ));
+            draw_diamond_filled(painter, pos, orb_r * 0.52, core);
+        }
+        PacketVisualKind::IcmpRequest
+        | PacketVisualKind::IcmpReply
+        | PacketVisualKind::Arp
+        | PacketVisualKind::Service
+        | PacketVisualKind::ErrorOrDrop => {
+            painter.circle_filled(pos, orb_r * 2.1, halo_col);
+            painter.circle_filled(pos, orb_r, col);
+            painter.circle_filled(pos, orb_r * 0.48, core);
         }
     }
 }
@@ -8800,7 +10244,7 @@ pub fn apply_align_selection(
 
     let mut moved = false;
     for (target, delta) in deltas {
-        if delta.length_sq() <= 1e-4 {
+        if !delta.x.is_finite() || !delta.y.is_finite() || delta.length_sq() <= 1e-4 {
             continue;
         }
         moved = true;
@@ -8902,6 +10346,7 @@ fn show_context_menu(
 
     egui::Area::new(egui::Id::new("canvas_context_menu"))
         .fixed_pos(pos)
+        .constrain_to(canvas_rect)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             egui::Frame::new()
@@ -9214,6 +10659,8 @@ mod tests {
         let sim = Simulation::with_starter_topology();
         let mut state = CanvasState::default();
         let mut wires = WireOpacity::all_full();
+        assert!(!state.show_minimap, "minimap should default to minimized");
+        assert!(!wires.expanded, "wire opacity HUD should default to minimized");
 
         let minimap_id = egui::Id::new("canvas_minimap_hud");
         let wire_id = egui::Id::new("wire_opacity_hud");
@@ -9284,6 +10731,1318 @@ mod tests {
             "collapsed wire opacity HUD {:?} escaped canvas {:?}",
             wo_col,
             canvas_rect
+        );
+    }
+
+    #[test]
+    fn phase2_vlan_colors_port_badges_stp_blk_and_storm_loop_render_cleanly() {
+        // 1. Theme VLAN color helpers stay inside dark-slate accent palette
+        assert_eq!(theme::vlan_color(1), theme::TEXT_MUTED);
+        assert_eq!(theme::vlan_color(10), theme::ACCENT_BLUE);
+        assert_eq!(theme::vlan_color(20), theme::ACCENT_TEAL);
+        assert_eq!(theme::vlan_color(30), theme::ACCENT_AMBER);
+        assert_eq!(theme::vlan_color(99), theme::ACCENT_PURPLE);
+        assert_eq!(theme::vlan_trunk_color(), theme::ACCENT_PURPLE);
+        assert_eq!(theme::vlan_color(42), theme::vlan_color(42));
+
+        // 2. Starter Rack has zero VLAN visual clutter on default Access(1) ports
+        let starter = Simulation::with_starter_topology();
+        for dev in starter.devices.values() {
+            for port in &dev.ports {
+                assert!(
+                    port_vlan_visual(dev, port).is_none(),
+                    "starter port {}:{} should stay visually uncluttered",
+                    dev.name,
+                    port.name
+                );
+            }
+        }
+
+        // 3. Build a 3-switch triangle + router with VLAN 10, VLAN 20, Trunk, sub-interface & storm loop
+        let mut sim = Simulation::new();
+        let rack = sim.add_rack(Some("Rack A".into()), sim_core::Vec2::new(0.0, 0.0), 8);
+        let sw1 = sim.add_device_in_rack(NodeKind::Switch, rack, 1).unwrap();
+        let sw2 = sim.add_device_in_rack(NodeKind::Switch, rack, 2).unwrap();
+        let sw3 = sim.add_device_in_rack(NodeKind::Switch, rack, 3).unwrap();
+        let rtr = sim.add_device_in_rack(NodeKind::Router, rack, 4).unwrap();
+        let pdu = sim.add_device_in_rack(NodeKind::Pdu, rack, 5).unwrap();
+        let pwr = sim.add_device(NodeKind::PowerSource, sim_core::Vec2::new(-320.0, 0.0));
+        sim.connect_power(pwr, pdu).unwrap();
+        for n in [sw1, sw2, sw3, rtr] {
+            sim.connect_power(pdu, n).unwrap();
+        }
+        let port_id = |sim: &Simulation, nid: NodeId, idx: usize| sim.device(nid).unwrap().ports[idx].id;
+        let sw1_p0 = port_id(&sim, sw1, 0);
+        let sw1_p1 = port_id(&sim, sw1, 1);
+        let sw1_p2 = port_id(&sim, sw1, 2);
+        let sw1_p3 = port_id(&sim, sw1, 3);
+        let sw1_p4 = port_id(&sim, sw1, 4);
+        let sw2_p0 = port_id(&sim, sw2, 0);
+        let sw2_p1 = port_id(&sim, sw2, 1);
+        let sw3_p0 = port_id(&sim, sw3, 0);
+        let sw3_p1 = port_id(&sim, sw3, 1);
+        let rtr_p0 = port_id(&sim, rtr, 0);
+
+        // Triangle links between SW-1, SW-2, SW-3 + trunk to RTR-1
+        sim.connect_ports(sw1, sw1_p0, sw2, sw2_p0).unwrap();
+        sim.connect_ports(sw2, sw2_p1, sw3, sw3_p0).unwrap();
+        sim.connect_ports(sw3, sw3_p1, sw1, sw1_p1).unwrap();
+        sim.connect_ports(sw1, sw1_p2, rtr, rtr_p0).unwrap();
+
+        // Assign VLAN 10, VLAN 20, Trunk on SW-1 and Router-on-a-Stick sub-interface on RTR-1
+        sim.device_mut(sw1).unwrap().port_mut(sw1_p0).unwrap().vlan_mode =
+            PortVlanMode::trunk_all();
+        sim.device_mut(sw1).unwrap().port_mut(sw1_p3).unwrap().vlan_mode =
+            PortVlanMode::Access(10);
+        sim.device_mut(sw1).unwrap().port_mut(sw1_p4).unwrap().vlan_mode =
+            PortVlanMode::Access(20);
+        sim.add_vlan_gateway(
+            rtr,
+            rtr_p0,
+            10,
+            sim_core::Ipv4Addr::new(192, 168, 10, 1),
+            sim_core::Ipv4Addr::new(255, 255, 255, 0),
+            true,
+        )
+        .unwrap();
+
+        let sw1_dev = sim.device(sw1).unwrap();
+        assert_eq!(
+            port_vlan_visual(sw1_dev, sw1_dev.port(sw1_p0).unwrap()),
+            Some((theme::vlan_trunk_color(), "TRK".to_string()))
+        );
+        assert_eq!(
+            port_vlan_visual(sw1_dev, sw1_dev.port(sw1_p3).unwrap()),
+            Some((theme::ACCENT_BLUE, "V10".to_string()))
+        );
+        assert_eq!(
+            port_vlan_visual(sw1_dev, sw1_dev.port(sw1_p4).unwrap()),
+            Some((theme::ACCENT_TEAL, "V20".to_string()))
+        );
+        let rtr_dev = sim.device(rtr).unwrap();
+        assert_eq!(
+            port_vlan_visual(rtr_dev, rtr_dev.port(rtr_p0).unwrap()),
+            Some((theme::vlan_trunk_color(), "TRK".to_string()))
+        );
+
+        // With STP off, active_storm_loops must be populated and canvas requests smooth repaint
+        assert!(
+            !sim.active_storm_loops.is_empty(),
+            "3-switch triangle without STP should register an active storm loop"
+        );
+
+        let ctx = egui::Context::default();
+        theme::apply_dark_theme(&ctx);
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0)));
+        raw.time = Some(1.25);
+        let mut state = CanvasState::default();
+        let mut wires = WireOpacity::all_full();
+        let mut drag_pal = None;
+        let caps = CanvasCapabilities {
+            can_undo: false,
+            can_redo: false,
+            has_clipboard: false,
+        };
+
+        let out_storm = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = show_canvas(
+                    ui,
+                    &mut sim,
+                    &mut state,
+                    ToolMode::Select,
+                    CableColor::Cyan,
+                    &mut wires,
+                    0.0,
+                    &mut drag_pal,
+                    caps,
+                );
+            });
+        });
+        assert!(
+            out_storm
+                .viewport_output
+                .values()
+                .any(|v| v.repaint_delay.is_zero()),
+            "active broadcast-storm loop should request immediate smooth repaint"
+        );
+
+        // Enable STP on all 3 switches -> 1 blocked port + 1 root switch, storm cleared, renders cleanly
+        sim.apply_quick_fix(sim_core::QuickFix::EnableStpOnSwitches {
+            nodes: vec![sw1, sw2, sw3],
+        })
+        .unwrap();
+        assert!(sim.active_storm_loops.is_empty());
+        assert!(sim.device(sw1).unwrap().stp_is_root);
+
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = show_canvas(
+                    ui,
+                    &mut sim,
+                    &mut state,
+                    ToolMode::Select,
+                    CableColor::Cyan,
+                    &mut wires,
+                    0.0,
+                    &mut drag_pal,
+                    caps,
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn phase3_traffic_orbs_link_throughput_and_saturation_render_cleanly() {
+        // 1. Verify Phase 3 theme packet colors and cores
+        assert_eq!(theme::packet_color(PacketVisualKind::Http), theme::ACCENT_CYAN);
+        assert_eq!(
+            theme::packet_core_color(PacketVisualKind::Http),
+            Color32::from_rgb(186, 230, 253)
+        );
+        assert_eq!(theme::packet_color(PacketVisualKind::Video), theme::ACCENT_TEAL);
+        assert_eq!(
+            theme::packet_core_color(PacketVisualKind::Video),
+            Color32::from_rgb(153, 246, 228)
+        );
+        assert_eq!(theme::packet_color(PacketVisualKind::Backup), theme::ACCENT_VIOLET);
+        assert_eq!(
+            theme::packet_core_color(PacketVisualKind::Backup),
+            Color32::from_rgb(221, 214, 254)
+        );
+        assert_eq!(
+            theme::packet_color(PacketVisualKind::Ddos),
+            Color32::from_rgb(244, 63, 94)
+        );
+        assert_eq!(
+            theme::packet_core_color(PacketVisualKind::Ddos),
+            Color32::from_rgb(254, 205, 211)
+        );
+
+        // 2. Verify packet orb short tags
+        assert_eq!(packet_short_tag(PacketVisualKind::Http, "HTTP"), "HTTP");
+        assert_eq!(packet_short_tag(PacketVisualKind::Http, "HTTP-REP"), "HTTP");
+        assert_eq!(packet_short_tag(PacketVisualKind::Video, "VIDEO"), "VID");
+        assert_eq!(packet_short_tag(PacketVisualKind::Backup, "BACKUP"), "BKP");
+        assert_eq!(packet_short_tag(PacketVisualKind::Backup, "AI-SYNC"), "AI");
+        assert_eq!(packet_short_tag(PacketVisualKind::Ddos, "DDOS"), "DDOS");
+
+        // 3. Verify live Mbps link hover readout formatting
+        let mut sim = Simulation::with_starter_topology();
+        let lid = *sim.links.keys().next().expect("starter topology has links");
+        {
+            let link = sim.links.get_mut(&lid).unwrap();
+            link.color = CableColor::Yellow;
+            link.current_mbps = 340.0;
+            link.utilization_pct = 3.4;
+            link.saturated_drops = 0;
+            let (label, sat) = format_link_throughput(link);
+            assert_eq!(label, "10 Gbps \u{2022} 340 Mbps (3%)");
+            assert!(!sat);
+
+            link.color = CableColor::Green;
+            link.current_mbps = 100.0;
+            link.utilization_pct = 100.0;
+            link.saturated_drops = 4;
+            let (sat_label, is_sat) = format_link_throughput(link);
+            assert_eq!(sat_label, "100 Mbps \u{2022} 100 Mbps (100%) \u{2022} SATURATED");
+            assert!(is_sat);
+        }
+
+        // 4. Saturated link renders cleanly & requests smooth repaint for pulse highlight
+        let ctx = egui::Context::default();
+        theme::apply_dark_theme(&ctx);
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0)));
+        raw.time = Some(2.5);
+        let mut state = CanvasState::default();
+        let mut wires = WireOpacity::all_full();
+        let mut drag_pal = None;
+        let caps = CanvasCapabilities {
+            can_undo: false,
+            can_redo: false,
+            has_clipboard: false,
+        };
+        let out_sat = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = show_canvas(
+                    ui,
+                    &mut sim,
+                    &mut state,
+                    ToolMode::Select,
+                    CableColor::Cyan,
+                    &mut wires,
+                    0.5,
+                    &mut drag_pal,
+                    caps,
+                );
+            });
+        });
+        assert!(
+            out_sat
+                .viewport_output
+                .values()
+                .any(|v| v.repaint_delay.is_zero()),
+            "saturated link should request smooth repaint"
+        );
+
+        // 5. Clear saturation, emit HTTP/Video/Backup/AI/DDoS frames, verify DDoS triggers repaint
+        {
+            let link = sim.links.get_mut(&lid).unwrap();
+            link.color = CableColor::Orange;
+            link.current_mbps = 0.0;
+            link.utilization_pct = 0.0;
+            link.saturated_drops = 0;
+        }
+        let pc = sim
+            .devices
+            .values()
+            .find(|d| d.kind == NodeKind::Pc)
+            .map(|d| d.id)
+            .expect("starter PC");
+        let srv_ip = sim
+            .devices
+            .values()
+            .find(|d| d.kind == NodeKind::Server)
+            .and_then(|d| d.ports.first().and_then(|p| p.ip))
+            .expect("starter Server IP");
+        for kind in sim_core::TrafficKind::ALL {
+            let _ = sim.send_traffic_packet(pc, srv_ip, kind, 25.0, None);
+        }
+        // Step a couple ticks so ARP resolves and traffic frames enter flight
+        for _ in 0..40 {
+            sim.step();
+            if sim
+                .in_flight
+                .iter()
+                .any(|f| f.visual == PacketVisualKind::Ddos)
+            {
+                break;
+            }
+        }
+        let _ = sim.send_traffic_packet(pc, srv_ip, sim_core::TrafficKind::DdosFlood, 50.0, None);
+        assert!(
+            sim.in_flight
+                .iter()
+                .any(|f| f.visual == PacketVisualKind::Ddos),
+            "expected a DDoS frame in flight"
+        );
+        let out_ddos = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = show_canvas(
+                    ui,
+                    &mut sim,
+                    &mut state,
+                    ToolMode::Select,
+                    CableColor::Cyan,
+                    &mut wires,
+                    0.35,
+                    &mut drag_pal,
+                    caps,
+                );
+            });
+        });
+        assert!(
+            out_ddos
+                .viewport_output
+                .values()
+                .any(|v| v.repaint_delay.is_zero()),
+            "in-flight DDoS orb should request smooth repaint"
+        );
+    }
+
+    #[test]
+    fn phase4_ospf_vpn_orbs_tunnel_arc_and_ripple_render_cleanly() {
+        use sim_core::Ipv4Addr;
+
+        // 1. Verify Phase 4 theme packet colors and cores
+        assert_eq!(theme::packet_color(PacketVisualKind::Ospf), theme::ACCENT_EMERALD);
+        assert_eq!(
+            theme::packet_core_color(PacketVisualKind::Ospf),
+            Color32::from_rgb(167, 243, 208)
+        );
+        assert_eq!(theme::packet_color(PacketVisualKind::Vpn), theme::ACCENT_VIOLET);
+        assert_eq!(
+            theme::packet_core_color(PacketVisualKind::Vpn),
+            Color32::from_rgb(233, 213, 255)
+        );
+
+        // 2. Verify packet orb short tags
+        assert_eq!(packet_short_tag(PacketVisualKind::Ospf, "OSPF-HELLO"), "OSPF");
+        assert_eq!(packet_short_tag(PacketVisualKind::Vpn, "VPN-ENC"), "VPN-ENC");
+
+        // 3. Build topology with one rack-mounted Router, one floor-placed Router, and LAN PCs
+        let mut sim = Simulation::new();
+        let mains = sim.add_device(NodeKind::PowerSource, sim_core::Vec2::new(-320.0, 200.0));
+        let rack = sim.add_rack(
+            Some("HQ Rack".to_string()),
+            sim_core::Vec2::new(-180.0, 0.0),
+            8,
+        );
+        let r1 = sim
+            .add_device_in_rack(NodeKind::Router, rack, 1)
+            .expect("mount r1");
+        let r2 = sim.add_device(NodeKind::Router, sim_core::Vec2::new(220.0, 0.0));
+        let pc_a = sim.add_device(NodeKind::Pc, sim_core::Vec2::new(-380.0, 0.0));
+        let pc_b = sim.add_device(NodeKind::Pc, sim_core::Vec2::new(400.0, 0.0));
+
+        for dev_id in [r1, r2, pc_a, pc_b] {
+            let _ = sim.connect_power(mains, dev_id);
+        }
+
+        // Configure subnets: LAN A (192.168.1.0/24), Transit (10.0.0.0/30), LAN B (192.168.2.0/24)
+        let mask24 = Ipv4Addr::new(255, 255, 255, 0);
+        let mask30 = Ipv4Addr::new(255, 255, 255, 252);
+        {
+            let d = sim.device_mut(pc_a).unwrap();
+            d.ports[0].ip = Some(Ipv4Addr::new(192, 168, 1, 10));
+            d.ports[0].subnet_mask = Some(mask24);
+            d.default_gateway = Some(Ipv4Addr::new(192, 168, 1, 1));
+        }
+        {
+            let d = sim.device_mut(r1).unwrap();
+            d.ports[0].ip = Some(Ipv4Addr::new(192, 168, 1, 1));
+            d.ports[0].subnet_mask = Some(mask24);
+            d.ports[1].ip = Some(Ipv4Addr::new(10, 0, 0, 1));
+            d.ports[1].subnet_mask = Some(mask30);
+            d.ospf.enabled = true;
+        }
+        {
+            let d = sim.device_mut(r2).unwrap();
+            d.ports[0].ip = Some(Ipv4Addr::new(10, 0, 0, 2));
+            d.ports[0].subnet_mask = Some(mask30);
+            d.ports[1].ip = Some(Ipv4Addr::new(192, 168, 2, 1));
+            d.ports[1].subnet_mask = Some(mask24);
+            d.ospf.enabled = true;
+        }
+        {
+            let d = sim.device_mut(pc_b).unwrap();
+            d.ports[0].ip = Some(Ipv4Addr::new(192, 168, 2, 10));
+            d.ports[0].subnet_mask = Some(mask24);
+            d.default_gateway = Some(Ipv4Addr::new(192, 168, 2, 1));
+        }
+
+        let r1_p0 = sim.devices[&r1].ports[0].id;
+        let r1_p1 = sim.devices[&r1].ports[1].id;
+        let r2_p0 = sim.devices[&r2].ports[0].id;
+        let r2_p1 = sim.devices[&r2].ports[1].id;
+        let pca_p0 = sim.devices[&pc_a].ports[0].id;
+        let pcb_p0 = sim.devices[&pc_b].ports[0].id;
+
+        sim.connect_ports_with_color(pc_a, pca_p0, r1, r1_p0, CableColor::Cyan)
+            .expect("pc_a -> r1");
+        sim.connect_ports_with_color(r1, r1_p1, r2, r2_p0, CableColor::Orange)
+            .expect("r1 -> r2");
+        sim.connect_ports_with_color(r2, r2_p1, pc_b, pcb_p0, CableColor::Cyan)
+            .expect("r2 -> pc_b");
+
+        // Trigger OSPF convergence ripple
+        sim.recompute_ospf();
+        assert!(
+            sim.visual_ripples
+                .iter()
+                .any(|rp| rp.visual == PacketVisualKind::Ospf),
+            "expected OSPF convergence ripple after recompute_ospf"
+        );
+
+        // Create active Site-to-Site VPN tunnel between rack-mounted r1 and floor-placed r2
+        let tun_id = sim
+            .add_vpn_tunnel(r1, r2, Some("HQ-Branch".to_string()))
+            .expect("add vpn tunnel");
+        assert!(
+            sim.vpn_tunnels[&tun_id].active,
+            "expected VPN tunnel to be active"
+        );
+
+        // Send a ping across the VPN tunnel and step until an encrypted VPN packet is in flight
+        let _ = sim.send_ping(pc_a, Ipv4Addr::new(192, 168, 2, 10));
+        let mut saw_vpn_flight = false;
+        let mut saw_ospf_flight = false;
+        for _ in 0..90 {
+            sim.step();
+            if sim.in_flight.iter().any(|f| f.visual == PacketVisualKind::Vpn) {
+                saw_vpn_flight = true;
+            }
+            if sim.in_flight.iter().any(|f| f.visual == PacketVisualKind::Ospf) {
+                saw_ospf_flight = true;
+            }
+            if saw_vpn_flight && saw_ospf_flight {
+                break;
+            }
+        }
+        assert!(saw_vpn_flight, "expected encrypted VPN frame in flight");
+        // Ensure both OSPF ripple & in-flight rendering execute cleanly in headless egui
+        sim.recompute_ospf();
+
+        let ctx = egui::Context::default();
+        theme::apply_dark_theme(&ctx);
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0)));
+        raw.time = Some(3.0);
+        let mut state = CanvasState::default();
+        let mut wires = WireOpacity::all_full();
+        let mut drag_pal = None;
+        let caps = CanvasCapabilities {
+            can_undo: false,
+            can_redo: false,
+            has_clipboard: false,
+        };
+
+        // Render with full wire opacity (draws VPN dashed Bezier arc + LOCK / VPN pill + OSPF ripple + orbs)
+        let out_full = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = show_canvas(
+                    ui,
+                    &mut sim,
+                    &mut state,
+                    ToolMode::Select,
+                    CableColor::Cyan,
+                    &mut wires,
+                    0.4,
+                    &mut drag_pal,
+                    caps,
+                );
+            });
+        });
+        assert!(!out_full.shapes.is_empty());
+
+        // Render with violet wire opacity at 0.0 (skips VPN overlay cleanly without panics)
+        wires.violet = 0.0;
+        let out_hidden = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = show_canvas(
+                    ui,
+                    &mut sim,
+                    &mut state,
+                    ToolMode::Select,
+                    CableColor::Cyan,
+                    &mut wires,
+                    0.4,
+                    &mut drag_pal,
+                    caps,
+                );
+            });
+        });
+        assert!(
+            out_hidden.shapes.len() < out_full.shapes.len(),
+            "hiding violet wire opacity should hide VPN tunnel overlay shapes"
+        );
+    }
+
+    #[test]
+    fn extreme_zoom_empty_canvas_overlapping_nodes_and_zero_length_links_never_panic_or_nan() {
+        let ctx = egui::Context::default();
+        theme::apply_dark_theme(&ctx);
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0)));
+        raw.time = Some(4.2);
+        let caps = CanvasCapabilities {
+            can_undo: true,
+            can_redo: false,
+            has_clipboard: true,
+        };
+
+        // 1. Completely empty canvas across extreme & degenerate zoom/pan/alpha values
+        let mut empty_sim = Simulation::new();
+        let mut state = CanvasState::default();
+        let mut wires = WireOpacity::all_full();
+        let mut drag_pal = None;
+        for (zoom, alpha) in [
+            (0.2_f32, 0.0_f32),
+            (0.35, 0.5),
+            (1.0, 1.0),
+            (2.3, 0.25),
+            (3.0, 0.9),
+            (0.0, f32::NAN),
+            (-1.5, f32::INFINITY),
+            (f32::NAN, -0.5),
+        ] {
+            state.zoom = zoom;
+            state.pan = if zoom.is_nan() {
+                Vec2::new(f32::NAN, f32::INFINITY)
+            } else {
+                Vec2::ZERO
+            };
+            state.show_minimap = zoom >= 1.0;
+            wires.expanded = zoom < 1.0;
+            let _ = ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = show_canvas(
+                        ui,
+                        &mut empty_sim,
+                        &mut state,
+                        ToolMode::Select,
+                        CableColor::Cyan,
+                        &mut wires,
+                        alpha,
+                        &mut drag_pal,
+                        caps,
+                    );
+                });
+            });
+            assert!(state.zoom.is_finite() && state.zoom > 0.0);
+            assert!(state.pan.x.is_finite() && state.pan.y.is_finite());
+        }
+
+        // 2. Crowded topology with ModularCoreSwitch (4U), CircuitBreaker, overlapping racks,
+        //    overlapping floor nodes with a 0-length link + 0-length power cord, zone, sticky note
+        let mut sim = Simulation::new();
+        let rack_a = sim.add_rack(Some("Rack A".into()), sim_core::Vec2::new(0.0, 0.0), 12);
+        let rack_b = sim.add_rack(Some("Rack B".into()), sim_core::Vec2::new(0.0, 0.0), 8);
+        let mcs = sim
+            .add_device_in_rack(NodeKind::ModularCoreSwitch, rack_a, 1)
+            .expect("mount 4U ModularCoreSwitch");
+        let _agg = sim
+            .add_device_in_rack(NodeKind::AggregationSwitch, rack_a, 5)
+            .expect("mount 12P AggregationSwitch");
+        let _csw = sim
+            .add_device_in_rack(NodeKind::CoreSwitch, rack_a, 6)
+            .expect("mount 24P CoreSwitch");
+        let _blank = sim
+            .add_device_in_rack(NodeKind::BlankingPanel, rack_a, 8)
+            .expect("mount BlankingPanel");
+        let _cm = sim
+            .add_device_in_rack(NodeKind::CableManager, rack_a, 9)
+            .expect("mount CableManager");
+        let _ats = sim
+            .add_device_in_rack(NodeKind::Ats, rack_b, 1)
+            .expect("mount ATS");
+        let _cb = sim.add_device(NodeKind::CircuitBreaker, sim_core::Vec2::new(-280.0, 0.0));
+        let pc1 = sim.add_device(NodeKind::Pc, sim_core::Vec2::new(320.0, 0.0));
+        let pc2 = sim.add_device(NodeKind::Pc, sim_core::Vec2::new(320.0, 0.0));
+        let pwr = sim.add_device(NodeKind::PowerSource, sim_core::Vec2::new(320.0, 0.0));
+        let p1 = sim.devices[&pc1].ports[0].id;
+        let p2 = sim.devices[&pc2].ports[0].id;
+        let _ = sim.connect_ports(pc1, p1, pc2, p2);
+        let _ = sim.connect_power(pwr, pc1);
+        let _ = sim.add_zone(
+            "Core Zone",
+            sim_core::Vec2::new(0.0, 0.0),
+            sim_core::Vec2::new(400.0, 300.0),
+            sim_core::ZoneColor::Cyan,
+        );
+        let _ = sim.add_note(
+            "Note",
+            "Rack layout notes",
+            sim_core::Vec2::new(150.0, -180.0),
+            sim_core::ZoneColor::Amber,
+        );
+        let _ = mcs;
+
+        let mut state = CanvasState::default();
+        state.show_minimap = true;
+        state.context_menu = Some(CanvasContextMenu {
+            screen_pos: Pos2::new(640.0, 400.0),
+            world_pos: Pos2::ZERO,
+            target_rack: Some(rack_a),
+        });
+        for zoom in [0.2_f32, 0.25, 0.35, 0.6, 1.0, 2.3, 3.0] {
+            state.zoom = zoom;
+            let out = ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = show_canvas(
+                        ui,
+                        &mut sim,
+                        &mut state,
+                        ToolMode::Select,
+                        CableColor::Cyan,
+                        &mut wires,
+                        0.2,
+                        &mut drag_pal,
+                        caps,
+                    );
+                });
+            });
+            assert!(!out.shapes.is_empty(), "expected shapes at zoom {zoom}");
+        }
+    }
+
+    #[test]
+    fn vpn_tunnel_overlays_handle_stacked_nodes_parallel_tunnels_and_wire_opacity() {
+        let mut sim = Simulation::new();
+        let r1 = sim.add_device(NodeKind::Router, sim_core::Vec2::new(0.0, 0.0));
+        let r2 = sim.add_device(NodeKind::Router, sim_core::Vec2::new(0.0, 0.0));
+
+        // Inject two active tunnels between stacked nodes (dist == 0.0 -> must not NaN/panic)
+        sim.vpn_tunnels.insert(
+            sim_core::VpnTunnelId(1),
+            sim_core::VpnTunnel {
+                id: sim_core::VpnTunnelId(1),
+                name: "T1".into(),
+                node_a: r1,
+                node_b: r2,
+                subnets_a: Vec::new(),
+                subnets_b: Vec::new(),
+                enabled: true,
+                active: true,
+            },
+        );
+        sim.vpn_tunnels.insert(
+            sim_core::VpnTunnelId(2),
+            sim_core::VpnTunnel {
+                id: sim_core::VpnTunnelId(2),
+                name: "T2".into(),
+                node_a: r2,
+                node_b: r1,
+                subnets_a: Vec::new(),
+                subnets_b: Vec::new(),
+                enabled: true,
+                active: true,
+            },
+        );
+
+        let ctx = egui::Context::default();
+        theme::apply_dark_theme(&ctx);
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0)));
+        let mut state = CanvasState::default();
+        let mut wires = WireOpacity::all_full();
+        let mut drag_pal = None;
+        let caps = CanvasCapabilities {
+            can_undo: false,
+            can_redo: false,
+            has_clipboard: false,
+        };
+
+        // 1. Stacked routers (dist == 0) + NaN violet opacity -> zero panics
+        wires.violet = f32::NAN;
+        let _ = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = show_canvas(
+                    ui,
+                    &mut sim,
+                    &mut state,
+                    ToolMode::Select,
+                    CableColor::Cyan,
+                    &mut wires,
+                    0.0,
+                    &mut drag_pal,
+                    caps,
+                );
+            });
+        });
+
+        // 2. Separate routers horizontally -> parallel tunnels fan apart cleanly & obey Hide/Show/Violet
+        sim.device_mut(r1).unwrap().position = sim_core::Vec2::new(-200.0, 0.0);
+        sim.device_mut(r2).unwrap().position = sim_core::Vec2::new(200.0, 0.0);
+        wires.set_all(1.0);
+        let out_show = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = show_canvas(
+                    ui,
+                    &mut sim,
+                    &mut state,
+                    ToolMode::Select,
+                    CableColor::Cyan,
+                    &mut wires,
+                    0.0,
+                    &mut drag_pal,
+                    caps,
+                );
+            });
+        });
+
+        // Verify the two parallel same-pair tunnels render two distinct non-overlapping "LOCK / VPN" pills
+        let vpn_pill_ys: Vec<f32> = out_show
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::Shape::Text(ts) if ts.galley.text() == "LOCK / VPN" => Some(ts.pos.y),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            vpn_pill_ys.len(),
+            2,
+            "expected two distinct LOCK / VPN pills for two parallel tunnels"
+        );
+        assert!(
+            (vpn_pill_ys[0] - vpn_pill_ys[1]).abs() > 30.0,
+            "parallel VPN tunnels should fan apart instead of overlapping: {:?}",
+            vpn_pill_ys
+        );
+
+        wires.set_all(0.0);
+        let out_hide = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = show_canvas(
+                    ui,
+                    &mut sim,
+                    &mut state,
+                    ToolMode::Select,
+                    CableColor::Cyan,
+                    &mut wires,
+                    0.0,
+                    &mut drag_pal,
+                    caps,
+                );
+            });
+        });
+        assert!(
+            out_hide.shapes.len() < out_show.shapes.len(),
+            "Hide All must hide VPN tunnel arcs"
+        );
+    }
+
+    #[test]
+    fn storm_loop_stale_ids_and_pulsing_orbs_repaint_hygiene() {
+        let ctx = egui::Context::default();
+        theme::apply_dark_theme(&ctx);
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0)));
+        raw.time = Some(5.0);
+        let mut state = CanvasState::default();
+        let mut wires = WireOpacity::all_full();
+        let mut drag_pal = None;
+        let caps = CanvasCapabilities {
+            can_undo: false,
+            can_redo: false,
+            has_clipboard: false,
+        };
+
+        // 1. Idle Starter Topology (no packets, no storm, no saturation, minimap closed) -> no repaint leak!
+        //    Warm up 3 initial layout frames so egui Areas settle, then verify steady-state frame does not repaint.
+        let mut sim = Simulation::with_starter_topology();
+        let mut out_idle = None;
+        for frame in 0..4 {
+            raw.time = Some(5.0 + frame as f64 * 0.1);
+            out_idle = Some(ctx.run(raw.clone(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = show_canvas(
+                        ui,
+                        &mut sim,
+                        &mut state,
+                        ToolMode::Select,
+                        CableColor::Cyan,
+                        &mut wires,
+                        0.0,
+                        &mut drag_pal,
+                        caps,
+                    );
+                });
+            }));
+        }
+        let out_idle = out_idle.unwrap();
+        assert!(
+            !out_idle
+                .viewport_output
+                .values()
+                .any(|v| v.repaint_delay.is_zero()),
+            "idle canvas must NOT leak continuous immediate repaints (got {:?})",
+            out_idle
+                .viewport_output
+                .values()
+                .map(|v| v.repaint_delay)
+                .collect::<Vec<_>>()
+        );
+
+        // 2. Stale storm loop referencing a deleted LinkId -> renders cleanly and does NOT leak repaint!
+        sim.active_storm_loops.push(sim_core::StormLoopInfo {
+            switch_nodes: vec![NodeId(999_991), NodeId(999_992)],
+            loop_links: vec![LinkId(999_999)],
+            detected_tick: sim.current_tick,
+        });
+        let out_stale = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = show_canvas(
+                    ui,
+                    &mut sim,
+                    &mut state,
+                    ToolMode::Select,
+                    CableColor::Cyan,
+                    &mut wires,
+                    0.0,
+                    &mut drag_pal,
+                    caps,
+                );
+            });
+        });
+        assert!(
+            !out_stale
+                .viewport_output
+                .values()
+                .any(|v| v.repaint_delay.is_zero()),
+            "stale storm loop IDs must NOT leak continuous immediate repaints"
+        );
+        sim.active_storm_loops.clear();
+
+        // 3. Inject an in-flight OSPF pulsing orb + every other PacketVisualKind -> renders cleanly & OSPF requests repaint
+        let first_link = sim.links.values().next().expect("starter has a link").clone();
+        let all_visuals = [
+            PacketVisualKind::IcmpRequest,
+            PacketVisualKind::IcmpReply,
+            PacketVisualKind::Arp,
+            PacketVisualKind::Service,
+            PacketVisualKind::Http,
+            PacketVisualKind::Video,
+            PacketVisualKind::Backup,
+            PacketVisualKind::Ddos,
+            PacketVisualKind::Ospf,
+            PacketVisualKind::Vpn,
+            PacketVisualKind::ErrorOrDrop,
+        ];
+        // First render ONLY Ospf to prove Ospf itself requests smooth repaint
+        let dummy_frame = sim_core::EthernetFrame {
+            id: sim_core::PacketId(1),
+            src_mac: sim_core::MacAddr::new(2, 0, 0, 0, 0, 1),
+            dst_mac: sim_core::MacAddr::new(2, 0, 0, 0, 0, 2),
+            vlan_tag: None,
+            encrypted: false,
+            ethertype: sim_core::EtherType::Ipv4,
+            payload: sim_core::L2Payload::Ipv4(sim_core::Ipv4Packet {
+                src_ip: sim_core::Ipv4Addr::new(10, 0, 0, 1),
+                dst_ip: sim_core::Ipv4Addr::new(224, 0, 0, 5),
+                ttl: 1,
+                protocol: sim_core::IpProtocol::Ospf,
+                payload: sim_core::L3Payload::Ospf(sim_core::OspfPacket {
+                    area: 0,
+                    router_id: sim_core::Ipv4Addr::new(10, 0, 0, 1),
+                    origin_node: first_link.node_a,
+                }),
+            }),
+        };
+        sim.in_flight.push(sim_core::InFlightFrame {
+            id: 1,
+            frame: dummy_frame.clone(),
+            link_id: first_link.id,
+            from_node: first_link.node_a,
+            from_port: first_link.port_a,
+            to_node: first_link.node_b,
+            to_port: first_link.port_b,
+            depart_tick: sim.current_tick,
+            arrive_tick: sim.current_tick + 12,
+            visual: PacketVisualKind::Ospf,
+        });
+        let out_ospf = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = show_canvas(
+                    ui,
+                    &mut sim,
+                    &mut state,
+                    ToolMode::Select,
+                    CableColor::Cyan,
+                    &mut wires,
+                    0.5,
+                    &mut drag_pal,
+                    caps,
+                );
+            });
+        });
+        assert!(
+            out_ospf
+                .viewport_output
+                .values()
+                .any(|v| v.repaint_delay.is_zero()),
+            "in-flight pulsing OSPF orb should request smooth repaint"
+        );
+
+        // Now push all 11 visual variants simultaneously and render cleanly
+        sim.in_flight.clear();
+        for (i, vis) in all_visuals.into_iter().enumerate() {
+            sim.in_flight.push(sim_core::InFlightFrame {
+                id: (i + 2) as u64,
+                frame: dummy_frame.clone(),
+                link_id: first_link.id,
+                from_node: first_link.node_a,
+                from_port: first_link.port_a,
+                to_node: first_link.node_b,
+                to_port: first_link.port_b,
+                depart_tick: sim.current_tick,
+                arrive_tick: sim.current_tick + 12 + i as u64,
+                visual: vis,
+            });
+        }
+        let out_all = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let _ = show_canvas(
+                    ui,
+                    &mut sim,
+                    &mut state,
+                    ToolMode::Select,
+                    CableColor::Cyan,
+                    &mut wires,
+                    0.5,
+                    &mut drag_pal,
+                    caps,
+                );
+            });
+        });
+        assert!(!out_all.shapes.is_empty());
+    }
+
+    #[test]
+    fn port_overlays_have_zero_overlap_across_6p_12p_24p_router_and_floor_devices() {
+        let zooms = [0.58_f32, 0.65, 0.8, 1.0, 1.5, 2.3];
+
+        // 1. Rack-mounted switches & router: 4P Router (1U), 6P Switch (1U), 12P Agg (1U),
+        //    24P CoreSwitch (2U), 24P ModularCoreSwitch (4U)
+        let rack_cases = [
+            ("4P Router 1U", 4usize, 1u8),
+            ("6P Switch 1U", 6usize, 1u8),
+            ("12P AggSwitch 1U", 12usize, 1u8),
+            ("24P CoreSwitch 2U", 24usize, 2u8),
+            ("24P ModularCore 4U", 24usize, 4u8),
+        ];
+        for (name, port_count, height_u) in rack_cases {
+            for zoom in zooms {
+                let chassis_h = height_u as f32 * RACK_SLOT_H * zoom - RACK_SLOT_PAD * 2.0 * zoom;
+                let chassis_w = (RACK_WIDTH - 2.0 * RACK_RAIL_W) * zoom;
+                let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(chassis_w, chassis_h));
+                let bank = rack_port_bank_metrics(rect, port_count, zoom);
+                if bank.slot_w < 11.0 {
+                    continue;
+                }
+                let cols = if bank.is_12p {
+                    6usize
+                } else if bank.is_24p {
+                    8usize
+                } else {
+                    port_count
+                };
+                let (blk_h, _) = rack_port_blk_pill_layout(&bank, zoom);
+
+                for idx in 0..port_count {
+                    let pos = rack_port_screen_pos(rect, idx, port_count);
+                    let jack = Rect::from_center_size(pos, Vec2::new(bank.jack_w, bank.jack_h));
+                    let (pill_h, pill_y, _) = rack_port_vlan_pill_layout(rect, jack, &bank, zoom);
+                    let (lbl_y, lbl_font) = rack_port_label_layout(jack, &bank, zoom);
+
+                    let vlan_top = pill_y - pill_h * 0.5;
+                    let vlan_bot = pill_y + pill_h * 0.5;
+                    let blk_top = pos.y - blk_h * 0.5;
+                    let blk_bot = pos.y + blk_h * 0.5;
+                    let lbl_top = lbl_y - lbl_font * 0.5;
+                    let lbl_bot = lbl_y + lbl_font * 0.5;
+
+                    assert!(
+                        vlan_top >= rect.top() - 0.1,
+                        "{name} z={zoom} p{idx}: VLAN pill top {vlan_top:.2} escaped chassis top"
+                    );
+                    assert!(
+                        vlan_bot <= blk_top + 0.05,
+                        "{name} z={zoom} p{idx}: VLAN pill bottom {vlan_bot:.2} overlapped BLK top {blk_top:.2}"
+                    );
+                    assert!(
+                        blk_bot <= lbl_top + 0.05,
+                        "{name} z={zoom} p{idx}: BLK bottom {blk_bot:.2} overlapped label top {lbl_top:.2}"
+                    );
+                    assert!(
+                        lbl_bot <= rect.bottom() + 0.5,
+                        "{name} z={zoom} p{idx}: label bottom {lbl_bot:.2} escaped chassis bottom {:.2}",
+                        rect.bottom()
+                    );
+
+                    // Inter-row non-overlap check: row r label vs row r+1 VLAN pill
+                    if bank.is_dense && idx + cols < port_count {
+                        let lower_pos = rack_port_screen_pos(rect, idx + cols, port_count);
+                        let lower_jack =
+                            Rect::from_center_size(lower_pos, Vec2::new(bank.jack_w, bank.jack_h));
+                        let (lower_pill_h, lower_pill_y, _) =
+                            rack_port_vlan_pill_layout(rect, lower_jack, &bank, zoom);
+                        let lower_vlan_top = lower_pill_y - lower_pill_h * 0.5;
+                        let row_pitch = rack_dense_port_row_pitch(rect, port_count);
+                        let lbl_extent = lbl_bot - jack.bottom();
+                        let pill_extent = lower_pill_h + (0.9 * zoom).max(0.5);
+                        let suppressed =
+                            bank.is_12p && idx < 6 && (row_pitch - bank.jack_h) < (lbl_extent + pill_extent + 0.5);
+                        if !suppressed {
+                            assert!(
+                                lbl_bot <= lower_vlan_top + 0.05,
+                                "{name} z={zoom} p{idx}: row label bottom {lbl_bot:.2} overlapped lower VLAN pill top {lower_vlan_top:.2}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Floor-placed devices (2-port MediaConverter & 4-port Router):
+        //    VLAN pill must NEVER overlap card subtitle, BLK pill, or port name label!
+        for port_count in [1usize, 2, 4] {
+            for zoom in zooms {
+                let sz = floor_node_world_size(NodeKind::Router) * zoom;
+                let rect = Rect::from_min_size(Pos2::ZERO, sz);
+                let port_r = (4.8 * zoom).clamp(3.0, 7.0);
+                let sub_font = (9.2 * zoom).clamp(4.4, 13.5);
+                let sub_bottom = rect.top() + rect.height() * 0.81 + sub_font * 0.5;
+
+                let pos = floor_port_screen_pos(rect, 0, port_count);
+                let (pill_h, pill_y) = floor_port_vlan_pill_layout(pos.y, port_r, zoom);
+                let pill_top = pill_y - pill_h * 0.5;
+                let pill_bot = pill_y + pill_h * 0.5;
+                let blk_h = (7.8 * zoom)
+                    .clamp(5.0, 11.0)
+                    .min(port_r * 2.0 + 1.0 * zoom);
+                let blk_bot = pos.y + blk_h * 0.5;
+                let lbl_y = floor_port_label_y(pos.y, port_r, true, zoom);
+                let lbl_font = (8.0 * zoom).clamp(4.6, 11.0);
+                let lbl_top = lbl_y - lbl_font * 0.5;
+
+                assert!(
+                    pill_top > sub_bottom,
+                    "floor {port_count}P z={zoom}: VLAN pill top {pill_top:.2} overlapped subtitle bottom {sub_bottom:.2}"
+                );
+                assert!(
+                    pill_top > blk_bot,
+                    "floor {port_count}P z={zoom}: VLAN pill top {pill_top:.2} overlapped BLK bottom {blk_bot:.2}"
+                );
+                assert!(
+                    lbl_top >= pill_bot - 0.1,
+                    "floor {port_count}P z={zoom}: port label top {lbl_top:.2} overlapped VLAN pill bottom {pill_bot:.2}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn link_throughput_formatting_handles_zero_gbps_nan_and_idle_historical_drops() {
+        let mut sim = Simulation::with_starter_topology();
+        let lid = *sim.links.keys().next().expect("starter has link");
+
+        {
+            let link = sim.links.get_mut(&lid).unwrap();
+            link.color = CableColor::Cyan;
+            link.up = true;
+
+            // 0 Mbps & negative zero / NaN hygiene
+            link.current_mbps = -0.0;
+            link.utilization_pct = f32::NAN;
+            link.saturated_drops = 0;
+            let (label, sat) = format_link_throughput(link);
+            assert_eq!(label, "1 Gbps \u{2022} 0 Mbps (0%)");
+            assert!(!sat);
+
+            // Idle 0% link with historical drops must NOT falsely report SATURATED
+            link.current_mbps = 0.0;
+            link.utilization_pct = 0.0;
+            link.saturated_drops = 12;
+            let (label, sat) = format_link_throughput(link);
+            assert_eq!(label, "1 Gbps \u{2022} 0 Mbps (0%)");
+            assert!(!sat);
+
+            // 1000+ Mbps formats cleanly in Gbps
+            link.color = CableColor::Yellow;
+            link.current_mbps = 2500.0;
+            link.utilization_pct = 25.0;
+            link.saturated_drops = 0;
+            let (label, sat) = format_link_throughput(link);
+            assert_eq!(label, "10 Gbps \u{2022} 2.5 Gbps (25%)");
+            assert!(!sat);
+
+            link.current_mbps = 10_000.0;
+            link.utilization_pct = 100.0;
+            link.saturated_drops = 3;
+            let (label, sat) = format_link_throughput(link);
+            assert_eq!(label, "10 Gbps \u{2022} 10 Gbps (100%) \u{2022} SATURATED");
+            assert!(sat);
+        }
+    }
+
+    #[test]
+    fn interaction_hygiene_prune_missing_stale_power_from_and_topology_changed() {
+        let mut sim = Simulation::new();
+        let pwr = sim.add_device(NodeKind::PowerSource, sim_core::Vec2::new(0.0, 0.0));
+        let pc1 = sim.add_device(NodeKind::Pc, sim_core::Vec2::new(150.0, 0.0));
+        let pc2 = sim.add_device(NodeKind::Pc, sim_core::Vec2::new(300.0, 0.0));
+        let mut state = CanvasState::default();
+
+        // 1. Stale power_from referencing deleted node must never panic and returns false
+        state.power_from = Some(NodeId(999_999));
+        state.power_from_circuit = Some(2);
+        assert!(!handle_power_click_with_circuit(&mut sim, &mut state, pc1, None, 1.0));
+        assert!(state.power_from.is_none());
+        assert!(state.power_from_circuit.is_none());
+
+        // 2. First power click starts pending cord (returns false), second completes it (returns true)
+        assert!(!handle_power_click_with_circuit(&mut sim, &mut state, pwr, None, 2.0));
+        assert_eq!(state.power_from, Some(pwr));
+        assert!(handle_power_click_with_circuit(&mut sim, &mut state, pc1, None, 2.1));
+        assert!(state.power_from.is_none());
+
+        // 3. First port click sets cable_from (returns false), second connects cable (returns true)
+        let p1 = sim.devices[&pc1].ports[0].id;
+        let p2 = sim.devices[&pc2].ports[0].id;
+        assert!(!handle_port_click(&mut sim, &mut state, pc1, p1, CableColor::Cyan, 3.0));
+        assert_eq!(state.cable_from, Some((pc1, p1)));
+        assert!(handle_port_click(&mut sim, &mut state, pc2, p2, CableColor::Cyan, 3.1));
+        assert!(state.cable_from.is_none());
+
+        // 4. prune_missing clears ALL transient drag, popup, and circuit state
+        state.power_from_circuit = Some(3);
+        state.port_picker = Some(PortPickerPopup {
+            node_id: pc1,
+            screen_pos: Pos2::new(100.0, 100.0),
+        });
+        state.dragging_rack = Some((RackId(1), Vec2::ZERO));
+        state.dragging_floor_node = Some((pc1, Vec2::ZERO));
+        state.dragging_rack_node = Some(pc1);
+        state.dragging_cable_waypoint = Some((LinkId(1), 0));
+        state.dragging_power_waypoint = Some((PowerLinkId(1), 0));
+        state.dragging_template = Some(TemplateRef::Builtin("core_rack"));
+        state.prune_missing(&sim);
+        assert!(state.power_from_circuit.is_none());
+        assert!(state.port_picker.is_none());
+        assert!(state.dragging_rack.is_none());
+        assert!(state.dragging_floor_node.is_none());
+        assert!(state.dragging_rack_node.is_none());
+        assert!(state.dragging_cable_waypoint.is_none());
+        assert!(state.dragging_power_waypoint.is_none());
+        assert!(state.dragging_template.is_none());
+        assert!(!state.is_mutating_drag_active());
+    }
+
+    #[test]
+    fn right_click_removing_cable_waypoint_recomputes_reach_and_poe_power() {
+        let mut sim = Simulation::new();
+        let mains = sim.add_device(NodeKind::PowerSource, sim_core::Vec2::new(-260.0, 0.0));
+        let rack = sim.add_rack(Some("Edge Rack".into()), sim_core::Vec2::new(-80.0, 0.0), 4);
+        let poe_sw = sim
+            .add_device_in_rack(NodeKind::PoeSwitch, rack, 1)
+            .expect("mount PoE switch");
+        let cam = sim.add_device(NodeKind::IpCamera, sim_core::Vec2::new(200.0, 0.0));
+        sim.connect_power(mains, poe_sw).expect("power PoE switch");
+
+        let sw_p0 = sim.devices[&poe_sw].ports[0].id;
+        let cam_p0 = sim.devices[&cam].ports[0].id;
+        let lid = sim
+            .connect_ports_with_color(poe_sw, sw_p0, cam, cam_p0, CableColor::Cyan)
+            .expect("connect PoE camera");
+        assert!(sim.link_health(lid).is_ok());
+        assert!(sim.device(cam).unwrap().is_powered());
+
+        // Add a long detour waypoint that exceeds Cat6 1200px reach -> camera loses PoE power
+        let wp_world = sim_core::Vec2::new(100.0, 950.0);
+        sim.links.get_mut(&lid).unwrap().waypoints.push(wp_world);
+        sim.recompute_power_grid(false);
+        assert!(
+            !sim.link_health(lid).is_ok(),
+            "detour waypoint should trigger ExceedsMaxReach"
+        );
+        assert!(
+            !sim.device(cam).unwrap().is_powered(),
+            "camera should lose PoE while link exceeds max reach"
+        );
+
+        let ctx = egui::Context::default();
+        theme::apply_dark_theme(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let mut state = CanvasState::default();
+        state.zoom = 0.5;
+        state.pan = Vec2::new(0.0, -450.0);
+        state.select_single_link(lid);
+        let mut wires = WireOpacity::all_full();
+        let mut drag_pal = None;
+        let caps = CanvasCapabilities {
+            can_undo: false,
+            can_redo: false,
+            has_clipboard: false,
+        };
+
+        // Frame 1: warm up canvas_rect and compute exact screen pos of waypoint
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(screen);
+        raw.time = Some(1.0);
+        let _ = ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    let _ = show_canvas(
+                        ui,
+                        &mut sim,
+                        &mut state,
+                        ToolMode::Select,
+                        CableColor::Cyan,
+                        &mut wires,
+                        0.0,
+                        &mut drag_pal,
+                        caps,
+                    );
+                });
+        });
+
+        let wp_screen =
+            state.world_to_screen(state.last_canvas_rect, Pos2::new(wp_world.x, wp_world.y));
+        assert!(
+            state.last_canvas_rect.contains(wp_screen),
+            "waypoint screen pos {wp_screen:?} must lie inside canvas {:?}",
+            state.last_canvas_rect
+        );
+
+        // Frame 2: secondary mouse press on waypoint handle
+        let mut raw_down = raw.clone();
+        raw_down.time = Some(1.05);
+        raw_down.events = vec![
+            egui::Event::PointerMoved(wp_screen),
+            egui::Event::PointerButton {
+                pos: wp_screen,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let _ = ctx.run(raw_down, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    let _ = show_canvas(
+                        ui,
+                        &mut sim,
+                        &mut state,
+                        ToolMode::Select,
+                        CableColor::Cyan,
+                        &mut wires,
+                        0.0,
+                        &mut drag_pal,
+                        caps,
+                    );
+                });
+        });
+
+        // Frame 3: secondary mouse release on waypoint handle -> deletes bend & recomputes power/reach
+        let mut raw_up = raw;
+        raw_up.time = Some(1.10);
+        raw_up.events = vec![
+            egui::Event::PointerMoved(wp_screen),
+            egui::Event::PointerButton {
+                pos: wp_screen,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let mut topology_changed = false;
+        let _ = ctx.run(raw_up, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    let out = show_canvas(
+                        ui,
+                        &mut sim,
+                        &mut state,
+                        ToolMode::Select,
+                        CableColor::Cyan,
+                        &mut wires,
+                        0.0,
+                        &mut drag_pal,
+                        caps,
+                    );
+                    topology_changed = out.topology_changed;
+                });
+        });
+
+        assert!(
+            sim.links[&lid].waypoints.is_empty(),
+            "right-clicking waypoint handle should remove bend point"
+        );
+        assert!(topology_changed, "removing waypoint should set topology_changed");
+        assert!(
+            sim.link_health(lid).is_ok(),
+            "removing detour waypoint should restore link reach health"
+        );
+        assert!(
+            sim.device(cam).unwrap().is_powered(),
+            "removing detour waypoint should immediately restore PoE power via recompute_power_grid"
         );
     }
 }

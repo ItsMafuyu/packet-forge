@@ -1,7 +1,10 @@
 use crate::packet::Ipv4Packet;
-use crate::tables::{ArpCache, FirewallConfig, MacTable, RoutingTable};
+use crate::tables::{
+    ArpCache, FirewallConfig, MacTable, OspfConfig, RoutingTable, WanActivePath, WanFailoverConfig,
+};
 use crate::types::{Ipv4Addr, LinkId, MacAddr, NodeId, PacketId, PortId, RackId, Vec2};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -335,6 +338,65 @@ impl NodeKind {
 
     pub fn has_firewall_acl(self) -> bool {
         matches!(self, NodeKind::Firewall | NodeKind::DdosWaf)
+    }
+
+    pub fn supports_dhcp_server(self) -> bool {
+        matches!(
+            self,
+            NodeKind::Router
+                | NodeKind::Firewall
+                | NodeKind::ModularCoreSwitch
+                | NodeKind::Server
+                | NodeKind::WlanController
+        )
+    }
+
+    pub fn supports_dns_server(self) -> bool {
+        matches!(
+            self,
+            NodeKind::Router
+                | NodeKind::Firewall
+                | NodeKind::ModularCoreSwitch
+                | NodeKind::Server
+        )
+    }
+
+    pub fn supports_vlan_subinterfaces(self) -> bool {
+        matches!(
+            self,
+            NodeKind::Router | NodeKind::Firewall | NodeKind::ModularCoreSwitch
+        )
+    }
+
+    pub fn supports_ospf(self) -> bool {
+        matches!(
+            self,
+            NodeKind::Router | NodeKind::Firewall | NodeKind::ModularCoreSwitch
+        )
+    }
+
+    pub fn supports_wan_failover(self) -> bool {
+        matches!(
+            self,
+            NodeKind::Router | NodeKind::Firewall | NodeKind::ModularCoreSwitch
+        )
+    }
+
+    pub fn supports_vpn(self) -> bool {
+        matches!(
+            self,
+            NodeKind::Router | NodeKind::Firewall | NodeKind::ModularCoreSwitch
+        )
+    }
+
+    pub fn is_wan_modem(self) -> bool {
+        matches!(
+            self,
+            NodeKind::CableModem
+                | NodeKind::CmtsDslam
+                | NodeKind::CellularModem
+                | NodeKind::SatelliteTerminal
+        )
     }
 
     pub fn is_storage(self) -> bool {
@@ -718,6 +780,214 @@ impl Default for NasConfig {
     }
 }
 
+/// DHCPv4 server configuration and live lease table.
+///
+/// `PartialEq` compares only the 6 persistent configuration fields (ignoring live `leases`)
+/// so runtime lease allocations never pollute Undo/Redo snapshots.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DhcpServerConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    pub pool_start: Ipv4Addr,
+    pub pool_end: Ipv4Addr,
+    pub subnet_mask: Ipv4Addr,
+    pub gateway: Option<Ipv4Addr>,
+    #[serde(default)]
+    pub dns_server: Option<Ipv4Addr>,
+    #[serde(skip)]
+    pub leases: BTreeMap<MacAddr, Ipv4Addr>,
+}
+
+impl PartialEq for DhcpServerConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.enabled == other.enabled
+            && self.pool_start == other.pool_start
+            && self.pool_end == other.pool_end
+            && self.subnet_mask == other.subnet_mask
+            && self.gateway == other.gateway
+            && self.dns_server == other.dns_server
+    }
+}
+
+impl Eq for DhcpServerConfig {}
+
+impl Default for DhcpServerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            pool_start: Ipv4Addr::new(192, 168, 1, 100),
+            pool_end: Ipv4Addr::new(192, 168, 1, 200),
+            subnet_mask: Ipv4Addr::MASK_24,
+            gateway: Some(Ipv4Addr::new(192, 168, 1, 1)),
+            dns_server: None,
+            leases: BTreeMap::new(),
+        }
+    }
+}
+
+impl DhcpServerConfig {
+    /// Create an enabled DHCP pool (`.100`..=`.200`) on `gateway_ip`'s `/24`.
+    pub fn default_for_lan(
+        gateway_ip: Ipv4Addr,
+        subnet_mask: Ipv4Addr,
+        dns_server: Option<Ipv4Addr>,
+    ) -> Self {
+        let [a, b, c, _] = gateway_ip.0;
+        Self {
+            enabled: true,
+            pool_start: Ipv4Addr::new(a, b, c, 100),
+            pool_end: Ipv4Addr::new(a, b, c, 200),
+            subnet_mask,
+            gateway: Some(gateway_ip),
+            dns_server,
+            leases: BTreeMap::new(),
+        }
+    }
+}
+
+/// Static DNS A-record mapping a hostname to an IPv4 address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsRecord {
+    pub hostname: String,
+    pub ip: Ipv4Addr,
+}
+
+/// Local DNS server configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsServerConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_register_lan: bool,
+    #[serde(default)]
+    pub records: Vec<DnsRecord>,
+}
+
+impl Default for DnsServerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auto_register_lan: true,
+            records: Vec::new(),
+        }
+    }
+}
+
+impl DnsServerConfig {
+    pub fn default_enabled() -> Self {
+        Self {
+            enabled: true,
+            auto_register_lan: true,
+            records: Vec::new(),
+        }
+    }
+}
+
+/// An outgoing hostname ping or nslookup paused until a DNS response arrives.
+#[derive(Debug, Clone)]
+pub struct PendingDnsPing {
+    pub query_id: u16,
+    pub hostname: String,
+    pub dns_server_ip: Ipv4Addr,
+    pub queued_tick: u64,
+    pub timeout_tick: u64,
+    pub is_nslookup: bool,
+}
+
+/// 802.1Q VLAN operating mode for a switch or router port.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PortVlanMode {
+    Access(u16),
+    /// Trunk port carrying tagged frames; empty `allowed` means allow all VLANs.
+    Trunk { native: u16, allowed: Vec<u16> },
+}
+
+impl Default for PortVlanMode {
+    fn default() -> Self {
+        PortVlanMode::Access(1)
+    }
+}
+
+impl PortVlanMode {
+    pub fn trunk_all() -> Self {
+        PortVlanMode::Trunk {
+            native: 1,
+            allowed: Vec::new(),
+        }
+    }
+
+    pub fn allows_vlan(&self, vlan_id: u16) -> bool {
+        match self {
+            PortVlanMode::Access(v) => *v == vlan_id,
+            PortVlanMode::Trunk { allowed, .. } => {
+                allowed.is_empty() || allowed.contains(&vlan_id)
+            }
+        }
+    }
+
+    pub fn short_label(&self) -> String {
+        match self {
+            PortVlanMode::Access(v) => format!("V{v}"),
+            PortVlanMode::Trunk { .. } => "TRK".to_string(),
+        }
+    }
+
+    pub fn display_label(&self) -> String {
+        match self {
+            PortVlanMode::Access(1) => "VLAN 1 (Default)".to_string(),
+            PortVlanMode::Access(10) => "VLAN 10 (Staff)".to_string(),
+            PortVlanMode::Access(20) => "VLAN 20 (Cameras)".to_string(),
+            PortVlanMode::Access(30) => "VLAN 30 (Guest)".to_string(),
+            PortVlanMode::Access(99) => "VLAN 99 (Mgmt)".to_string(),
+            PortVlanMode::Access(v) => format!("VLAN {v}"),
+            PortVlanMode::Trunk { allowed, .. } if allowed.is_empty() => "Trunk (All)".to_string(),
+            PortVlanMode::Trunk { allowed, .. } => {
+                let list = allowed
+                    .iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("Trunk ({list})")
+            }
+        }
+    }
+}
+
+/// 802.1Q Layer 3 Router-on-a-Stick VLAN sub-interface (e.g. `eth0.10`, `eth0.20`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VlanSubInterface {
+    pub vlan_id: u16,
+    pub ip: Ipv4Addr,
+    pub subnet_mask: Ipv4Addr,
+    #[serde(default)]
+    pub dhcp_pool: Option<DhcpServerConfig>,
+}
+
+/// Computed Spanning Tree Protocol (IEEE 802.1D) runtime role for a switch port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PortStpRole {
+    #[default]
+    Forwarding,
+    Blocking,
+    Root,
+    Designated,
+}
+
+impl PortStpRole {
+    pub fn is_blocking(self) -> bool {
+        matches!(self, PortStpRole::Blocking)
+    }
+
+    pub fn short_code(self) -> &'static str {
+        match self {
+            PortStpRole::Blocking => "BLK",
+            PortStpRole::Root => "ROOT",
+            PortStpRole::Designated => "DESG",
+            PortStpRole::Forwarding => "FWD",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Port {
     pub id: PortId,
@@ -727,13 +997,57 @@ pub struct Port {
     pub subnet_mask: Option<Ipv4Addr>,
     pub link_id: Option<LinkId>,
     pub admin_up: bool,
+    #[serde(default)]
+    pub dhcp_client: bool,
+    #[serde(default)]
+    pub vlan_mode: PortVlanMode,
+    #[serde(default)]
+    pub sub_interfaces: Vec<VlanSubInterface>,
+    #[serde(skip)]
+    pub stp_role: PortStpRole,
     #[serde(skip)]
     pub last_activity_tick: Option<u64>,
+    #[serde(skip)]
+    pub dhcp_discover_sent: bool,
+    #[serde(skip)]
+    pub dhcp_request_sent: bool,
+    #[serde(skip)]
+    pub dhcp_renewing: bool,
 }
 
 impl Port {
     pub fn is_connected(&self) -> bool {
         self.link_id.is_some()
+    }
+
+    pub fn sub_interface(&self, vlan_id: u16) -> Option<&VlanSubInterface> {
+        self.sub_interfaces.iter().find(|s| s.vlan_id == vlan_id)
+    }
+
+    pub fn sub_interface_mut(&mut self, vlan_id: u16) -> Option<&mut VlanSubInterface> {
+        self.sub_interfaces.iter_mut().find(|s| s.vlan_id == vlan_id)
+    }
+
+    /// Assign a manual static IPv4 address & mask to this port, disabling DHCP client mode.
+    pub fn set_static_ip(&mut self, ip: Ipv4Addr, subnet_mask: Ipv4Addr) {
+        self.ip = Some(ip);
+        self.subnet_mask = Some(subnet_mask);
+        self.dhcp_client = false;
+        self.dhcp_discover_sent = false;
+        self.dhcp_request_sent = false;
+        self.dhcp_renewing = false;
+    }
+
+    /// True if a port name represents a network data interface eligible for DHCP client mode on end devices.
+    pub fn is_dhcp_eligible_port_name(name: &str) -> bool {
+        !name.starts_with("fc")
+            && !name.starts_with("sas")
+            && !name.starts_with("tty")
+            && !name.starts_with("kvm")
+            && !name.starts_with("pps")
+            && !name.starts_with("fxo")
+            && !name.starts_with("aux")
+            && !name.starts_with("rf")
     }
 }
 
@@ -743,6 +1057,8 @@ pub struct PendingArpPacket {
     pub packet_id: PacketId,
     pub next_hop_ip: Ipv4Addr,
     pub out_port_id: PortId,
+    pub vlan_tag: Option<u16>,
+    pub encrypted: bool,
     pub ipv4: Ipv4Packet,
     pub queued_tick: u64,
     pub timeout_tick: u64,
@@ -790,7 +1106,7 @@ impl BreakerCircuit {
 
     /// Approximate nominal US 120V amperage label (`15A`, `20A`, `30A`, etc.).
     pub fn amps_approx(&self) -> u32 {
-        (self.max_watts + 60) / 120
+        self.max_watts.saturating_add(60) / 120
     }
 }
 
@@ -908,12 +1224,77 @@ impl PowerState {
     }
 }
 
+/// Load balancing scheduling strategy for `NodeKind::LoadBalancer`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LoadBalancerAlgorithm {
+    #[default]
+    RoundRobin,
+    LeastLoad,
+}
+
+impl LoadBalancerAlgorithm {
+    pub fn label(self) -> &'static str {
+        match self {
+            LoadBalancerAlgorithm::RoundRobin => "Round Robin",
+            LoadBalancerAlgorithm::LeastLoad => "Least Load",
+        }
+    }
+}
+
+impl fmt::Display for LoadBalancerAlgorithm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.label())
+    }
+}
+
+/// Application Delivery Controller / Load Balancer configuration and runtime state.
+///
+/// `PartialEq` compares only persistent configuration (`vip`, `algorithm`, `backends`),
+/// ignoring runtime health probes, request counters, and round-robin cursor.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LoadBalancerConfig {
+    #[serde(default)]
+    pub vip: Option<Ipv4Addr>,
+    #[serde(default)]
+    pub algorithm: LoadBalancerAlgorithm,
+    #[serde(default)]
+    pub backends: Vec<Ipv4Addr>,
+    #[serde(skip)]
+    pub healthy: BTreeMap<Ipv4Addr, bool>,
+    #[serde(skip)]
+    pub request_counts: BTreeMap<Ipv4Addr, u64>,
+    #[serde(skip)]
+    pub rr_cursor: usize,
+}
+
+impl LoadBalancerConfig {
+    pub fn clear_runtime_state(&mut self) {
+        self.healthy.clear();
+        self.request_counts.clear();
+        self.rr_cursor = 0;
+    }
+}
+
+impl PartialEq for LoadBalancerConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.vip == other.vip
+            && self.algorithm == other.algorithm
+            && self.backends == other.backends
+    }
+}
+
+impl Eq for LoadBalancerConfig {}
+
 /// Location of a rack-mounted chassis inside a 19-inch equipment cabinet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RackMount {
     pub rack_id: RackId,
     /// Topmost 1-based U-slot occupied by this device (e.g., `1` for 1U at top of rack).
     pub slot_u: u8,
+}
+
+fn default_stp_priority() -> u16 {
+    32768
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -932,20 +1313,50 @@ pub struct Device {
     pub nas_config: Option<NasConfig>,
     #[serde(default)]
     pub power: PowerState,
-    #[serde(default)]
+    #[serde(skip)]
     pub mac_table: MacTable,
     #[serde(default)]
     pub arp_cache: ArpCache,
     #[serde(default)]
     pub routing_table: RoutingTable,
     #[serde(default)]
+    pub ospf: OspfConfig,
+    #[serde(default)]
+    pub wan_failover: Option<WanFailoverConfig>,
+    #[serde(default)]
     pub firewall: FirewallConfig,
+    #[serde(default)]
+    pub dhcp_server: Option<DhcpServerConfig>,
+    #[serde(default)]
+    pub dns_server: Option<DnsServerConfig>,
+    #[serde(default)]
+    pub dns_server_ip: Option<Ipv4Addr>,
+    #[serde(default)]
+    pub lb_config: Option<LoadBalancerConfig>,
+    #[serde(default = "default_true")]
+    pub ddos_mitigation: bool,
+    #[serde(default)]
+    pub stp_enabled: bool,
+    #[serde(default = "default_stp_priority")]
+    pub stp_priority: u16,
+    #[serde(skip)]
+    pub stp_is_root: bool,
+    #[serde(skip)]
+    pub stp_root_bridge: Option<NodeId>,
     #[serde(skip)]
     pub pending_arp: Vec<PendingArpPacket>,
+    #[serde(skip)]
+    pub pending_dns_pings: Vec<PendingDnsPing>,
     #[serde(skip)]
     pub terminal_lines: Vec<String>,
     #[serde(skip)]
     pub next_icmp_seq: u16,
+    #[serde(skip)]
+    pub next_dns_id: u16,
+    #[serde(skip)]
+    pub dhcp_leased_gateway: Option<Ipv4Addr>,
+    #[serde(skip)]
+    pub dhcp_leased_dns: Option<Ipv4Addr>,
 }
 
 impl Device {
@@ -1072,11 +1483,20 @@ impl Device {
     }
 
     pub fn primary_ip(&self) -> Option<Ipv4Addr> {
-        self.ports.iter().find_map(|p| p.ip)
+        self.ports
+            .iter()
+            .find_map(|p| p.ip)
+            .or_else(|| {
+                self.ports
+                    .iter()
+                    .find_map(|p| p.sub_interfaces.first().map(|s| s.ip))
+            })
     }
 
     pub fn has_ip(&self, ip: Ipv4Addr) -> bool {
-        self.ports.iter().any(|p| p.ip == Some(ip))
+        self.ports
+            .iter()
+            .any(|p| p.ip == Some(ip) || p.sub_interfaces.iter().any(|s| s.ip == ip))
     }
 
     pub fn first_free_port(&self) -> Option<PortId> {
@@ -1084,6 +1504,111 @@ impl Device {
             .iter()
             .find(|p| p.link_id.is_none())
             .map(|p| p.id)
+    }
+
+    pub fn supports_dhcp_server(&self) -> bool {
+        match self.kind {
+            NodeKind::Server => matches!(
+                self.server_role.unwrap_or(ServerRole::Generic),
+                ServerRole::Dns | ServerRole::Generic | ServerRole::App
+            ),
+            other => other.supports_dhcp_server(),
+        }
+    }
+
+    pub fn supports_dns_server(&self) -> bool {
+        match self.kind {
+            NodeKind::Server => matches!(
+                self.server_role.unwrap_or(ServerRole::Generic),
+                ServerRole::Dns | ServerRole::Generic | ServerRole::App
+            ),
+            other => other.supports_dns_server(),
+        }
+    }
+
+    pub fn supports_vlan_subinterfaces(&self) -> bool {
+        self.kind.supports_vlan_subinterfaces()
+    }
+
+    pub fn supports_ospf(&self) -> bool {
+        self.kind.supports_ospf()
+    }
+
+    pub fn supports_wan_failover(&self) -> bool {
+        self.kind.supports_wan_failover()
+    }
+
+    pub fn supports_vpn(&self) -> bool {
+        self.kind.supports_vpn()
+    }
+
+    /// Clear transient runtime tables, DHCP leases, breaker trips, STP, OSPF, WAN failover, and VPN computed state.
+    pub fn reset_runtime_state(&mut self) {
+        self.mac_table.clear();
+        self.arp_cache.clear();
+        self.pending_arp.clear();
+        self.pending_dns_pings.clear();
+        self.routing_table.ospf_routes.clear();
+        self.routing_table.vpn_routes.clear();
+        if let Some(wf) = &mut self.wan_failover {
+            wf.active_path = WanActivePath::default();
+        }
+        if let Some(dhcp) = &mut self.dhcp_server {
+            dhcp.leases.clear();
+        }
+        if let Some(lb) = &mut self.lb_config {
+            lb.clear_runtime_state();
+        }
+        self.stp_is_root = false;
+        self.stp_root_bridge = None;
+        self.default_gateway = self.static_default_gateway();
+        self.dhcp_leased_gateway = None;
+        self.dns_server_ip = self.static_dns_server_ip();
+        self.dhcp_leased_dns = None;
+        self.next_icmp_seq = 1;
+        self.next_dns_id = 1;
+        self.power.tripped = false;
+        for c in &mut self.power.circuits {
+            c.tripped = false;
+            c.current_load_watts = 0;
+        }
+        if self.kind == NodeKind::Ups {
+            self.power.battery_pct = 100.0;
+        }
+        for p in &mut self.ports {
+            p.stp_role = PortStpRole::Forwarding;
+            p.last_activity_tick = None;
+            p.dhcp_discover_sent = false;
+            p.dhcp_request_sent = false;
+            p.dhcp_renewing = false;
+            if p.dhcp_client {
+                p.ip = None;
+                p.subnet_mask = None;
+            }
+            for sub in &mut p.sub_interfaces {
+                if let Some(pool) = &mut sub.dhcp_pool {
+                    pool.leases.clear();
+                }
+            }
+        }
+    }
+
+    /// User-configured (non-DHCP-leased) default gateway for structural Undo/Redo comparison.
+    pub fn static_default_gateway(&self) -> Option<Ipv4Addr> {
+        if self.dhcp_leased_gateway.is_some() && self.default_gateway == self.dhcp_leased_gateway {
+            None
+        } else {
+            self.default_gateway
+        }
+    }
+
+    /// User-configured (non-DHCP-leased) DNS server IP for structural Undo/Redo comparison.
+    pub fn static_dns_server_ip(&self) -> Option<Ipv4Addr> {
+        if self.dhcp_leased_dns.is_some() && self.dns_server_ip == self.dhcp_leased_dns {
+            None
+        } else {
+            self.dns_server_ip
+        }
     }
 
     pub fn push_terminal_line(&mut self, line: impl Into<String>) {

@@ -23,6 +23,7 @@ pub const ACCENT_GREEN: Color32 = Color32::from_rgb(34, 197, 94);
 pub const ACCENT_YELLOW: Color32 = Color32::from_rgb(250, 204, 21);
 pub const ACCENT_RED: Color32 = Color32::from_rgb(239, 68, 68);
 pub const ACCENT_VIOLET: Color32 = Color32::from_rgb(167, 139, 250);
+pub const ACCENT_PURPLE: Color32 = ACCENT_VIOLET;
 pub const ACCENT_INDIGO: Color32 = Color32::from_rgb(129, 140, 248);
 pub const ACCENT_FUCHSIA: Color32 = Color32::from_rgb(232, 121, 249);
 pub const ACCENT_ORCHID: Color32 = Color32::from_rgb(192, 132, 252);
@@ -30,6 +31,7 @@ pub const ACCENT_TEAL: Color32 = Color32::from_rgb(20, 184, 166);
 pub const ACCENT_AMBER: Color32 = Color32::from_rgb(251, 191, 36);
 pub const ACCENT_EMERALD: Color32 = Color32::from_rgb(52, 211, 153);
 pub const ACCENT_ROSE: Color32 = Color32::from_rgb(251, 113, 133);
+pub const ACCENT_CRIMSON: Color32 = Color32::from_rgb(244, 63, 94);
 
 pub fn cable_color(color: CableColor) -> Color32 {
     match color {
@@ -156,6 +158,13 @@ pub fn packet_color(kind: PacketVisualKind) -> Color32 {
         PacketVisualKind::IcmpRequest => ACCENT_BLUE,
         PacketVisualKind::IcmpReply => ACCENT_GREEN,
         PacketVisualKind::Arp => ACCENT_YELLOW,
+        PacketVisualKind::Service => ACCENT_TEAL,
+        PacketVisualKind::Http => ACCENT_CYAN,
+        PacketVisualKind::Video => ACCENT_TEAL,
+        PacketVisualKind::Backup => ACCENT_VIOLET,
+        PacketVisualKind::Ddos => ACCENT_CRIMSON,
+        PacketVisualKind::Ospf => ACCENT_EMERALD,
+        PacketVisualKind::Vpn => ACCENT_VIOLET,
         PacketVisualKind::ErrorOrDrop => ACCENT_RED,
     }
 }
@@ -165,6 +174,13 @@ pub fn packet_core_color(kind: PacketVisualKind) -> Color32 {
         PacketVisualKind::IcmpRequest => Color32::from_rgb(191, 219, 254),
         PacketVisualKind::IcmpReply => Color32::from_rgb(187, 247, 208),
         PacketVisualKind::Arp => Color32::from_rgb(254, 249, 195),
+        PacketVisualKind::Service => Color32::from_rgb(153, 246, 228),
+        PacketVisualKind::Http => Color32::from_rgb(186, 230, 253),
+        PacketVisualKind::Video => Color32::from_rgb(153, 246, 228),
+        PacketVisualKind::Backup => Color32::from_rgb(221, 214, 254),
+        PacketVisualKind::Ddos => Color32::from_rgb(254, 205, 211),
+        PacketVisualKind::Ospf => Color32::from_rgb(167, 243, 208),
+        PacketVisualKind::Vpn => Color32::from_rgb(233, 213, 255),
         PacketVisualKind::ErrorOrDrop => Color32::from_rgb(254, 202, 202),
     }
 }
@@ -179,6 +195,28 @@ pub fn action_color(action: SimAction) -> Color32 {
         SimAction::Delivered => ACCENT_GREEN,
         SimAction::Dropped | SimAction::Blocked | SimAction::TimedOut => ACCENT_RED,
     }
+}
+
+pub fn vlan_color(vlan_id: u16) -> Color32 {
+    const EXTRA_VLAN_COLORS: [Color32; 5] = [
+        ACCENT_CYAN,
+        ACCENT_EMERALD,
+        ACCENT_INDIGO,
+        ACCENT_AMBER,
+        ACCENT_PURPLE,
+    ];
+    match vlan_id {
+        1 => TEXT_MUTED,
+        10 => ACCENT_BLUE,
+        20 => ACCENT_TEAL,
+        30 => ACCENT_AMBER,
+        99 => ACCENT_PURPLE,
+        other => EXTRA_VLAN_COLORS[(other as usize) % EXTRA_VLAN_COLORS.len()],
+    }
+}
+
+pub fn vlan_trunk_color() -> Color32 {
+    ACCENT_PURPLE
 }
 
 pub fn apply_dark_theme(ctx: &egui::Context) {

@@ -172,10 +172,14 @@ fn load_custom_clipboard_file(path: &Path) -> Result<ClipboardData, String> {
 /// Sanitize a human template name into a safe `.json` filename stem.
 fn sanitize_template_filename(name: &str) -> String {
     let trimmed = name.trim();
-    let stripped = trimmed
-        .strip_suffix(".json")
-        .or_else(|| trimmed.strip_suffix(".JSON"))
-        .unwrap_or(trimmed);
+    let stripped = if trimmed.len() >= 5
+        && trimmed.is_char_boundary(trimmed.len() - 5)
+        && trimmed[trimmed.len() - 5..].eq_ignore_ascii_case(".json")
+    {
+        &trimmed[..trimmed.len() - 5]
+    } else {
+        trimmed
+    };
 
     let mut out = String::with_capacity(stripped.len());
     let mut prev_sep = false;
@@ -319,24 +323,25 @@ fn build_core_rack_template() -> ClipboardData {
     }
 
     // Power cords from 1U Rack PDU to active networking hardware
-    let _ = sim.connect_power(pdu, csw);
-    let _ = sim.connect_power(pdu, rtr);
-    let _ = sim.connect_power(pdu, fw);
+    sim.connect_power(pdu, csw).expect("PDU -> CoreSwitch power");
+    sim.connect_power(pdu, rtr).expect("PDU -> Router power");
+    sim.connect_power(pdu, fw).expect("PDU -> Firewall power");
 
     // Patch cables: Cyan (Patch Panel -> Switch), Yellow (Switch -> Router uplink), Red (Router -> Firewall)
+    // Note: use a single Patch Panel -> Switch trunk link to avoid creating a parallel L2 broadcast loop.
     let pp_p01 = port_id_by_name(&sim, pp, "p01");
-    let pp_p02 = port_id_by_name(&sim, pp, "p02");
     let csw_gi1 = port_id_by_name(&sim, csw, "gi0/1");
-    let csw_gi2 = port_id_by_name(&sim, csw, "gi0/2");
     let csw_gi24 = port_id_by_name(&sim, csw, "gi0/24");
     let rtr_eth0 = port_id_by_name(&sim, rtr, "eth0");
     let rtr_eth1 = port_id_by_name(&sim, rtr, "eth1");
     let fw_lan0 = port_id_by_name(&sim, fw, "lan0");
 
-    let _ = sim.connect_ports_with_color(pp, pp_p01, csw, csw_gi1, CableColor::Cyan);
-    let _ = sim.connect_ports_with_color(pp, pp_p02, csw, csw_gi2, CableColor::Cyan);
-    let _ = sim.connect_ports_with_color(csw, csw_gi24, rtr, rtr_eth0, CableColor::Yellow);
-    let _ = sim.connect_ports_with_color(rtr, rtr_eth1, fw, fw_lan0, CableColor::Red);
+    sim.connect_ports_with_color(pp, pp_p01, csw, csw_gi1, CableColor::Cyan)
+        .expect("PP p01 -> CSW gi0/1");
+    sim.connect_ports_with_color(csw, csw_gi24, rtr, rtr_eth0, CableColor::Yellow)
+        .expect("CSW gi0/24 -> RTR eth0");
+    sim.connect_ports_with_color(rtr, rtr_eth1, fw, fw_lan0, CableColor::Red)
+        .expect("RTR eth1 -> FW lan0");
 
     extract_all_as_clipboard(&sim)
 }
@@ -384,6 +389,7 @@ fn build_branch_closet_template() -> ClipboardData {
         if let Some(p0) = d.ports.first_mut() {
             p0.ip = Some(Ipv4Addr::new(192, 168, 10, 20));
             p0.subnet_mask = Some(Ipv4Addr::MASK_24);
+            p0.dhcp_client = false;
         }
     }
     if let Some(d) = sim.device_mut(cam) {
@@ -393,12 +399,14 @@ fn build_branch_closet_template() -> ClipboardData {
         if let Some(p0) = d.ports.first_mut() {
             p0.ip = Some(Ipv4Addr::new(192, 168, 10, 21));
             p0.subnet_mask = Some(Ipv4Addr::MASK_24);
+            p0.dhcp_client = false;
         }
     }
 
     // Power from Rack UPS to PoE+ Switch & Router (AP & Camera receive PoE over Cat6!)
-    let _ = sim.connect_power(ups, poe_sw);
-    let _ = sim.connect_power(ups, rtr);
+    sim.connect_power(ups, poe_sw)
+        .expect("UPS -> PoE Switch power");
+    sim.connect_power(ups, rtr).expect("UPS -> Router power");
 
     // Uplink + Cat6 PoE runs
     let sw_fa1 = port_id_by_name(&sim, poe_sw, "fa0/1");
@@ -408,9 +416,12 @@ fn build_branch_closet_template() -> ClipboardData {
     let ap_eth0 = port_id_by_name(&sim, ap, "eth0");
     let cam_eth0 = port_id_by_name(&sim, cam, "eth0");
 
-    let _ = sim.connect_ports_with_color(poe_sw, sw_fa1, rtr, rtr_eth0, CableColor::Yellow);
-    let _ = sim.connect_ports_with_color(poe_sw, sw_fa2, ap, ap_eth0, CableColor::Cyan);
-    let _ = sim.connect_ports_with_color(poe_sw, sw_fa3, cam, cam_eth0, CableColor::Cyan);
+    sim.connect_ports_with_color(poe_sw, sw_fa1, rtr, rtr_eth0, CableColor::Yellow)
+        .expect("PoE SW -> Router uplink");
+    sim.connect_ports_with_color(poe_sw, sw_fa2, ap, ap_eth0, CableColor::Cyan)
+        .expect("PoE SW -> Wi-Fi AP");
+    sim.connect_ports_with_color(poe_sw, sw_fa3, cam, cam_eth0, CableColor::Cyan)
+        .expect("PoE SW -> IP Camera");
 
     extract_all_as_clipboard(&sim)
 }
@@ -452,6 +463,7 @@ fn build_storage_pod_template() -> ClipboardData {
         if let Some(p0) = d.ports.first_mut() {
             p0.ip = Some(Ipv4Addr::new(10, 10, 0, 10));
             p0.subnet_mask = Some(Ipv4Addr::MASK_24);
+            p0.dhcp_client = false;
         }
     }
     if let Some(d) = sim.device_mut(san) {
@@ -460,6 +472,7 @@ fn build_storage_pod_template() -> ClipboardData {
         if let Some(fc) = d.ports.iter_mut().find(|p| p.name == "fc0") {
             fc.ip = Some(Ipv4Addr::new(10, 10, 0, 20));
             fc.subnet_mask = Some(Ipv4Addr::MASK_24);
+            fc.dhcp_client = false;
         }
     }
     if let Some(d) = sim.device_mut(tape) {
@@ -468,14 +481,17 @@ fn build_storage_pod_template() -> ClipboardData {
         if let Some(p0) = d.ports.first_mut() {
             p0.ip = Some(Ipv4Addr::new(10, 10, 0, 30));
             p0.subnet_mask = Some(Ipv4Addr::MASK_24);
+            p0.dhcp_client = false;
         }
     }
 
     // Power from PDU to all storage gear
-    let _ = sim.connect_power(pdu, san_sw);
-    let _ = sim.connect_power(pdu, nas);
-    let _ = sim.connect_power(pdu, san);
-    let _ = sim.connect_power(pdu, tape);
+    sim.connect_power(pdu, san_sw)
+        .expect("PDU -> SAN Switch power");
+    sim.connect_power(pdu, nas).expect("PDU -> NAS power");
+    sim.connect_power(pdu, san).expect("PDU -> SAN Array power");
+    sim.connect_power(pdu, tape)
+        .expect("PDU -> Backup Tape power");
 
     // Orange Optical Fiber fabric links (`fc0`..`fc2`)
     let sw_fc0 = port_id_by_name(&sim, san_sw, "fc0");
@@ -485,9 +501,12 @@ fn build_storage_pod_template() -> ClipboardData {
     let nas_eth0 = port_id_by_name(&sim, nas, "eth0");
     let tape_eth0 = port_id_by_name(&sim, tape, "eth0");
 
-    let _ = sim.connect_ports_with_color(san_sw, sw_fc0, san, san_fc0, CableColor::Orange);
-    let _ = sim.connect_ports_with_color(san_sw, sw_fc1, nas, nas_eth0, CableColor::Orange);
-    let _ = sim.connect_ports_with_color(san_sw, sw_fc2, tape, tape_eth0, CableColor::Orange);
+    sim.connect_ports_with_color(san_sw, sw_fc0, san, san_fc0, CableColor::Orange)
+        .expect("SAN SW fc0 -> SAN fc0");
+    sim.connect_ports_with_color(san_sw, sw_fc1, nas, nas_eth0, CableColor::Orange)
+        .expect("SAN SW fc1 -> NAS eth0");
+    sim.connect_ports_with_color(san_sw, sw_fc2, tape, tape_eth0, CableColor::Orange)
+        .expect("SAN SW fc2 -> Tape eth0");
 
     extract_all_as_clipboard(&sim)
 }
@@ -528,6 +547,7 @@ fn build_ai_gpu_pod_template() -> ClipboardData {
         if let Some(p) = d.ports.iter_mut().find(|p| p.name == "ib0") {
             p.ip = Some(Ipv4Addr::new(10, 200, 0, 11));
             p.subnet_mask = Some(Ipv4Addr::MASK_24);
+            p.dhcp_client = false;
         }
     }
     if let Some(d) = sim.device_mut(gpu2) {
@@ -536,13 +556,17 @@ fn build_ai_gpu_pod_template() -> ClipboardData {
         if let Some(p) = d.ports.iter_mut().find(|p| p.name == "ib0") {
             p.ip = Some(Ipv4Addr::new(10, 200, 0, 12));
             p.subnet_mask = Some(Ipv4Addr::MASK_24);
+            p.dhcp_client = false;
         }
     }
 
     // Power from Dual-Feed ATS to InfiniBand NDR Switch & both 8×GPU Training Nodes
-    let _ = sim.connect_power(ats, ib_sw);
-    let _ = sim.connect_power(ats, gpu1);
-    let _ = sim.connect_power(ats, gpu2);
+    sim.connect_power(ats, ib_sw)
+        .expect("ATS -> InfiniBand Switch power");
+    sim.connect_power(ats, gpu1)
+        .expect("ATS -> GPU Node 1 power");
+    sim.connect_power(ats, gpu2)
+        .expect("ATS -> GPU Node 2 power");
 
     // Violet DAC Twinax RDMA fabric cables on `ib0`
     let sw_ib0 = port_id_by_name(&sim, ib_sw, "ib0");
@@ -550,8 +574,10 @@ fn build_ai_gpu_pod_template() -> ClipboardData {
     let gpu1_ib0 = port_id_by_name(&sim, gpu1, "ib0");
     let gpu2_ib0 = port_id_by_name(&sim, gpu2, "ib0");
 
-    let _ = sim.connect_ports_with_color(ib_sw, sw_ib0, gpu1, gpu1_ib0, CableColor::Violet);
-    let _ = sim.connect_ports_with_color(ib_sw, sw_ib1, gpu2, gpu2_ib0, CableColor::Violet);
+    sim.connect_ports_with_color(ib_sw, sw_ib0, gpu1, gpu1_ib0, CableColor::Violet)
+        .expect("IBSW ib0 -> GPU1 ib0");
+    sim.connect_ports_with_color(ib_sw, sw_ib1, gpu2, gpu2_ib0, CableColor::Violet)
+        .expect("IBSW ib1 -> GPU2 ib0");
 
     extract_all_as_clipboard(&sim)
 }
@@ -600,12 +626,15 @@ fn build_redundant_power_template() -> ClipboardData {
     }
 
     // Feed A (Primary): Wall Outlet -> Circuit Breaker Panel (CB-1) -> ATS
-    let _ = sim.connect_power(mains, breaker);
-    let _ = sim.connect_power_on_circuit(breaker, ats, Some(1));
+    sim.connect_power(mains, breaker)
+        .expect("Mains -> Breaker power");
+    sim.connect_power_on_circuit(breaker, ats, Some(1))
+        .expect("Breaker CB-1 -> ATS power");
     // Feed B (Backup): Diesel Generator -> ATS (dual-input automatic failover)
-    let _ = sim.connect_power(generator, ats);
+    sim.connect_power(generator, ats)
+        .expect("Generator -> ATS power");
     // Protected bus: ATS -> Rack UPS (4 clean outlets ready for racks/equipment)
-    let _ = sim.connect_power(ats, ups);
+    sim.connect_power(ats, ups).expect("ATS -> UPS power");
 
     extract_all_as_clipboard(&sim)
 }
@@ -731,5 +760,388 @@ mod tests {
         sim.recompute_power_grid(false);
         assert!(sim.devices[&ups_id].is_powered());
         assert!(!sim.devices[&ups_id].power.on_battery);
+    }
+
+    #[test]
+    fn all_five_builtin_templates_have_valid_ips_zero_faults_when_energized_and_live_pings() {
+        use sim_core::SimAction;
+
+        let run_ping = |sim: &mut Simulation, src: NodeId, dst_ip: Ipv4Addr| -> bool {
+            sim.send_ping(src, dst_ip).expect("ping dispatched");
+            for _ in 0..80 {
+                sim.step();
+                if sim.events.iter().any(|ev| {
+                    ev.node_id == src
+                        && ev.action == SimAction::Delivered
+                        && ev.protocol.contains("ICMP")
+                }) {
+                    return true;
+                }
+            }
+            false
+        };
+
+        for entry in builtin_templates() {
+            let TemplateRef::Builtin(key) = entry.id else {
+                unreachable!();
+            };
+            let clip = load_template_clipboard(&entry.id).unwrap();
+            let mut sim = Simulation::new();
+            let paste = sim.paste_clipboard(&clip, Vec2::new(0.0, 0.0), None);
+            assert_eq!(paste.skipped_rack_devices, 0);
+
+            // Every configured port IP must be non-zero and paired with a subnet mask
+            for dev in sim.devices.values() {
+                for port in &dev.ports {
+                    if let Some(ip) = port.ip {
+                        assert_ne!(
+                            ip,
+                            Ipv4Addr::new(0, 0, 0, 0),
+                            "zero IP on {}:{} in '{key}'",
+                            dev.name,
+                            port.name
+                        );
+                        assert!(
+                            port.subnet_mask.is_some(),
+                            "missing subnet mask on {}:{} in '{key}'",
+                            dev.name,
+                            port.name
+                        );
+                    }
+                }
+            }
+
+            // Standalone power templates must have zero faults immediately upon spawn
+            if matches!(key, "branch_closet" | "redundant_power") {
+                let faults = sim.collect_faults();
+                assert!(
+                    faults.is_empty(),
+                    "standalone template '{key}' had unexpected faults: {faults:?}"
+                );
+            } else {
+                // Energize rack PDU/ATS with an appropriately sized upstream power feed
+                let feed_target = sim
+                    .devices
+                    .values()
+                    .find(|d| matches!(d.kind, NodeKind::Pdu | NodeKind::Ats))
+                    .expect("rack template has PDU or ATS")
+                    .id;
+                let source_kind = if key == "ai_gpu_pod" {
+                    NodeKind::DieselGenerator
+                } else {
+                    NodeKind::PowerSource
+                };
+                let src = sim.add_device(source_kind, Vec2::new(-320.0, 0.0));
+                sim.connect_power(src, feed_target)
+                    .expect("connect upstream power feed");
+                let faults = sim.collect_faults();
+                assert!(
+                    faults.is_empty(),
+                    "energized template '{key}' had unexpected faults: {faults:?}"
+                );
+            }
+
+            // Verify zero PoE mismatches and live end-to-end ping inside each networked template
+            for &lid in &paste.links {
+                assert!(
+                    sim.link_poe_issue(lid).is_none(),
+                    "unexpected PoE issue on link {:?} in '{key}'",
+                    lid
+                );
+            }
+
+            match key {
+                "core_rack" => {
+                    let rtr = sim
+                        .devices
+                        .values()
+                        .find(|d| d.kind == NodeKind::Router)
+                        .unwrap()
+                        .id;
+                    assert!(
+                        run_ping(&mut sim, rtr, Ipv4Addr::new(10, 0, 0, 1)),
+                        "core_rack Router should ping Firewall lan0 (10.0.0.1)"
+                    );
+                }
+                "branch_closet" => {
+                    let ap = sim
+                        .devices
+                        .values()
+                        .find(|d| d.kind == NodeKind::WifiAp)
+                        .unwrap()
+                        .id;
+                    assert!(
+                        run_ping(&mut sim, ap, Ipv4Addr::new(192, 168, 10, 1)),
+                        "branch_closet AP should ping Router (192.168.10.1)"
+                    );
+                    assert!(
+                        run_ping(&mut sim, ap, Ipv4Addr::new(192, 168, 10, 21)),
+                        "branch_closet AP should ping PoE IP Camera (192.168.10.21)"
+                    );
+                }
+                "storage_pod" => {
+                    let nas = sim
+                        .devices
+                        .values()
+                        .find(|d| d.kind == NodeKind::Nas)
+                        .unwrap()
+                        .id;
+                    assert!(
+                        run_ping(&mut sim, nas, Ipv4Addr::new(10, 10, 0, 20)),
+                        "storage_pod NAS should ping SAN Array (10.10.0.20)"
+                    );
+                }
+                "ai_gpu_pod" => {
+                    let gpu1 = sim
+                        .devices
+                        .values()
+                        .find(|d| d.name.starts_with("GPU-NODE-01"))
+                        .unwrap()
+                        .id;
+                    assert!(
+                        run_ping(&mut sim, gpu1, Ipv4Addr::new(10, 200, 0, 12)),
+                        "ai_gpu_pod GPU-NODE-01 should ping GPU-NODE-02 (10.200.0.12)"
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn custom_template_preserves_phase1_to_phase5_configs_and_rejects_corrupt_json() {
+        use sim_core::{
+            DhcpServerConfig, DnsRecord, DnsServerConfig, FirewallAction, FirewallProtocol,
+            FirewallRule, LoadBalancerAlgorithm, PortForwardRule, PortVlanMode, RouteEntry,
+            VlanSubInterface, WanFailoverConfig,
+        };
+
+        let mut sim = Simulation::new();
+        let rack = sim.add_rack(Some("P15-RACK".into()), Vec2::new(0.0, 0.0), 8);
+        let rtr = sim
+            .add_device_in_rack(NodeKind::Router, rack, 1)
+            .expect("Router fits");
+        let sw = sim
+            .add_device_in_rack(NodeKind::Switch, rack, 2)
+            .expect("Switch fits");
+        let lb = sim
+            .add_device_in_rack(NodeKind::LoadBalancer, rack, 3)
+            .expect("LB fits");
+        let fw = sim
+            .add_device_in_rack(NodeKind::Firewall, rack, 4)
+            .expect("FW fits");
+
+        // Configure Phase 1-5 features across devices
+        let rtr_eth0 = port_id_by_name(&sim, rtr, "eth0");
+        let rtr_eth1 = port_id_by_name(&sim, rtr, "eth1");
+        let rtr_eth2 = port_id_by_name(&sim, rtr, "eth2");
+        if let Some(d) = sim.device_mut(rtr) {
+            d.ports[0].ip = Some(Ipv4Addr::new(10, 50, 0, 1));
+            d.ports[0].subnet_mask = Some(Ipv4Addr::MASK_24);
+            d.ports[0].sub_interfaces.push(VlanSubInterface {
+                vlan_id: 20,
+                ip: Ipv4Addr::new(10, 20, 0, 1),
+                subnet_mask: Ipv4Addr::MASK_24,
+                dhcp_pool: Some(DhcpServerConfig {
+                    enabled: true,
+                    pool_start: Ipv4Addr::new(10, 20, 0, 50),
+                    pool_end: Ipv4Addr::new(10, 20, 0, 99),
+                    subnet_mask: Ipv4Addr::MASK_24,
+                    gateway: Some(Ipv4Addr::new(10, 20, 0, 1)),
+                    dns_server: Some(Ipv4Addr::new(10, 50, 0, 1)),
+                    leases: Default::default(),
+                }),
+            });
+            d.dns_server = Some(DnsServerConfig {
+                enabled: true,
+                auto_register_lan: true,
+                records: vec![DnsRecord {
+                    hostname: "app.internal".into(),
+                    ip: Ipv4Addr::new(10, 50, 0, 100),
+                }],
+            });
+            d.ospf.enabled = true;
+            d.ospf.area = 1;
+            d.wan_failover = Some(WanFailoverConfig {
+                primary_port: Some(rtr_eth1),
+                backup_port: Some(rtr_eth2),
+                optional_bgp_asn: Some(65100),
+                active_path: Default::default(),
+            });
+            d.routing_table.routes.push(RouteEntry {
+                destination: Ipv4Addr::new(172, 20, 0, 0),
+                mask: Ipv4Addr::MASK_24,
+                next_hop: Some(Ipv4Addr::new(10, 50, 0, 254)),
+                out_port: Some(rtr_eth0),
+                metric: 5,
+                origin: Default::default(),
+            });
+        }
+        if let Some(d) = sim.device_mut(sw) {
+            d.stp_enabled = true;
+            d.stp_priority = 4096;
+            d.ports[0].vlan_mode = PortVlanMode::Trunk {
+                native: 1,
+                allowed: vec![1, 20],
+            };
+            d.ports[1].vlan_mode = PortVlanMode::Access(20);
+        }
+        if let Some(d) = sim.device_mut(lb) {
+            let cfg = d.lb_config.as_mut().unwrap();
+            cfg.vip = Some(Ipv4Addr::new(10, 50, 0, 100));
+            cfg.algorithm = LoadBalancerAlgorithm::LeastLoad;
+            cfg.backends.push(Ipv4Addr::new(10, 50, 0, 101));
+        }
+        let fw_wan0 = port_id_by_name(&sim, fw, "wan0");
+        if let Some(d) = sim.device_mut(fw) {
+            d.ddos_mitigation = true;
+            d.firewall.nat_enabled = true;
+            d.firewall.wan_port = Some(fw_wan0);
+            d.firewall.rules.push(FirewallRule {
+                id: 1,
+                enabled: true,
+                action: FirewallAction::Deny,
+                protocol: FirewallProtocol::Any,
+                src_ip: Some(Ipv4Addr::new(203, 0, 113, 5)),
+                src_mask: None,
+                dst_ip: None,
+                dst_mask: None,
+                description: "Block scanner".into(),
+            });
+            d.firewall.port_forwards.push(PortForwardRule {
+                id: 1,
+                enabled: true,
+                external_port: 443,
+                internal_ip: Ipv4Addr::new(10, 50, 0, 100),
+                internal_port: 8443,
+                description: "HTTPS VIP".into(),
+            });
+        }
+
+        let sw_fa1 = port_id_by_name(&sim, sw, "fa0/1");
+        sim.connect_ports_with_color(rtr, rtr_eth0, sw, sw_fa1, CableColor::Yellow)
+            .expect("connect router to switch");
+
+        let clip = extract_all_as_clipboard(&sim);
+        let unique = format!(
+            "packet_forge_p15_tpl_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let temp_dir = std::env::temp_dir().join(unique);
+
+        // Mixed-case `.Json` suffix should be stripped cleanly
+        let saved_path =
+            save_custom_template_in_dir(&temp_dir, "Phase1-5 Pod.Json", &clip).unwrap();
+        assert_eq!(
+            saved_path.file_name().and_then(|n| n.to_str()),
+            Some("Phase1-5 Pod.json")
+        );
+
+        let loaded = load_template_clipboard(&TemplateRef::Custom(saved_path.clone())).unwrap();
+        let mut dest = Simulation::new();
+        let pasted = dest.paste_clipboard(&loaded, Vec2::new(200.0, 100.0), None);
+        assert_eq!(pasted.skipped_rack_devices, 0);
+        assert_eq!(pasted.all_nodes.len(), 4);
+        assert_eq!(pasted.links.len(), 1);
+        assert_eq!(dest.link_health(pasted.links[0]), LinkHealth::Ok);
+
+        let pasted_rtr = dest
+            .devices
+            .values()
+            .find(|d| d.kind == NodeKind::Router)
+            .unwrap();
+        assert!(pasted_rtr.ospf.enabled);
+        assert_eq!(pasted_rtr.ospf.area, 1);
+        assert_eq!(pasted_rtr.ports[0].sub_interfaces.len(), 1);
+        assert_eq!(pasted_rtr.ports[0].sub_interfaces[0].vlan_id, 20);
+        assert!(pasted_rtr.ports[0].sub_interfaces[0]
+            .dhcp_pool
+            .as_ref()
+            .is_some_and(|p| p.enabled));
+        assert!(pasted_rtr
+            .dns_server
+            .as_ref()
+            .is_some_and(|dns| dns.enabled && dns.records.len() == 1));
+        assert_eq!(
+            pasted_rtr
+                .wan_failover
+                .as_ref()
+                .and_then(|w| w.optional_bgp_asn),
+            Some(65100)
+        );
+        // Verify PortId remapping inside pasted Router (WAN failover + static route)
+        let pasted_rtr_eth0 = pasted_rtr.port_by_name("eth0").unwrap().id;
+        let pasted_rtr_eth1 = pasted_rtr.port_by_name("eth1").unwrap().id;
+        let pasted_rtr_eth2 = pasted_rtr.port_by_name("eth2").unwrap().id;
+        assert_eq!(
+            pasted_rtr.wan_failover.as_ref().and_then(|w| w.primary_port),
+            Some(pasted_rtr_eth1)
+        );
+        assert_eq!(
+            pasted_rtr.wan_failover.as_ref().and_then(|w| w.backup_port),
+            Some(pasted_rtr_eth2)
+        );
+        assert_eq!(
+            pasted_rtr.routing_table.routes[0].out_port,
+            Some(pasted_rtr_eth0)
+        );
+
+        let pasted_sw = dest
+            .devices
+            .values()
+            .find(|d| d.kind == NodeKind::Switch)
+            .unwrap();
+        assert!(pasted_sw.stp_enabled);
+        assert_eq!(pasted_sw.stp_priority, 4096);
+        assert!(matches!(
+            pasted_sw.ports[0].vlan_mode,
+            PortVlanMode::Trunk { native: 1, .. }
+        ));
+        assert_eq!(pasted_sw.ports[1].vlan_mode, PortVlanMode::Access(20));
+
+        let pasted_lb = dest
+            .devices
+            .values()
+            .find(|d| d.kind == NodeKind::LoadBalancer)
+            .unwrap();
+        let lb_cfg = pasted_lb.lb_config.as_ref().unwrap();
+        assert_eq!(lb_cfg.vip, Some(Ipv4Addr::new(10, 50, 0, 100)));
+        assert_eq!(lb_cfg.algorithm, LoadBalancerAlgorithm::LeastLoad);
+        assert_eq!(lb_cfg.backends, vec![Ipv4Addr::new(10, 50, 0, 101)]);
+
+        let pasted_fw = dest
+            .devices
+            .values()
+            .find(|d| d.kind == NodeKind::Firewall)
+            .unwrap();
+        let pasted_fw_wan0 = pasted_fw.port_by_name("wan0").unwrap().id;
+        assert!(pasted_fw.ddos_mitigation);
+        assert!(pasted_fw.firewall.nat_enabled);
+        assert_eq!(pasted_fw.firewall.wan_port, Some(pasted_fw_wan0));
+        assert_eq!(pasted_fw.firewall.rules.len(), 1);
+        assert_eq!(pasted_fw.firewall.port_forwards.len(), 1);
+
+        // Corrupt and empty custom template files must fail gracefully without panicking
+        let corrupt_path = temp_dir.join("broken.json");
+        fs::write(&corrupt_path, "{ not valid json").unwrap();
+        assert!(load_template_clipboard(&TemplateRef::Custom(corrupt_path)).is_err());
+
+        let empty_path = temp_dir.join("empty.json");
+        fs::write(
+            &empty_path,
+            serde_json::to_string(&ClipboardData::default()).unwrap(),
+        )
+        .unwrap();
+        assert!(load_template_clipboard(&TemplateRef::Custom(empty_path)).is_err());
+
+        // Listing directory containing valid + corrupt templates should never panic
+        let listed = list_custom_templates_in_dir(&temp_dir);
+        assert_eq!(listed.len(), 3);
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

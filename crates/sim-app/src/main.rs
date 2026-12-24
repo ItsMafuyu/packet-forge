@@ -3,6 +3,7 @@ mod canvas;
 mod event_log;
 mod file_dialog;
 mod inspector;
+mod noc_panel;
 mod palette;
 mod quick_jump;
 mod templates;
@@ -24,9 +25,13 @@ fn load_window_icon() -> Option<Arc<egui::IconData>> {
 }
 
 fn main() -> eframe::Result<()> {
-    let initial_file = std::env::args_os().nth(1).map(std::path::PathBuf::from);
+    let initial_file = std::env::args_os()
+        .nth(1)
+        .filter(|arg| !arg.is_empty())
+        .map(std::path::PathBuf::from);
     let initial_title = match initial_file
         .as_deref()
+        .filter(|p| p.is_file())
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
     {
@@ -36,8 +41,10 @@ fn main() -> eframe::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(initial_title)
-        .with_inner_size([1420.0, 860.0])
-        .with_min_inner_size([1000.0, 620.0]);
+        .with_inner_size([1600.0, 960.0])
+        .with_min_inner_size([1000.0, 620.0])
+        .with_maximized(true)
+        .with_fullscreen(false);
 
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(icon);

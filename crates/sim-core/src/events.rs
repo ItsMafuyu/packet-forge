@@ -1,5 +1,6 @@
 use crate::packet::PacketVisualKind;
-use crate::types::NodeId;
+pub use crate::topology::QuickFix;
+use crate::types::{LinkId, NodeId};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -46,6 +47,8 @@ pub struct SimEvent {
     pub action: SimAction,
     pub reason: String,
     pub visual: PacketVisualKind,
+    #[serde(default)]
+    pub quick_fix: Option<QuickFix>,
 }
 
 /// Short-lived visual indicator on a node when a packet is dropped or blocked.
@@ -64,4 +67,74 @@ pub struct VisualRipple {
     pub tick: u64,
     pub node_id: NodeId,
     pub visual: PacketVisualKind,
+}
+
+/// Severity classification for structured NOC syslog stream entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SyslogSeverity {
+    Info,
+    Warn,
+    Critical,
+}
+
+impl SyslogSeverity {
+    pub fn label(self) -> &'static str {
+        match self {
+            SyslogSeverity::Info => "INFO",
+            SyslogSeverity::Warn => "WARN",
+            SyslogSeverity::Critical => "CRIT",
+        }
+    }
+}
+
+impl fmt::Display for SyslogSeverity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.label())
+    }
+}
+
+/// Jumpable entity reference attached to a syslog entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SyslogTarget {
+    Node(NodeId),
+    Link(LinkId),
+}
+
+/// Structured runtime operational syslog entry for the NOC dashboard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyslogEntry {
+    pub id: u64,
+    pub tick: u64,
+    pub severity: SyslogSeverity,
+    pub category: String,
+    pub source_name: String,
+    pub message: String,
+    pub target: Option<SyslogTarget>,
+}
+
+/// Per-link live utilization snapshot surfaced in [`NocSummary::top_links`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinkUtilizationSummary {
+    pub link_id: LinkId,
+    pub label: String,
+    pub speed_label: &'static str,
+    pub current_mbps: f32,
+    pub bandwidth_mbps: f32,
+    pub utilization_pct: f32,
+    pub saturated_drops: u64,
+}
+
+/// Live NOC telemetry summary computed from the current simulation state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NocSummary {
+    pub total_devices: usize,
+    pub devices_up: usize,
+    pub devices_down: usize,
+    pub fleet_up_pct: f32,
+    pub total_active_watts: u32,
+    pub active_flows_count: usize,
+    pub active_flows_mbps: f32,
+    pub active_fault_count: usize,
+    pub critical_fault_count: usize,
+    pub top_links: Vec<LinkUtilizationSummary>,
 }

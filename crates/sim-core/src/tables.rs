@@ -9,24 +9,25 @@ pub struct MacEntry {
     pub learned_tick: u64,
 }
 
-/// Dynamic Layer 2 CAM / MAC address table maintained by Switches.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Dynamic Layer 2 CAM / MAC address table maintained by Switches (keyed by `(vlan_id, mac)`).
+#[derive(Debug, Clone, Default)]
 pub struct MacTable {
-    pub entries: BTreeMap<MacAddr, MacEntry>,
+    pub entries: BTreeMap<(u16, MacAddr), MacEntry>,
 }
 
 impl MacTable {
-    /// Learn `mac -> port_id`. Returns `true` if the entry was newly inserted or moved to a new port.
-    pub fn learn(&mut self, mac: MacAddr, port_id: PortId, tick: u64) -> bool {
+    /// Learn `(vlan_id, mac) -> port_id`. Returns `true` if the entry was newly inserted or moved to a new port.
+    pub fn learn(&mut self, vlan_id: u16, mac: MacAddr, port_id: PortId, tick: u64) -> bool {
         if mac.is_broadcast() || mac == MacAddr::ZERO {
             return false;
         }
-        let changed = match self.entries.get(&mac) {
+        let key = (vlan_id, mac);
+        let changed = match self.entries.get(&key) {
             Some(existing) => existing.port_id != port_id,
             None => true,
         };
         self.entries.insert(
-            mac,
+            key,
             MacEntry {
                 port_id,
                 learned_tick: tick,
@@ -35,8 +36,8 @@ impl MacTable {
         changed
     }
 
-    pub fn lookup(&self, mac: MacAddr) -> Option<PortId> {
-        self.entries.get(&mac).map(|e| e.port_id)
+    pub fn lookup(&self, vlan_id: u16, mac: MacAddr) -> Option<PortId> {
+        self.entries.get(&(vlan_id, mac)).map(|e| e.port_id)
     }
 
     pub fn remove_port(&mut self, port_id: PortId) {
@@ -91,7 +92,37 @@ impl ArpCache {
     }
 }
 
-/// A static IPv4 route entry (longest-prefix-match).
+/// Origin of an IPv4 routing table entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RouteOrigin {
+    #[default]
+    Static,
+    Ospf,
+    WanFailover,
+    Vpn,
+}
+
+impl RouteOrigin {
+    pub fn badge(self) -> &'static str {
+        match self {
+            RouteOrigin::Static => "[STATIC]",
+            RouteOrigin::Ospf => "[OSPF]",
+            RouteOrigin::WanFailover => "[WAN]",
+            RouteOrigin::Vpn => "[VPN]",
+        }
+    }
+
+    fn preference_rank(self) -> u8 {
+        match self {
+            RouteOrigin::Static => 3,
+            RouteOrigin::Vpn => 2,
+            RouteOrigin::Ospf => 1,
+            RouteOrigin::WanFailover => 0,
+        }
+    }
+}
+
+/// An IPv4 route entry (longest-prefix-match).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteEntry {
     pub destination: Ipv4Addr,
@@ -99,6 +130,8 @@ pub struct RouteEntry {
     pub next_hop: Option<Ipv4Addr>,
     pub out_port: Option<PortId>,
     pub metric: u32,
+    #[serde(default)]
+    pub origin: RouteOrigin,
 }
 
 impl RouteEntry {
@@ -111,28 +144,108 @@ impl RouteEntry {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// IPv4 routing table holding persistent static routes plus runtime-computed OSPF & VPN routes.
+///
+/// `PartialEq` compares ONLY `routes` (static routes) so dynamic OSPF/VPN routes never pollute Undo/Redo.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RoutingTable {
     pub routes: Vec<RouteEntry>,
+    #[serde(skip)]
+    pub ospf_routes: Vec<RouteEntry>,
+    #[serde(skip)]
+    pub vpn_routes: Vec<RouteEntry>,
 }
 
+impl PartialEq for RoutingTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.routes == other.routes
+    }
+}
+
+impl Eq for RoutingTable {}
+
 impl RoutingTable {
-    /// Longest-prefix-match lookup (ties broken by lowest metric).
+    /// Longest-prefix-match lookup across static, VPN, and OSPF routes
+    /// (ties broken by lowest metric, then Static > Vpn > Ospf).
     pub fn lookup(&self, target: Ipv4Addr) -> Option<&RouteEntry> {
         self.routes
             .iter()
+            .chain(self.vpn_routes.iter())
+            .chain(self.ospf_routes.iter())
             .filter(|r| r.matches(target))
             .max_by(|a, b| {
                 a.prefix_len()
                     .cmp(&b.prefix_len())
                     .then_with(|| b.metric.cmp(&a.metric))
+                    .then_with(|| a.origin.preference_rank().cmp(&b.origin.preference_rank()))
             })
+    }
+
+    /// Iterate over all static, OSPF, and VPN routes.
+    pub fn all_routes(&self) -> impl Iterator<Item = &RouteEntry> {
+        self.routes
+            .iter()
+            .chain(self.ospf_routes.iter())
+            .chain(self.vpn_routes.iter())
     }
 
     pub fn add_route(&mut self, route: RouteEntry) {
         self.routes.push(route);
     }
 }
+
+/// 1-Click OSPF dynamic auto-routing configuration.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OspfConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub area: u32,
+}
+
+/// Currently active WAN failover uplink path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WanActivePath {
+    #[default]
+    Primary,
+    Backup,
+    Down,
+}
+
+impl WanActivePath {
+    pub fn label(self) -> &'static str {
+        match self {
+            WanActivePath::Primary => "PRIMARY",
+            WanActivePath::Backup => "BACKUP",
+            WanActivePath::Down => "DOWN",
+        }
+    }
+}
+
+/// Primary / Backup WAN failover & optional BGP configuration.
+///
+/// `PartialEq` ignores live `active_path` so runtime failover transitions never pollute Undo/Redo.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WanFailoverConfig {
+    #[serde(default)]
+    pub primary_port: Option<PortId>,
+    #[serde(default)]
+    pub backup_port: Option<PortId>,
+    #[serde(default)]
+    pub optional_bgp_asn: Option<u32>,
+    #[serde(skip)]
+    pub active_path: WanActivePath,
+}
+
+impl PartialEq for WanFailoverConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.primary_port == other.primary_port
+            && self.backup_port == other.backup_port
+            && self.optional_bgp_asn == other.optional_bgp_asn
+    }
+}
+
+impl Eq for WanFailoverConfig {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FirewallAction {
@@ -203,10 +316,32 @@ impl FirewallRule {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortForwardRule {
+    pub id: u64,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub external_port: u16,
+    pub internal_ip: Ipv4Addr,
+    pub internal_port: u16,
+    #[serde(default)]
+    pub description: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FirewallConfig {
     pub default_policy: FirewallAction,
     pub rules: Vec<FirewallRule>,
+    #[serde(default)]
+    pub nat_enabled: bool,
+    #[serde(default)]
+    pub wan_port: Option<PortId>,
+    #[serde(default)]
+    pub port_forwards: Vec<PortForwardRule>,
 }
 
 impl Default for FirewallConfig {
@@ -214,6 +349,9 @@ impl Default for FirewallConfig {
         Self {
             default_policy: FirewallAction::Allow,
             rules: Vec::new(),
+            nat_enabled: false,
+            wan_port: None,
+            port_forwards: Vec::new(),
         }
     }
 }

@@ -1,7 +1,7 @@
 use crate::templates::{self, TemplateEntry, TemplateRef};
 use crate::theme;
 use egui::{Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Vec2};
-use sim_core::{NodeKind, ServerRole};
+use sim_core::{NodeKind, PacketVisualKind, ServerRole};
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -337,7 +337,7 @@ const SWITCHING_ROUTING: &[PaletteEntry] = &[
     PaletteEntry {
         item: PaletteItemKind::Device(NodeKind::MediaConverter),
         title: "Media Converter",
-        subtitle: "eth0 ↔ sfp0 • Cu/Fiber 8W",
+        subtitle: "eth0 <-> sfp0 • Cu/Fiber 8W",
         accent: Color32::from_rgb(245, 158, 11),
         pill: PillKind::Floor,
         tags: TAG_NETWORK,
@@ -1170,13 +1170,13 @@ pub fn show_palette(ui: &mut egui::Ui, state: &mut PaletteState) -> PaletteActio
             } else {
                 None
             };
-            let count_w = if count_txt.is_some() { 38.0 } else { 0.0 };
+            let count_w = if count_txt.is_some() { 42.0 } else { 0.0 };
             let clear_w = if state.search_query.is_empty() {
                 0.0
             } else {
-                18.0
+                22.0
             };
-            let edit_w = (ui.available_width() - count_w - clear_w - 4.0).max(60.0);
+            let edit_w = (ui.available_width() - count_w - clear_w).max(40.0);
             let search_resp = ui.add_sized(
                 [edit_w, 18.0],
                 egui::TextEdit::singleline(&mut state.search_query)
@@ -1356,10 +1356,17 @@ pub fn show_palette(ui: &mut egui::Ui, state: &mut PaletteState) -> PaletteActio
                             .color(theme::TEXT_SECONDARY),
                     );
                     ui.add_space(4.0);
-                    legend_row(ui, theme::ACCENT_BLUE, "ICMP Request / Trace");
-                    legend_row(ui, theme::ACCENT_GREEN, "ICMP Echo Reply");
-                    legend_row(ui, theme::ACCENT_YELLOW, "ARP Request / Reply");
-                    legend_row(ui, theme::ACCENT_RED, "Dropped / Error / TTL");
+                    legend_row(ui, PacketVisualKind::IcmpRequest, LegendShape::Orb, "ICMP Request / Trace");
+                    legend_row(ui, PacketVisualKind::IcmpReply, LegendShape::Orb, "ICMP Echo Reply");
+                    legend_row(ui, PacketVisualKind::Arp, LegendShape::Orb, "ARP Request / Reply");
+                    legend_row(ui, PacketVisualKind::Service, LegendShape::Orb, "DHCP / DNS Service");
+                    legend_row(ui, PacketVisualKind::Http, LegendShape::HttpOrb, "HTTP Web");
+                    legend_row(ui, PacketVisualKind::Video, LegendShape::Diamond, "Video Stream");
+                    legend_row(ui, PacketVisualKind::Backup, LegendShape::Block, "Bulk Backup / AI Sync");
+                    legend_row(ui, PacketVisualKind::Ddos, LegendShape::SpikyRing, "DDoS Flood");
+                    legend_row(ui, PacketVisualKind::Ospf, LegendShape::PulseOrb, "OSPF Routing");
+                    legend_row(ui, PacketVisualKind::Vpn, LegendShape::VpnShield, "VPN Encrypted");
+                    legend_row(ui, PacketVisualKind::ErrorOrDrop, LegendShape::Orb, "Dropped / Error / TTL");
                 });
         });
 
@@ -1376,7 +1383,7 @@ fn render_palette_tab_bar(ui: &mut egui::Ui, state: &mut PaletteState, total_cou
     frame.show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
-            let tab_w = ((ui.available_width() - 3.0) * 0.5).max(70.0);
+            let tab_w = ((ui.available_width() - 3.0) * 0.5).max(40.0);
 
             let tabs = [
                 (
@@ -1424,7 +1431,7 @@ fn render_palette_tab_bar(ui: &mut egui::Ui, state: &mut PaletteState, total_cou
 fn render_annotation_quick_row(ui: &mut egui::Ui, action: &mut PaletteAction) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
-        let btn_w = ((ui.available_width() - 5.0) * 0.5).max(60.0);
+        let btn_w = ((ui.available_width() - 5.0) * 0.5).max(40.0);
 
         let mut zone_job = egui::text::LayoutJob::default();
         zone_job.append(
@@ -1685,26 +1692,32 @@ fn render_template_card(
 
     // Split non-overlapping hit targets so clicking the subtle `×` delete button never spawns the template
     let delete_w = if entry.is_custom { 22.0 } else { 0.0 };
-    let body_rect = Rect::from_min_max(rect.min, Pos2::new(rect.right() - delete_w, rect.bottom()));
+    let body_rect = Rect::from_min_max(
+        rect.min,
+        Pos2::new((rect.right() - delete_w).max(rect.left()), rect.bottom()),
+    );
     let delete_rect = if entry.is_custom {
         Some(Rect::from_min_size(
-            Pos2::new(rect.right() - 21.0, rect.top() + 5.0),
+            Pos2::new((rect.right() - 21.0).max(rect.left()), rect.top() + 5.0),
             Vec2::new(17.0, 17.0),
         ))
     } else {
         None
     };
 
-    let card_id = ui.id().with(("tpl_card", &entry.name, entry.is_custom));
+    let card_id = match &entry.id {
+        TemplateRef::Builtin(s) => ui.id().with(("tpl_card_b", *s)),
+        TemplateRef::Custom(p) => ui.id().with(("tpl_card_c", p.as_os_str())),
+    };
     let response = ui.interact(body_rect, card_id, Sense::click_and_drag());
 
     let delete_resp = delete_rect.map(|dr| {
-        ui.interact(
-            dr,
-            ui.id().with(("tpl_del", &entry.name)),
-            Sense::click(),
-        )
-        .on_hover_text("Delete custom template")
+        let del_id = match &entry.id {
+            TemplateRef::Builtin(s) => ui.id().with(("tpl_del_b", *s)),
+            TemplateRef::Custom(p) => ui.id().with(("tpl_del_c", p.as_os_str())),
+        };
+        ui.interact(dr, del_id, Sense::click())
+            .on_hover_text("Delete custom template")
     });
 
     let hovered = response.hovered() || response.dragged();
@@ -2155,15 +2168,138 @@ fn render_hardware_card(
     }
 }
 
-fn legend_row(ui: &mut egui::Ui, color: Color32, label: &str) {
+#[derive(Clone, Copy)]
+enum LegendShape {
+    Orb,
+    HttpOrb,
+    Diamond,
+    Block,
+    SpikyRing,
+    PulseOrb,
+    VpnShield,
+}
+
+fn legend_row(ui: &mut egui::Ui, kind: PacketVisualKind, shape: LegendShape, label: &str) {
+    let color = theme::packet_color(kind);
+    let core = theme::packet_core_color(kind);
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(12.0, 12.0), Sense::hover());
-        ui.painter().circle_filled(
-            rect.center(),
-            5.0,
-            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 60),
-        );
-        ui.painter().circle_filled(rect.center(), 3.2, color);
+        let c = rect.center();
+        let glow = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 60);
+        let painter = ui.painter();
+        match shape {
+            LegendShape::Orb => {
+                painter.circle_filled(c, 5.0, glow);
+                painter.circle_filled(c, 3.2, color);
+                painter.circle_filled(c, 1.4, core);
+            }
+            LegendShape::HttpOrb => {
+                painter.circle_filled(c, 5.2, glow);
+                painter.circle_stroke(
+                    c,
+                    4.3,
+                    Stroke::new(0.9_f32, Color32::from_rgba_unmultiplied(core.r(), core.g(), core.b(), 150)),
+                );
+                painter.circle_filled(c, 3.1, color);
+                painter.circle_filled(c, 1.4, core);
+            }
+            LegendShape::Diamond => {
+                let glow_pts = vec![
+                    Pos2::new(c.x, c.y - 5.4),
+                    Pos2::new(c.x + 5.4, c.y),
+                    Pos2::new(c.x, c.y + 5.4),
+                    Pos2::new(c.x - 5.4, c.y),
+                ];
+                painter.add(egui::Shape::convex_polygon(glow_pts, glow, Stroke::NONE));
+                let pts = vec![
+                    Pos2::new(c.x, c.y - 3.9),
+                    Pos2::new(c.x + 3.9, c.y),
+                    Pos2::new(c.x, c.y + 3.9),
+                    Pos2::new(c.x - 3.9, c.y),
+                ];
+                painter.add(egui::Shape::convex_polygon(
+                    pts,
+                    color,
+                    Stroke::new(0.7_f32, core),
+                ));
+                let inner_pts = vec![
+                    Pos2::new(c.x, c.y - 1.7),
+                    Pos2::new(c.x + 1.7, c.y),
+                    Pos2::new(c.x, c.y + 1.7),
+                    Pos2::new(c.x - 1.7, c.y),
+                ];
+                painter.add(egui::Shape::convex_polygon(inner_pts, core, Stroke::NONE));
+            }
+            LegendShape::Block => {
+                painter.rect_filled(
+                    Rect::from_center_size(c, Vec2::splat(9.4)),
+                    CornerRadius::same(2),
+                    glow,
+                );
+                let body = Rect::from_center_size(c, Vec2::splat(6.4));
+                painter.rect_filled(body, CornerRadius::same(1), color);
+                painter.rect_stroke(
+                    body,
+                    CornerRadius::same(1),
+                    Stroke::new(0.7_f32, core),
+                    egui::StrokeKind::Middle,
+                );
+                painter.rect_filled(
+                    Rect::from_center_size(c, Vec2::splat(2.6)),
+                    CornerRadius::same(1),
+                    core,
+                );
+            }
+            LegendShape::SpikyRing => {
+                painter.circle_filled(c, 5.2, glow);
+                painter.circle_stroke(c, 4.9, Stroke::new(1.0_f32, color));
+                let sq1 = vec![
+                    Pos2::new(c.x, c.y - 3.6),
+                    Pos2::new(c.x + 3.6, c.y),
+                    Pos2::new(c.x, c.y + 3.6),
+                    Pos2::new(c.x - 3.6, c.y),
+                ];
+                let d = 2.55_f32;
+                let sq2 = vec![
+                    Pos2::new(c.x - d, c.y - d),
+                    Pos2::new(c.x + d, c.y - d),
+                    Pos2::new(c.x + d, c.y + d),
+                    Pos2::new(c.x - d, c.y + d),
+                ];
+                painter.add(egui::Shape::convex_polygon(sq1, color, Stroke::NONE));
+                painter.add(egui::Shape::convex_polygon(sq2, color, Stroke::NONE));
+                painter.circle_filled(c, 1.4, core);
+            }
+            LegendShape::PulseOrb => {
+                painter.circle_filled(c, 5.2, glow);
+                painter.circle_stroke(c, 4.4, Stroke::new(1.0_f32, color));
+                painter.circle_filled(c, 2.7, color);
+                painter.circle_filled(c, 1.2, core);
+            }
+            LegendShape::VpnShield => {
+                painter.circle_filled(c, 5.4, glow);
+                let shield_pts = vec![
+                    Pos2::new(c.x, c.y - 4.4),
+                    Pos2::new(c.x + 4.0, c.y - 2.3),
+                    Pos2::new(c.x + 3.1, c.y + 1.9),
+                    Pos2::new(c.x, c.y + 4.5),
+                    Pos2::new(c.x - 3.1, c.y + 1.9),
+                    Pos2::new(c.x - 4.0, c.y - 2.3),
+                ];
+                painter.add(egui::Shape::convex_polygon(
+                    shield_pts,
+                    color,
+                    Stroke::new(0.8_f32, core),
+                ));
+                let core_pts = vec![
+                    Pos2::new(c.x, c.y - 1.6),
+                    Pos2::new(c.x + 1.6, c.y),
+                    Pos2::new(c.x, c.y + 1.6),
+                    Pos2::new(c.x - 1.6, c.y),
+                ];
+                painter.add(egui::Shape::convex_polygon(core_pts, core, Stroke::NONE));
+            }
+        }
         ui.label(RichText::new(label).size(10.5).color(theme::TEXT_SECONDARY));
     });
 }
@@ -3147,5 +3283,133 @@ mod tests {
         assert!(state.templates_dirty);
         assert!(state.custom_templates.is_empty());
         assert_eq!(state.active_filter, PaletteFilter::All);
+    }
+
+    #[test]
+    fn palette_entries_match_sim_core_form_factors_and_render_all_states_cleanly() {
+        for cat in CATEGORIES {
+            for entry in cat.entries {
+                assert!(
+                    !entry
+                        .subtitle
+                        .chars()
+                        .any(|c| matches!(c as u32, 0x2194 | 0x26A0 | 0x26A1)),
+                    "palette subtitle for {} must not use unsupported tofu glyphs",
+                    entry.title
+                );
+                assert_eq!(
+                    entry.keywords,
+                    entry.keywords.to_ascii_lowercase(),
+                    "keywords for {} must stay lowercase for case-insensitive search",
+                    entry.title
+                );
+                match entry.item {
+                    PaletteItemKind::Rack(_) => {
+                        assert!(matches!(entry.pill, PillKind::RackCabinet));
+                    }
+                    PaletteItemKind::Server(role) => {
+                        let expected_u = role.rack_units();
+                        match expected_u {
+                            1 => assert!(matches!(entry.pill, PillKind::U1)),
+                            2 => assert!(matches!(entry.pill, PillKind::U2)),
+                            4 => assert!(matches!(entry.pill, PillKind::U4)),
+                            other => panic!("unexpected server rack_units {other}"),
+                        }
+                    }
+                    PaletteItemKind::Device(kind) => {
+                        if kind.is_passive() {
+                            assert!(matches!(entry.pill, PillKind::Passive0W));
+                        } else if kind.is_poe_pd() {
+                            assert!(matches!(entry.pill, PillKind::Poe));
+                        } else if kind.is_rack_mountable() {
+                            match kind.rack_units() {
+                                Some(1) => assert!(matches!(entry.pill, PillKind::U1)),
+                                Some(2) => assert!(matches!(entry.pill, PillKind::U2)),
+                                Some(4) => assert!(matches!(entry.pill, PillKind::U4)),
+                                other => panic!("unexpected rack_units {other:?} for {kind:?}"),
+                            }
+                        } else {
+                            assert!(matches!(entry.pill, PillKind::Floor));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Headless egui render across all filters, search queries, collapse/expand, and Templates tab
+        // including two custom templates with identical display names (unique ID regression)
+        let ctx = egui::Context::default();
+        theme::apply_dark_theme(&ctx);
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(230.0, 760.0)));
+        let mut state = PaletteState::default();
+        state.templates_dirty = false;
+        state.custom_templates = vec![
+            TemplateEntry {
+                id: TemplateRef::Custom(std::path::PathBuf::from("/tmp/dup_a.json")),
+                name: "Duplicate Pod".into(),
+                subtitle: "1 rack • 4 devices".into(),
+                badge: "8U".into(),
+                is_custom: true,
+            },
+            TemplateEntry {
+                id: TemplateRef::Custom(std::path::PathBuf::from("/tmp/dup_b.json")),
+                name: "Duplicate Pod".into(),
+                subtitle: "1 rack • 6 devices".into(),
+                badge: "8U".into(),
+                is_custom: true,
+            },
+        ];
+
+        for filter in PaletteFilter::ALL {
+            state.active_filter = filter;
+            state.active_tab = PaletteTab::Devices;
+            let out = ctx.run(raw.clone(), |ctx| {
+                egui::SidePanel::left("pal_test")
+                    .exact_width(215.0)
+                    .show(ctx, |ui| {
+                        let _ = show_palette(ui, &mut state);
+                    });
+            });
+            assert!(!out.shapes.is_empty());
+        }
+
+        // Search filter (matching & non-matching) + collapsed categories
+        for query in ["media converter", "24p", "nonexistent_hardware_xyz"] {
+            state.active_filter = PaletteFilter::All;
+            state.search_query = query.into();
+            let out = ctx.run(raw.clone(), |ctx| {
+                egui::SidePanel::left("pal_test")
+                    .exact_width(215.0)
+                    .show(ctx, |ui| {
+                        let _ = show_palette(ui, &mut state);
+                    });
+            });
+            assert!(!out.shapes.is_empty());
+        }
+
+        state.search_query.clear();
+        for cat in CATEGORIES {
+            state.collapsed_categories.insert(cat.id);
+        }
+        let out_col = ctx.run(raw.clone(), |ctx| {
+            egui::SidePanel::left("pal_test")
+                .exact_width(215.0)
+                .show(ctx, |ui| {
+                    let _ = show_palette(ui, &mut state);
+                });
+        });
+        assert!(!out_col.shapes.is_empty());
+
+        // Templates tab with duplicate custom template names
+        state.active_tab = PaletteTab::Templates;
+        let out_tpl = ctx.run(raw, |ctx| {
+            egui::SidePanel::left("pal_test")
+                .exact_width(215.0)
+                .show(ctx, |ui| {
+                    let _ = show_palette(ui, &mut state);
+                });
+        });
+        assert!(!out_tpl.shapes.is_empty());
     }
 }

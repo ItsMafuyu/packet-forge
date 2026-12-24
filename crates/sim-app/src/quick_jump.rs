@@ -3,7 +3,9 @@ use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Key, Layout, Order, RichText, Sense, Stroke,
     TextEdit, Vec2,
 };
-use sim_core::{FaultTarget, LinkId, NodeId, NoteId, RackId, Simulation, ZoneColor, ZoneId};
+use sim_core::{
+    FaultTarget, LinkId, NodeId, NoteId, QuickFix, RackId, Simulation, ZoneColor, ZoneId,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuickJumpAction {
@@ -13,6 +15,7 @@ pub enum QuickJumpAction {
     JumpToLink(LinkId),
     JumpToZone(ZoneId),
     JumpToNote(NoteId),
+    ApplyQuickFix(QuickFix),
     AddFloorZone,
     AddStickyNote,
     ToggleGridSnap,
@@ -54,6 +57,7 @@ struct QuickJumpItem {
     title: String,
     subtitle: String,
     shortcut: Option<&'static str>,
+    quick_fix: Option<QuickFix>,
     action: QuickJumpAction,
     score: u32,
 }
@@ -64,6 +68,7 @@ pub struct QuickJumpDialog {
     pub selected_idx: usize,
     pub faults_only: bool,
     focus_once: bool,
+    last_pointer_pos: Option<egui::Pos2>,
 }
 
 impl Default for QuickJumpDialog {
@@ -74,6 +79,7 @@ impl Default for QuickJumpDialog {
             selected_idx: 0,
             faults_only: false,
             focus_once: false,
+            last_pointer_pos: None,
         }
     }
 }
@@ -85,6 +91,7 @@ impl QuickJumpDialog {
         self.selected_idx = 0;
         self.faults_only = false;
         self.focus_once = true;
+        self.last_pointer_pos = None;
     }
 
     pub fn open_faults(&mut self) {
@@ -93,11 +100,13 @@ impl QuickJumpDialog {
         self.selected_idx = 0;
         self.faults_only = true;
         self.focus_once = true;
+        self.last_pointer_pos = None;
     }
 
     pub fn close(&mut self) {
         self.open = false;
         self.focus_once = false;
+        self.last_pointer_pos = None;
     }
 
     pub fn show(&mut self, ctx: &egui::Context, sim: &Simulation) -> QuickJumpAction {
@@ -174,6 +183,13 @@ impl QuickJumpDialog {
             return QuickJumpAction::None;
         }
 
+        let cur_pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+        let pointer_moved = cur_pointer_pos.is_some()
+            && self.last_pointer_pos.is_some_and(|prev| prev != cur_pointer_pos.unwrap_or(prev));
+        if cur_pointer_pos.is_some() {
+            self.last_pointer_pos = cur_pointer_pos;
+        }
+
         let modal_w = 560.0_f32.min(screen.width() - 32.0).max(320.0);
         let top_y = screen.top() + (screen.height() * 0.13).clamp(52.0, 120.0);
 
@@ -234,7 +250,7 @@ impl QuickJumpDialog {
                             }
 
                             let faults_label = if fault_count > 0 {
-                                format!("⚠ Faults ({fault_count})")
+                                format!("! Faults ({fault_count})")
                             } else {
                                 "Faults (0)".to_string()
                             };
@@ -352,25 +368,74 @@ impl QuickJumpDialog {
 
                                     let is_selected = idx == self.selected_idx;
                                     let row_h = 38.0;
-                                    let (rect, resp) = ui.allocate_exact_size(
+                                    let (rect, bg_resp) = ui.allocate_exact_size(
                                         Vec2::new(ui.available_width(), row_h),
-                                        Sense::click(),
+                                        Sense::hover(),
                                     );
 
                                     if is_selected && keyboard_moved {
-                                        resp.scroll_to_me(Some(Align::Center));
+                                        bg_resp.scroll_to_me(Some(Align::Center));
                                     }
+
+                                    let fix_rect = item.quick_fix.as_ref().map(|_| {
+                                        let fix_w = 46.0_f32;
+                                        let fix_h = 22.0_f32;
+                                        egui::Rect::from_min_size(
+                                            egui::pos2(
+                                                rect.right() - fix_w - 10.0,
+                                                rect.center().y - fix_h * 0.5,
+                                            ),
+                                            Vec2::new(fix_w, fix_h),
+                                        )
+                                    });
+
+                                    let row_click_rect = match fix_rect {
+                                        Some(fr) => egui::Rect::from_min_max(
+                                            rect.min,
+                                            egui::pos2(
+                                                (fr.left() - 4.0).max(rect.left()),
+                                                rect.max.y,
+                                            ),
+                                        ),
+                                        None => rect,
+                                    };
+                                    let resp = ui.interact(
+                                        row_click_rect,
+                                        ui.id().with(("quick_jump_row", idx)),
+                                        Sense::click(),
+                                    );
+
+                                    let fix_resp = if let (Some(fix), Some(fr)) =
+                                        (item.quick_fix.as_ref(), fix_rect)
+                                    {
+                                        Some(
+                                            ui.interact(
+                                                fr,
+                                                ui.id().with(("quick_jump_fix", idx)),
+                                                Sense::click(),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(fix.label()),
+                                        )
+                                    } else {
+                                        None
+                                    };
+
+                                    let fix_hovered =
+                                        fix_resp.as_ref().is_some_and(|r| r.hovered());
+                                    let row_hovered =
+                                        bg_resp.hovered() || resp.hovered() || fix_hovered;
 
                                     let bg = if is_selected {
                                         Color32::from_rgba_unmultiplied(56, 189, 248, 34)
-                                    } else if resp.hovered() {
+                                    } else if row_hovered {
                                         theme::BG_CARD_HOVER
                                     } else {
                                         theme::BG_CARD
                                     };
                                     let border = if is_selected {
                                         Stroke::new(1.2_f32, theme::ACCENT_CYAN)
-                                    } else if resp.hovered() {
+                                    } else if row_hovered {
                                         Stroke::new(1.0_f32, theme::BORDER_STRONG)
                                     } else {
                                         Stroke::new(1.0_f32, theme::BORDER_SUBTLE)
@@ -425,8 +490,30 @@ impl QuickJumpDialog {
                                         item.badge_color,
                                     );
 
-                                    // Right shortcut pill (if any)
-                                    let right_reserve = if let Some(sc) = item.shortcut {
+                                    // Right inline Fix button or shortcut pill (if any)
+                                    let right_reserve = if let Some(fr) = fix_rect {
+                                        let fix_col = theme::ACCENT_EMERALD;
+                                        let fix_fill = if fix_hovered {
+                                            Color32::from_rgba_unmultiplied(52, 211, 153, 62)
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(52, 211, 153, 30)
+                                        };
+                                        painter.rect(
+                                            fr,
+                                            CornerRadius::same(4),
+                                            fix_fill,
+                                            Stroke::new(1.0_f32, fix_col),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        painter.text(
+                                            fr.center(),
+                                            Align2::CENTER_CENTER,
+                                            "Fix",
+                                            FontId::proportional(11.0),
+                                            if fix_hovered { Color32::WHITE } else { fix_col },
+                                        );
+                                        fr.width() + 18.0
+                                    } else if let Some(sc) = item.shortcut {
                                         let sc_galley = painter.layout_no_wrap(
                                             sc.to_string(),
                                             FontId::monospace(10.0),
@@ -485,10 +572,18 @@ impl QuickJumpDialog {
                                         theme::TEXT_SECONDARY,
                                     );
 
-                                    if resp.hovered() && !keyboard_moved {
+                                    if row_hovered && pointer_moved && !keyboard_moved {
                                         self.selected_idx = idx;
                                     }
-                                    if resp.clicked() {
+                                    if let (Some(fix), Some(f_resp)) =
+                                        (item.quick_fix.as_ref(), fix_resp)
+                                    {
+                                        if f_resp.clicked() {
+                                            chosen = QuickJumpAction::ApplyQuickFix(fix.clone());
+                                        } else if resp.clicked() {
+                                            chosen = item.action.clone();
+                                        }
+                                    } else if resp.clicked() {
                                         chosen = item.action.clone();
                                     }
 
@@ -608,17 +703,22 @@ fn build_items(
             }
         };
 
+        let fix_hint = fault
+            .quick_fix
+            .as_ref()
+            .map(|f| f.label())
+            .unwrap_or_default();
         if let Some(score) = match_score(
             query,
             &fault.title,
-            &[&fault.detail, &target_extra, "fault", "error", "warning"],
+            &[&fault.detail, &target_extra, &fix_hint, "fault", "error", "warning"],
         ) {
             fault_items.push(QuickJumpItem {
                 section: ResultSection::Faults,
                 badge: if fault.is_critical {
-                    "⚠ CRIT".to_string()
+                    "CRIT".to_string()
                 } else {
-                    "⚠ WARN".to_string()
+                    "WARN".to_string()
                 },
                 badge_color: if fault.is_critical {
                     theme::ACCENT_RED
@@ -628,6 +728,7 @@ fn build_items(
                 title: fault.title.clone(),
                 subtitle: fault.detail.clone(),
                 shortcut: None,
+                quick_fix: fault.quick_fix.clone(),
                 action,
                 score: score + if fault.is_critical { 25 } else { 0 },
             });
@@ -688,6 +789,7 @@ fn build_items(
                 title: dev.name.clone(),
                 subtitle: sub_parts.join("  •  "),
                 shortcut: None,
+                quick_fix: None,
                 action: QuickJumpAction::JumpToNode(dev.id),
                 score,
             });
@@ -713,6 +815,7 @@ fn build_items(
                 title: rack.name.clone(),
                 subtitle: format!("{}U Server Rack  •  {} device(s)", rack.u_slots, mounted_count),
                 shortcut: None,
+                quick_fix: None,
                 action: QuickJumpAction::JumpToRack(rack.id),
                 score,
             });
@@ -729,11 +832,16 @@ fn build_items(
             &zone.title,
             &["zone", "floor zone", "area", zone.color.label()],
         ) {
+            let title = if zone.title.trim().is_empty() {
+                "(Untitled Zone)".to_string()
+            } else {
+                zone.title.clone()
+            };
             zone_items.push(QuickJumpItem {
                 section: ResultSection::Zones,
                 badge: "ZONE".to_string(),
                 badge_color: zone_color_accent(zone.color),
-                title: zone.title.clone(),
+                title,
                 subtitle: format!(
                     "Floor Zone ({})  •  {:.0}×{:.0}",
                     zone.color.label(),
@@ -741,6 +849,7 @@ fn build_items(
                     zone.size.y
                 ),
                 shortcut: None,
+                quick_fix: None,
                 action: QuickJumpAction::JumpToZone(zone.id),
                 score,
             });
@@ -769,13 +878,19 @@ fn build_items(
             } else {
                 preview
             };
+            let title = if note.title.trim().is_empty() {
+                "(Untitled Note)".to_string()
+            } else {
+                note.title.clone()
+            };
             note_items.push(QuickJumpItem {
                 section: ResultSection::Notes,
                 badge: "NOTE".to_string(),
                 badge_color: zone_color_accent(note.color),
-                title: note.title.clone(),
+                title,
                 subtitle,
                 shortcut: None,
+                quick_fix: None,
                 action: QuickJumpAction::JumpToNote(note.id),
                 score,
             });
@@ -861,6 +976,7 @@ fn build_items(
                 title: title.to_string(),
                 subtitle: subtitle.to_string(),
                 shortcut,
+                quick_fix: None,
                 action: action.clone(),
                 score,
             });
@@ -935,5 +1051,270 @@ mod tests {
         assert!(by_cmd
             .iter()
             .any(|i| i.action == QuickJumpAction::ToggleMinimap));
+    }
+
+    #[test]
+    fn quick_jump_fault_items_carry_quick_fix() {
+        let mut sim = Simulation::with_starter_topology();
+        let pc1_id = sim
+            .devices
+            .values()
+            .find(|d| d.name == "PC-1")
+            .expect("starter topology has PC-1")
+            .id;
+
+        // Clear PC-1 default gateway to trigger a fixable network fault
+        if let Some(dev) = sim.device_mut(pc1_id) {
+            dev.default_gateway = None;
+        }
+
+        let faults = sim.collect_faults();
+        let expected_fix = QuickFix::SetDefaultGateway {
+            node: pc1_id,
+            gateway: Ipv4Addr::new(192, 168, 1, 1),
+        };
+
+        // Both faults_only mode and general search carry the QuickFix cleanly
+        let faults_only_items = build_items(&sim, &faults, "", true);
+        let gw_fault = faults_only_items
+            .iter()
+            .find(|i| i.action == QuickJumpAction::JumpToNode(pc1_id))
+            .expect("missing gateway fault item should appear in faults_only mode");
+        assert_eq!(gw_fault.section, ResultSection::Faults);
+        assert_eq!(gw_fault.quick_fix, Some(expected_fix.clone()));
+
+        let all_items = build_items(&sim, &faults, "", false);
+        assert!(all_items
+            .iter()
+            .any(|i| i.section == ResultSection::Faults && i.quick_fix == Some(expected_fix.clone())));
+        assert!(all_items
+            .iter()
+            .filter(|i| i.section != ResultSection::Faults)
+            .all(|i| i.quick_fix.is_none()));
+        assert!(faults_only_items
+            .iter()
+            .all(|i| !i.badge.contains('⚠')));
+    }
+
+    fn find_text_in_shape(shape: &egui::epaint::Shape, needle: &str) -> Option<egui::Rect> {
+        match shape {
+            egui::epaint::Shape::Text(t) if t.galley.text() == needle => {
+                Some(t.visual_bounding_rect())
+            }
+            egui::epaint::Shape::Vec(list) => {
+                list.iter().find_map(|s| find_text_in_shape(s, needle))
+            }
+            _ => None,
+        }
+    }
+
+    fn find_text_rect_qj(output: &egui::FullOutput, needle: &str) -> Option<egui::Rect> {
+        output
+            .shapes
+            .iter()
+            .find_map(|c| find_text_in_shape(&c.shape, needle))
+    }
+
+    #[test]
+    fn quick_jump_keyboard_navigation_and_escape_work_with_stationary_pointer() {
+        let sim = Simulation::with_starter_topology();
+        let ctx = egui::Context::default();
+        theme::apply_dark_theme(&ctx);
+        let mut dlg = QuickJumpDialog::default();
+        dlg.open_all();
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 800.0));
+        let mut base = egui::RawInput::default();
+        base.screen_rect = Some(screen);
+
+        // Initial render and find Row 0 position
+        let out = ctx.run(base.clone(), |ctx| {
+            let _ = dlg.show(ctx, &sim);
+        });
+        assert!(dlg.open);
+        assert_eq!(dlg.selected_idx, 0);
+
+        // Place stationary mouse over first item badge/title
+        let hover_pos = egui::pos2(screen.center().x, 220.0);
+        let mut hover_frame = base.clone();
+        hover_frame.events.push(egui::Event::PointerMoved(hover_pos));
+        let _ = ctx.run(hover_frame, |ctx| {
+            let _ = dlg.show(ctx, &sim);
+        });
+
+        // Press ArrowDown -> selected_idx becomes 1
+        let mut down_frame = base.clone();
+        down_frame.events.push(egui::Event::PointerMoved(hover_pos));
+        down_frame.events.push(egui::Event::Key {
+            key: Key::ArrowDown,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(down_frame, |ctx| {
+            let _ = dlg.show(ctx, &sim);
+        });
+        assert_eq!(dlg.selected_idx, 1);
+
+        // Next idle frame with stationary pointer: selected_idx MUST NOT snap back to 0!
+        let mut idle_frame = base.clone();
+        idle_frame.events.push(egui::Event::PointerMoved(hover_pos));
+        let _ = ctx.run(idle_frame, |ctx| {
+            let _ = dlg.show(ctx, &sim);
+        });
+        assert_eq!(dlg.selected_idx, 1, "stationary mouse must not override ArrowDown selection");
+
+        // Press ArrowUp -> back to 0
+        let mut up_frame = base.clone();
+        up_frame.events.push(egui::Event::Key {
+            key: Key::ArrowUp,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(up_frame, |ctx| {
+            let _ = dlg.show(ctx, &sim);
+        });
+        assert_eq!(dlg.selected_idx, 0);
+
+        // Press Enter -> executes item 0 and closes dialog
+        let mut enter_frame = base.clone();
+        enter_frame.events.push(egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut act = QuickJumpAction::None;
+        let _ = ctx.run(enter_frame, |ctx| {
+            act = dlg.show(ctx, &sim);
+        });
+        assert_ne!(act, QuickJumpAction::None);
+        assert!(!dlg.open);
+
+        // Re-open and press Escape -> closes with None
+        dlg.open_all();
+        let mut esc_frame = base;
+        esc_frame.events.push(egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut esc_act = QuickJumpAction::None;
+        let _ = ctx.run(esc_frame, |ctx| {
+            esc_act = dlg.show(ctx, &sim);
+        });
+        assert_eq!(esc_act, QuickJumpAction::None);
+        assert!(!dlg.open);
+        let _ = out;
+    }
+
+    #[test]
+    fn quick_jump_fix_click_vs_row_click_and_empty_topology() {
+        let mut sim = Simulation::with_starter_topology();
+        let pc1_id = sim
+            .devices
+            .values()
+            .find(|d| d.name == "PC-1")
+            .unwrap()
+            .id;
+        sim.device_mut(pc1_id).unwrap().default_gateway = None;
+
+        let ctx = egui::Context::default();
+        theme::apply_dark_theme(&ctx);
+        let mut base = egui::RawInput::default();
+        base.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            Vec2::new(1280.0, 800.0),
+        ));
+
+        // 1. Click inline Fix button -> returns ApplyQuickFix
+        let mut dlg = QuickJumpDialog::default();
+        dlg.open_faults();
+        // Run 2 frames so Area/ScrollArea layout settles cleanly
+        let _ = ctx.run(base.clone(), |ctx| {
+            let _ = dlg.show(ctx, &sim);
+        });
+        let out = ctx.run(base.clone(), |ctx| {
+            let _ = dlg.show(ctx, &sim);
+        });
+        let fix_rect = find_text_rect_qj(&out, "Fix").expect("Fix button in Faults mode");
+
+        let mut act = QuickJumpAction::None;
+        for pressed in [true, false] {
+            let mut r = base.clone();
+            r.events.push(egui::Event::PointerMoved(fix_rect.center()));
+            r.events.push(egui::Event::PointerButton {
+                pos: fix_rect.center(),
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run(r, |ctx| {
+                act = dlg.show(ctx, &sim);
+            });
+        }
+        assert!(
+            matches!(act, QuickJumpAction::ApplyQuickFix(_)),
+            "clicking inline Fix button must emit ApplyQuickFix, got {act:?}"
+        );
+        assert!(!dlg.open);
+
+        // 2. Re-open and click left portion of the row -> returns JumpToNode
+        dlg.open_faults();
+        let _ = ctx.run(base.clone(), |ctx| {
+            let _ = dlg.show(ctx, &sim);
+        });
+        let row_left_pos = egui::pos2(fix_rect.left() - 180.0, fix_rect.center().y);
+        let mut row_act = QuickJumpAction::None;
+        for pressed in [true, false] {
+            let mut r = base.clone();
+            r.events.push(egui::Event::PointerMoved(row_left_pos));
+            r.events.push(egui::Event::PointerButton {
+                pos: row_left_pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run(r, |ctx| {
+                row_act = dlg.show(ctx, &sim);
+            });
+        }
+        assert_eq!(row_act, QuickJumpAction::JumpToNode(pc1_id));
+
+        // 3. Empty topology (0 devices, 0 faults) in both Faults and All modes
+        let empty_sim = Simulation::new();
+        dlg.open_faults();
+        let mut nav = base.clone();
+        nav.events.push(egui::Event::Key {
+            key: Key::ArrowDown,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        nav.events.push(egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut empty_act = QuickJumpAction::None;
+        let _ = ctx.run(nav, |ctx| {
+            empty_act = dlg.show(ctx, &empty_sim);
+        });
+        assert_eq!(empty_act, QuickJumpAction::None);
+        assert!(dlg.open);
+
+        dlg.open_all();
+        let _ = ctx.run(base, |ctx| {
+            let _ = dlg.show(ctx, &empty_sim);
+        });
     }
 }

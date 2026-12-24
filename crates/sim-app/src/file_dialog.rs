@@ -171,10 +171,6 @@ impl FileBrowserDialog {
                     let Some(name) = entry.file_name().to_str().map(str::to_string) else {
                         continue;
                     };
-                    // Hide dotfiles unless explicitly searching for them
-                    if name.starts_with('.') && !self.search_filter.starts_with('.') {
-                        continue;
-                    }
                     let meta = entry.metadata().ok();
                     let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
                     let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
@@ -247,15 +243,62 @@ impl FileBrowserDialog {
         if trimmed.is_empty() {
             return Err("Enter a file name to save".into());
         }
+        if trimmed.contains('\0') || trimmed.chars().any(char::is_control) {
+            return Err("File name contains invalid control characters".into());
+        }
+        if trimmed.ends_with('/') || trimmed.ends_with('\\') {
+            return Err("Enter a file name, not a folder path".into());
+        }
+        if trimmed == "."
+            || trimmed == ".."
+            || trimmed.ends_with("/.")
+            || trimmed.ends_with("/..")
+            || trimmed.ends_with("\\.")
+            || trimmed.ends_with("\\..")
+        {
+            return Err("File name cannot be '.' or '..'".into());
+        }
         let mut target = if Path::new(trimmed).is_absolute() {
             PathBuf::from(trimmed)
         } else {
             self.current_dir.join(trimmed)
         };
+        let fname = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "Enter a valid file name".to_string())?;
+        if fname == "."
+            || fname == ".."
+            || fname.trim_start_matches('.').is_empty()
+            || fname.eq_ignore_ascii_case(".json")
+        {
+            return Err("Enter a valid file name".into());
+        }
         if target.extension().is_none() {
             target.set_extension("json");
         }
+        let Some(parent) = target.parent() else {
+            return Err("Invalid target folder".into());
+        };
+        if !parent.is_dir() {
+            return Err(format!("Destination folder not found: {}", parent.display()));
+        }
+        if target.is_dir() {
+            return Err("Cannot overwrite a folder with a file".into());
+        }
         Ok(target)
+    }
+
+    fn validate_load_target(&mut self, path: &Path) -> bool {
+        if path.is_file() {
+            true
+        } else {
+            self.error_msg = Some(format!("File not found: {}", path.display()));
+            self.selected_file = None;
+            self.selected_preview = None;
+            self.refresh_entries();
+            false
+        }
     }
 
     /// Render the floating Packet Forge Save As / Load dialog window.
@@ -321,7 +364,7 @@ impl FileBrowserDialog {
                     ui.horizontal(|ui| {
                         let can_up = self.current_dir.parent().is_some();
                         if ui
-                            .add_enabled(can_up, egui::Button::new("↑ Up"))
+                            .add_enabled(can_up, egui::Button::new("^ Up"))
                             .on_hover_text("Go to parent folder")
                             .clicked()
                         {
@@ -330,7 +373,7 @@ impl FileBrowserDialog {
                             }
                         }
                         if ui
-                            .button("⟳")
+                            .button("Refresh")
                             .on_hover_text("Refresh folder contents")
                             .clicked()
                         {
@@ -359,7 +402,14 @@ impl FileBrowserDialog {
                         );
                         if path_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                             let target = PathBuf::from(self.path_input.trim());
-                            self.navigate_to(target);
+                            if target.is_file() && self.mode == FileDialogMode::Load {
+                                if let Some(parent) = target.parent().map(Path::to_path_buf) {
+                                    self.navigate_to(parent);
+                                }
+                                self.select_file(target);
+                            } else {
+                                self.navigate_to(target);
+                            }
                         }
                     });
 
@@ -391,7 +441,21 @@ impl FileBrowserDialog {
                                             && ui.input(|i| i.key_pressed(Key::Enter)));
                                     if create_now {
                                         let name = self.new_folder_name.trim();
-                                        if !name.is_empty() {
+                                        if name.is_empty() {
+                                            self.error_msg =
+                                                Some("Enter a folder name".to_string());
+                                        } else if name == "."
+                                            || name == ".."
+                                            || name.contains('/')
+                                            || name.contains('\\')
+                                            || name.contains('\0')
+                                            || name.chars().any(char::is_control)
+                                        {
+                                            self.error_msg = Some(
+                                                "Invalid folder name (avoid '/', '\\', '.' or '..')"
+                                                    .to_string(),
+                                            );
+                                        } else {
                                             let new_dir = self.current_dir.join(name);
                                             match fs::create_dir_all(&new_dir) {
                                                 Ok(()) => {
@@ -617,7 +681,9 @@ impl FileBrowserDialog {
                                             .clicked();
                                         if load_clicked || enter_load {
                                             if let Some(path) = self.selected_file.clone() {
-                                                action = FileDialogAction::ConfirmLoad(path);
+                                                if self.validate_load_target(&path) {
+                                                    action = FileDialogAction::ConfirmLoad(path);
+                                                }
                                             }
                                         }
                                         if ui.button("Cancel").clicked() {
@@ -758,6 +824,10 @@ impl FileBrowserDialog {
                                 .entries
                                 .iter()
                                 .filter(|e| {
+                                    // Hide dotfiles unless explicitly searching for them
+                                    if e.name.starts_with('.') && !search_lower.starts_with('.') {
+                                        return false;
+                                    }
                                     if !e.is_dir && self.json_only {
                                         let is_json = e
                                             .path
@@ -829,10 +899,16 @@ impl FileBrowserDialog {
                             if let Some(path) = double_clicked_file {
                                 match self.mode {
                                     FileDialogMode::Load => {
-                                        action = FileDialogAction::ConfirmLoad(path);
+                                        if self.validate_load_target(&path) {
+                                            action = FileDialogAction::ConfirmLoad(path);
+                                        }
                                     }
                                     FileDialogMode::SaveAs => {
-                                        if path.exists() {
+                                        if path.is_dir() {
+                                            self.error_msg = Some(
+                                                "Cannot overwrite a folder with a file".into(),
+                                            );
+                                        } else if path.exists() {
                                             self.confirm_overwrite_for = Some(path);
                                         } else {
                                             action = FileDialogAction::ConfirmSave(path);
@@ -1087,5 +1163,63 @@ mod tests {
         save_dlg.creating_folder = true;
         save_dlg.confirm_overwrite_for = Some(PathBuf::from("/tmp/existing_topology_long_name.json"));
         run_frames_and_check_stable(&mut save_dlg, "SaveAs+Overwrite+NewFolder");
+    }
+
+    #[test]
+    fn file_dialog_validates_save_filenames_missing_dirs_and_load_targets() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "pf_file_dialog_test_{}",
+            std::process::id()
+        ));
+        let sub_dir = temp_root.join("subdir.json");
+        let _ = fs::remove_dir_all(&temp_root);
+        fs::create_dir_all(&sub_dir).expect("create temp dir");
+        let hidden_file = temp_root.join(".hidden_topo.json");
+        fs::write(&hidden_file, "{}").expect("write hidden file");
+
+        // 1. Missing start_dir falls back cleanly without panicking
+        let mut dlg = FileBrowserDialog::default();
+        dlg.open_load(Some(Path::new("/tmp/pf_nonexistent_start_dir_xyz_99999")));
+        assert!(dlg.current_dir.is_dir());
+
+        // 2. Navigate to temp_root and verify invalid save filenames are rejected
+        dlg.open_save_as(Some(&temp_root), "valid_lab");
+        assert_eq!(
+            dlg.resolve_save_target().unwrap(),
+            temp_root.join("valid_lab.json")
+        );
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            ".json",
+            "folder/",
+            "subdir.json",
+            "bad\0name.json",
+            "/tmp/pf_nonexistent_parent_xyz_99999/out.json",
+        ] {
+            dlg.filename_input = bad.to_string();
+            assert!(
+                dlg.resolve_save_target().is_err(),
+                "expected invalid save target '{bad}' to be rejected"
+            );
+        }
+
+        // 3. Non-existent load target is rejected and clears selection
+        dlg.open_load(Some(&temp_root));
+        let ghost = temp_root.join("deleted_topology.json");
+        dlg.selected_file = Some(ghost.clone());
+        assert!(!dlg.validate_load_target(&ghost));
+        assert_eq!(dlg.selected_file, None);
+        assert!(dlg.error_msg.is_some());
+
+        // 4. Dotfile stays in entries so typing '.' in filter reveals it
+        assert!(
+            dlg.entries.iter().any(|e| e.name == ".hidden_topo.json"),
+            "dotfiles should remain available for explicit '.' search"
+        );
+
+        let _ = fs::remove_dir_all(&temp_root);
     }
 }
